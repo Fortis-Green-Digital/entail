@@ -65,7 +65,8 @@ a pinned binary), `libs/codegen` (type emitters).
   `BUILD.bazel` to match `Cargo.toml`.
 - **Tests** are inline `#[cfg(test)]` modules, run by `rust_test`.
 - **No deployment or CI yet.** The server runs in an Amp orb as a supervised
-  service. `.bazelignore` keeps `.amp/` and `target/` out of `//...`.
+  service. `.agents/setup` installs Bazelisk and the pinned Rust toolchain
+  in new orbs. `.bazelignore` keeps `.amp/` and `target/` out of `//...`.
 
 ## Commands
 

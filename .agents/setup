@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb to build entail: Bazelisk plus the Rust toolchain
+# pinned in rust-toolchain.toml, then fetches Bazel's external dependencies.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() { printf '\n== %s (%s)\n' "$1" "$(date +%T)"; }
+
+mkdir -p "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+step "bazelisk"
+if ! command -v bazelisk >/dev/null; then
+  curl -fsSL --compressed -o "$HOME/.local/bin/bazelisk" \
+    https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+  chmod +x "$HOME/.local/bin/bazelisk"
+fi
+ln -sf "$HOME/.local/bin/bazelisk" "$HOME/.local/bin/bazel"
+
+step "rustup"
+if ! command -v rustup >/dev/null; then
+  curl -fsSL --compressed https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+fi
+# Installs the channel and components from rust-toolchain.toml if missing.
+rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
+
+step "bazel fetch"
+bazel fetch //...
+bazel shutdown
+
+step "done"
