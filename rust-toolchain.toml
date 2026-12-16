@@ -1,0 +1,4 @@
+# Keep in sync with rust.toolchain(versions = ...) in MODULE.bazel.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

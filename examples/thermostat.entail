@@ -1,0 +1,8 @@
+// A valid spec: entail check exits 0.
+req THERM-001 {
+  the Thermostat shall "log every reading"
+}
+
+req THERM-002 {
+  the Thermostat shall "display the current temperature"
+}
