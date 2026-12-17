@@ -10,3 +10,6 @@ publish.workspace = true
 ariadne.workspace = true
 clap.workspace = true
 entail-check.workspace = true
+entail-dsl.workspace = true
+serde.workspace = true
+serde_json.workspace = true

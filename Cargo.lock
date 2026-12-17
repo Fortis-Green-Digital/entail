@@ -169,6 +169,9 @@ dependencies = [
  "ariadne",
  "clap",
  "entail-check",
+ "entail-dsl",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

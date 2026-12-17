@@ -119,4 +119,11 @@ cargo xtask mutants                     # mutation run + baseline check (~80 s)
 cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 cargo run -p entail -- check examples/thermostat.entail
+cargo run -p entail -- check --format json examples/thermostat.entail
 ```
+
+`--format json` prints one JSON document on stdout, `{"files": [...]}`, with
+each file's `path` and its `diagnostics` or a read `error`. Each diagnostic
+has its byte `span` plus `line`, `column`, `end_line`, and `end_column`,
+counted from 1, with columns in characters and only `\n` ending a line.
+`end_column` is just past the span's last character.
