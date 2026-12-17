@@ -5,6 +5,7 @@ members = [
     "apps/server",
     "libs/check",
     "libs/dsl",
+    "xtask",
 ]
 
 [workspace.package]
@@ -13,8 +14,7 @@ rust-version = "1.99"
 license = "UNLICENSED"
 publish = false
 
-# Bazel reads these through crate_universe (see MODULE.bazel). After changing
-# them, run `cargo update -w` and then `bazel build //...`.
+# Declare every dependency version here once; crates use `.workspace = true`.
 [workspace.dependencies]
 ariadne = "0.6.0"
 axum = "0.8.9"

@@ -1,0 +1,3 @@
+[alias]
+# Project checks: `cargo xtask mutants`, `cargo xtask guard`, `cargo xtask coverage`.
+xtask = "run --quiet --package xtask --"

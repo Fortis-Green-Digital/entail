@@ -1,0 +1,181 @@
+//! Compares a cargo-mutants run with `mutants-baseline.txt`, the committed list
+//! of mutants that no test catches yet.
+//!
+//! A survivor's key is its file and cargo-mutants' description, without line
+//! and column, such as `apps/server/src/main.rs: replace * with +`. Keys are
+//! counted, so two identical survivors in one file need two lines.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+/// Survivor keys and how many times each one occurs.
+pub type Survivors = BTreeMap<String, usize>;
+
+/// What one cargo-mutants run found.
+pub struct Run {
+    /// Mutants that compiled and passed every test.
+    pub survivors: Survivors,
+    /// Full names of mutants whose tests timed out. They do not count as survivors.
+    pub timeouts: Vec<String>,
+    /// How many mutants were tested.
+    pub tested: usize,
+}
+
+/// The part of `mutants.out/outcomes.json` the ratchet reads.
+#[derive(Deserialize)]
+struct Outcomes {
+    /// One entry per scenario: the unmutated baseline, then each mutant.
+    outcomes: Vec<Outcome>,
+}
+
+/// One tested scenario and its result.
+#[derive(Deserialize)]
+struct Outcome {
+    /// The unmutated baseline or a mutant.
+    scenario: Scenario,
+    /// Such as `CaughtMutant`, `MissedMutant`, `Unviable`, or `Timeout`.
+    summary: String,
+}
+
+/// What a scenario tested.
+#[derive(Deserialize)]
+enum Scenario {
+    /// The unmutated tree.
+    Baseline,
+    /// One mutation.
+    Mutant(Mutant),
+}
+
+/// A mutant, as cargo-mutants describes it.
+#[derive(Deserialize)]
+struct Mutant {
+    /// `<file>:<line>:<col>: <description>`.
+    name: String,
+    /// The mutated file, relative to the workspace root.
+    file: String,
+}
+
+/// Reads the outcomes of a cargo-mutants run.
+pub fn parse_outcomes(json: &str) -> Result<Run, String> {
+    let outcomes: Outcomes =
+        serde_json::from_str(json).map_err(|e| format!("cannot read outcomes.json: {e}"))?;
+    let mut run = Run {
+        survivors: Survivors::new(),
+        timeouts: Vec::new(),
+        tested: 0,
+    };
+    for outcome in outcomes.outcomes {
+        let Scenario::Mutant(mutant) = outcome.scenario else {
+            continue;
+        };
+        run.tested += 1;
+        match outcome.summary.as_str() {
+            "MissedMutant" => *run.survivors.entry(key(&mutant)?).or_default() += 1,
+            "Timeout" => run.timeouts.push(mutant.name),
+            _ => {}
+        }
+    }
+    Ok(run)
+}
+
+/// The baseline key for a mutant: its name without line and column.
+fn key(mutant: &Mutant) -> Result<String, String> {
+    // The name is `<file>:<line>:<col>: <description>`, and the description
+    // can itself contain colons, as in `Default::default()`.
+    let description = mutant
+        .name
+        .strip_prefix(&mutant.file)
+        .and_then(|rest| rest.splitn(4, ':').nth(3))
+        .ok_or_else(|| format!("unexpected mutant name `{}`", mutant.name))?;
+    Ok(format!("{}: {}", mutant.file, description.trim()))
+}
+
+/// Reads `mutants-baseline.txt`. Blank lines and `#` comments are ignored.
+pub fn parse_baseline(text: &str) -> Survivors {
+    let mut survivors = Survivors::new();
+    for line in text.lines().map(str::trim) {
+        if !line.is_empty() && !line.starts_with('#') {
+            *survivors.entry(line.to_owned()).or_default() += 1;
+        }
+    }
+    survivors
+}
+
+/// Keys that occur more often in `a` than in `b`, once per extra occurrence.
+pub fn difference(a: &Survivors, b: &Survivors) -> Vec<String> {
+    let mut extra = Vec::new();
+    for (key, &count) in a {
+        let missing = count.saturating_sub(b.get(key).copied().unwrap_or(0));
+        extra.extend(std::iter::repeat_n(key.clone(), missing));
+    }
+    extra
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Outcomes recorded from cargo-mutants 27.1.0 on this workspace, with
+    /// each outcome cut down to its scenario and summary.
+    const RECORDED: &str = include_str!("testdata/outcomes.json");
+
+    /// The three survivors in the recorded run.
+    const RECORDED_SURVIVORS: &str = "\
+apps/cli/src/main.rs: replace main -> ExitCode with Default::default()
+apps/server/src/main.rs: replace * with +
+apps/server/src/main.rs: replace main -> ExitCode with Default::default()
+";
+
+    #[test]
+    fn recorded_run_yields_only_missed_mutants_as_keys() {
+        let run = parse_outcomes(RECORDED).unwrap();
+        // 20 mutants: 12 caught and 5 unviable, which must not count, and 3 missed.
+        assert_eq!(run.tested, 20);
+        assert_eq!(run.survivors, parse_baseline(RECORDED_SURVIVORS));
+        assert!(run.timeouts.is_empty());
+    }
+
+    #[test]
+    fn timeouts_are_reported_but_are_not_survivors() {
+        let json = r#"{"outcomes": [
+            {"scenario": "Baseline", "summary": "Success"},
+            {"scenario": {"Mutant": {"name": "a.rs:3:9: replace f -> u8 with 1", "file": "a.rs"}},
+             "summary": "Timeout"},
+            {"scenario": {"Mutant": {"name": "a.rs:4:9: replace g -> u8 with 0", "file": "a.rs"}},
+             "summary": "MissedMutant"}
+        ]}"#;
+        let run = parse_outcomes(json).unwrap();
+        assert_eq!(run.tested, 2);
+        assert_eq!(run.timeouts, ["a.rs:3:9: replace f -> u8 with 1"]);
+        assert_eq!(
+            run.survivors,
+            parse_baseline("a.rs: replace g -> u8 with 0")
+        );
+    }
+
+    #[test]
+    fn baseline_ignores_comments_and_blank_lines_and_counts_repeats() {
+        let baseline = parse_baseline("# note\n\n  a.rs: x  \na.rs: x\nb.rs: y\n");
+        assert_eq!(baseline.get("a.rs: x"), Some(&2));
+        assert_eq!(baseline.get("b.rs: y"), Some(&1));
+        assert_eq!(baseline.len(), 2);
+    }
+
+    #[test]
+    fn difference_reports_each_extra_occurrence_in_one_direction_only() {
+        let run = parse_baseline("a.rs: x\na.rs: x\na.rs: x\nc.rs: z\n");
+        let baseline = parse_baseline("a.rs: x\nb.rs: y\nc.rs: z\n");
+        // New survivors: two more `x` than listed.
+        assert_eq!(difference(&run, &baseline), ["a.rs: x", "a.rs: x"]);
+        // Listed but gone: `y`.
+        assert_eq!(difference(&baseline, &run), ["b.rs: y"]);
+    }
+
+    #[test]
+    fn unexpected_name_is_an_error_not_a_silent_key() {
+        let json = r#"{"outcomes": [{"scenario": {"Mutant": {"name": "a.rs: no position", "file": "a.rs"}},
+            "summary": "MissedMutant"}]}"#;
+        assert!(parse_outcomes(json).is_err());
+    }
+}

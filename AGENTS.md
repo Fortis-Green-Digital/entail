@@ -8,15 +8,14 @@ for TypeScript, Rust, and Java.
 
 ## Layout
 
-The tree is organised by product area, not by language. A package declares its
-language in its own `BUILD.bazel`, so code in a new language goes next to the
-code it relates to.
+The tree is organised by product area, not by language.
 
 ```text
 apps/cli/       `entail` binary: `entail check <files>`, printed with ariadne
 apps/server/    axum HTTP server: POST /check returns {"diagnostics": [...]}
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
 libs/check/     check_source(): parse + checks; the CLI and server both call it
+xtask/          `cargo xtask`: the mutation ratchet, its guard, and coverage
 examples/       sample specs
 ```
 
@@ -27,15 +26,11 @@ a pinned binary), `libs/codegen` (type emitters).
 ## Decisions
 
 - **Rust** for the core. TypeScript only for a web UI, if one is needed.
-- **Bazel 9 with bzlmod** (`MODULE.bazel`), pinned in `.bazelversion` and run
-  through Bazelisk. `rules_rust` provides the toolchain.
-- **Cargo is the source of truth for dependencies.** crate_universe reads
-  `Cargo.toml` and `Cargo.lock`, so `cargo` and rust-analyzer work as usual.
-  Declare versions once in the root `[workspace.dependencies]`. BUILD files
-  use `all_crate_deps()` for third-party crates and name workspace crates
-  (`//libs/dsl`) explicitly.
-- **Rust 1.99.1**, pinned in both `MODULE.bazel` and `rust-toolchain.toml`.
-  Keep them equal. rules_rust 0.75 ships checksums for this version only.
+- **Cargo builds everything.** Bazel was removed: it duplicated what Cargo
+  does for a Rust-only workspace and made mutation testing depend on a
+  third-party rule. Declare dependency versions once in the root
+  `[workspace.dependencies]`; crates use `.workspace = true`.
+- **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
   an importer and goes out through a printer. DSL clauses may be formal or
   quoted prose, so the importer never has to guess meaning.
@@ -49,45 +44,53 @@ a pinned binary), `libs/codegen` (type emitters).
 - **Diagnostics are the product.** `message` says what is wrong and `label`
   says what was expected at the span. Write them for spec authors, not for
   parser developers.
-- **Lint and format use rules_rust's clippy and rustfmt.** aspect_rules_lint
-  was tried and dropped: under Bazel 9 its rules_go dependency fails to load,
-  and it pulls in JVM and Node rule sets. Revisit it when a second language
-  arrives.
 - **CLI help text comes from doc comments.** clap's derive turns `///` on
   commands and arguments into `--help` output, so write help there, not in
   `about = "..."` or `help = "..."` attributes. `apps/cli` enables
-  `clippy::missing_docs_in_private_items`, so `--config=lint` fails when any
-  item in that crate, including every command and argument, has no doc
-  comment. The lint cannot reject an `about` or `help` attribute; that part
-  is review.
-- **Versions live in two places for binaries.** rules_rust does not read
-  `Cargo.toml`, so a `rust_binary` that prints its version sets `version` in
-  `BUILD.bazel` to match `Cargo.toml`.
-- **Tests** are inline `#[cfg(test)]` modules, run by `rust_test`.
-- **No deployment or CI yet.** The server runs in an Amp orb as a supervised
-  service. `.agents/setup` installs Bazelisk and the pinned Rust toolchain
-  in new orbs. `.bazelignore` keeps `.amp/` and `target/` out of `//...`.
+  `clippy::missing_docs_in_private_items`, so clippy fails when any item in
+  that crate, including every command and argument, has no doc comment. The
+  lint cannot reject an `about` or `help` attribute; that part is review.
+- **Tests** are inline `#[cfg(test)]` modules. Each mutant is tested only
+  against its own package's tests, so a library's tests must catch its
+  mutants; tests in the CLI or server that call it do not count.
+- **Mutation testing is the ratchet; coverage only reports.** cargo-mutants
+  runs every mutant on every push. `mutants-baseline.txt` lists the mutants
+  no test catches yet, as `<file>: <description>` without line and column,
+  and may only shrink. `cargo xtask mutants` fails on a survivor that is not
+  listed and on a listed line that no longer survives, so delete the line
+  when your test kills it. When a full run takes over 3 minutes, switch the
+  hook to `cargo mutants --in-diff` and run the full set on a schedule.
+- **Loosening the gate needs a reason in history.** `cargo xtask guard` fails
+  when, compared with the merge base on `origin/main`, `mutants-baseline.txt`
+  gained a line, Rust sources gained a `mutants::skip` or
+  `mutants::exclude_re` attribute, or `.cargo/mutants.toml` changed, unless a
+  commit in the push has a `Ratchet-Exemption: <reason>` trailer. Every such
+  attribute also needs a `// mutants: <reason>` comment on its line or the
+  line above. Upgrade cargo-mutants (pinned in `.agents/setup`) in its own
+  commit with the trailer, because new versions add mutants.
+- **No CI yet.** `.githooks/pre-push` runs fmt, clippy, tests, the guard, and
+  the mutation run; `.agents/setup` sets `core.hooksPath`. `--no-verify`
+  skips it, so the hook is a default, not a guarantee. The server runs in an
+  Amp orb as a supervised service.
 
 ## Commands
 
 ```sh
-bazel build //...                 # build everything
-bazel test //...                  # tests, including //:rustfmt_test
-bazel build --config=lint //...   # clippy, warnings are errors
-bazel run @rules_rust//:rustfmt   # format all Rust targets
-bazel-bin/apps/cli/entail check examples/thermostat.entail
+cargo build --workspace
+cargo test --workspace
+cargo fmt --check                       # cargo fmt to fix
+cargo clippy --all-targets -- -Dwarnings
+cargo xtask mutants                     # mutation run + baseline check (~50 s)
+cargo xtask guard                       # gate no looser than origin/main
+cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
+cargo run -p entail -- check examples/thermostat.entail
 ```
-
-`cargo test`, `cargo fmt`, and `cargo clippy --all-targets -- -Dwarnings`
-also work and use the same toolchain, including rustfmt. After changing dependencies, run `cargo update -w` and then
-`bazel build //...`. Add new Rust targets to `//:rustfmt_test` in the root
-`BUILD.bazel`.
 
 In an orb, run the server with:
 
 ```sh
-bazel build //apps/server
-amp orb service start entail-server --command "$PWD/bazel-bin/apps/server/server" --portal
+cargo build --release -p entail-server
+amp orb service start entail-server --command "$PWD/target/release/entail-server" --portal
 ```
 
 The server listens on `$PORT` (default 8080). `POST /check` takes spec source

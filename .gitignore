@@ -1,3 +1,2 @@
-bazel-*
 /target/
-.bazelrc.user
+/mutants.out*/

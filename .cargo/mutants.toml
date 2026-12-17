@@ -1,0 +1,6 @@
+# cargo-mutants settings. Any change to this file needs a `Ratchet-Exemption:`
+# trailer, because most settings here can hide survivors.
+
+# xtask's main.rs only runs git and cargo. Its rules live in ratchet.rs and
+# guard.rs, which are mutation-tested.
+exclude_globs = ["xtask/src/main.rs"]

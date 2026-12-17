@@ -1,0 +1,9 @@
+# Mutants that no test catches yet. This list may only shrink.
+#
+# One line per survivor: the file, then cargo-mutants' description, without
+# line and column. `cargo xtask mutants` fails on a survivor that is not listed
+# and on a listed line that no longer survives. `cargo xtask guard` fails when
+# a line is added, unless a commit has a `Ratchet-Exemption: <reason>` trailer.
+apps/cli/src/main.rs: replace main -> ExitCode with Default::default()
+apps/server/src/main.rs: replace * with +
+apps/server/src/main.rs: replace main -> ExitCode with Default::default()

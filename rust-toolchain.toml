@@ -1,4 +1,4 @@
-# Keep in sync with rust.toolchain(versions = ...) in MODULE.bazel.
+# The single pin for the Rust toolchain. llvm-tools serves cargo-llvm-cov.
 [toolchain]
 channel = "1.99.1"
-components = ["clippy", "rustfmt"]
+components = ["clippy", "llvm-tools", "rustfmt"]

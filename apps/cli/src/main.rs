@@ -1,7 +1,7 @@
 //! The `entail` command-line tool.
 
 // clap turns doc comments into `--help` text, so every command and argument
-// must have one. `bazel build --config=lint` fails on a missing doc comment.
+// must have one. `cargo clippy -- -Dwarnings` fails on a missing doc comment.
 #![warn(clippy::missing_docs_in_private_items)]
 
 use std::io::IsTerminal;
