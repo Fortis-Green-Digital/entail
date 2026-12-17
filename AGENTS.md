@@ -58,31 +58,52 @@ a pinned binary), `libs/codegen` (type emitters).
   no test catches yet, as `<file>: <description>` without line and column,
   and may only shrink. `cargo xtask mutants` fails on a survivor that is not
   listed and on a listed line that no longer survives, so delete the line
-  when your test kills it. When a full run takes over 3 minutes, switch the
-  hook to `cargo mutants --in-diff` and run the full set on a schedule.
+  when your test kills it. It also fails unless cargo-mutants is exactly the
+  pinned version and every tracked package is a workspace member, because
+  either change alters which mutants exist. When a full run takes over 3
+  minutes, switch the hook to `cargo mutants --in-diff` and run the full set
+  on a schedule.
 - **Each commit that loosens the gate says why.** `cargo xtask guard` compares
   every commit since the merge base on `origin/main` with its parent. A commit
   loosens the gate when `mutants-baseline.txt` gains a line, when it adds an
   exemption, or when it changes anything under `xtask/`, `.githooks/`, or
   `.cargo/`, which decide how mutants run. Such a commit needs its own
   `Ratchet-Exemption: <reason>` trailer; a trailer on another commit in the
-  push does not count. Exemptions are `mutants::skip` and `mutants::exclude_re`
-  attributes, including inside `cfg_attr`, and attributes whose name ends in
-  `test` outside `#[cfg(test)]` code, which cargo-mutants also skips. Each is
-  keyed by the item it marks, so moving code is free but swapping which
-  function is skipped is not. Every exemption needs a `// mutants: <reason>`
-  comment on its line or the line above. Upgrade cargo-mutants (pinned in
-  `.agents/setup`) in its own commit with the trailer, because new versions
-  add mutants.
+  push does not count. Gate files are compared by blob, and may not be
+  symlinks.
+- **An exemption is any code cargo-mutants will not mutate.** In 27.1.0 that
+  is code marked `mutants::skip` (also inside `cfg_attr`, with or without a
+  leading `::`), functions with an attribute whose last path segment is
+  `test`, `unsafe` functions, methods named `new`, whole `impl Default`
+  blocks, `macro_rules!` bodies, and `include!`. `#[path]` on a module also
+  counts, because it can load a file the guard does not read.
+  `mutants::exclude_re` attributes count too; cargo-mutants honours them from
+  the release after 27.1.0. None of these count inside `#[cfg(test)]` code or
+  a package's own `tests/`, `benches/`, or `examples/`, which are never
+  mutated. Each exemption is keyed by its package and the item it marks, so
+  moving code within a package is free but swapping which function is
+  skipped, or moving it to another package, is not. Every exemption needs a
+  `// mutants: <reason>` comment on its line or the line above. Upgrade
+  cargo-mutants (pinned in `.agents/setup` and `xtask/src/main.rs`) in its
+  own commit with the trailer, because new versions add mutants.
+- **Code inside macro calls is not mutated, and nothing flags it.** The
+  arguments to `println!`, `vec!`, `assert!`, and every other macro call are
+  invisible to cargo-mutants. Keep logic out of macro arguments: compute the
+  value in a `let` first.
 - **No CI yet.** `.githooks/pre-push` runs fmt, clippy, tests, the guard, and
-  the mutation run. `.agents/setup` sets `core.hooksPath` in orbs; in any
-  other clone, run `git config core.hooksPath .githooks` once. `--no-verify`
-  skips the hook and Amp-hosted repositories have no server-side hooks, so an
-  Amp schedule checks `origin/main` every night at 02:00 London time with
-  `cargo xtask guard --all` and the full mutation run, and notifies the owner
-  of any failure or new exemption. Approval of a trailer's reason is left to
-  review once the project has a second contributor. The server runs in an Amp
-  orb as a supervised service.
+  the mutation run. It refuses to run with uncommitted changes or untracked
+  files, and refuses a push of any commit other than HEAD, because HEAD is
+  what it tests. `.agents/setup` sets `core.hooksPath` in orbs; in any other
+  clone, run `git config core.hooksPath .githooks` once. `--no-verify` skips
+  the hook, Amp-hosted repositories have no server-side hooks, and the guard
+  is built from the code it checks, so a commit can switch it off. An Amp
+  schedule therefore checks `origin/main` every night at 02:00 London time:
+  it runs `cargo xtask guard --all` and the full mutation run, and separately
+  checks with plain git, not the repository's code, that every commit
+  changing `xtask/`, `.githooks/`, or `.cargo/` has a trailer. It notifies
+  the owner of any failure or new exemption. Approval of a trailer's reason
+  is left to review once the project has a second contributor. The server
+  runs in an Amp orb as a supervised service.
 - **Estimate in agent time.** Give estimates as the agent's working time, kept
   apart from review and waiting on people, as a range with what drives its
   upper end. Base them on how long similar work in this repository took, from

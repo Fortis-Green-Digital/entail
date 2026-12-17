@@ -1,34 +1,36 @@
-//! Finds attributes that exempt Rust code from mutation testing.
+//! Finds code that cargo-mutants 27.1.0 will not mutate, so the guard can
+//! require a reason for it.
 //!
-//! cargo-mutants skips code marked `mutants::skip`, drops mutants matching
-//! `mutants::exclude_re`, and skips functions with an attribute whose name
-//! ends in `test`. Each exemption gets a key: the item it marks, such as
-//! `impl Display for Token::fn fmt`, and the attribute. Keys leave out the
-//! file, so moving code keeps its key, except for attributes that apply to a
-//! whole file.
+//! cargo-mutants skips items marked `mutants::skip` (also inside `cfg_attr`),
+//! functions with an attribute whose last path segment is `test`, `unsafe`
+//! functions, methods named `new`, whole `impl Default` blocks, and everything
+//! inside macros. It also follows `#[path]` on modules to files the guard may
+//! not see. `mutants::exclude_re` attributes are counted too: cargo-mutants
+//! honours them in releases after 27.1.0.
+//!
+//! Each exemption gets a key: the item, such as `impl Display for Token::fn fmt`,
+//! and what exempts it. Keys leave out the file, so moving code keeps its
+//! key, except for attributes that apply to a whole file. Code under
+//! `#[cfg(test)]` is not mutated, so only `mutants::` attributes count there.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-use syn::{Attribute, ImplItem, Item, TraitItem};
+use syn::{Attribute, ImplItem, Item, Meta, Path, Safety, Token, TraitItem};
 
-/// One exemption attribute.
+/// One exemption.
 #[derive(Debug, PartialEq)]
 pub struct Exemption {
-    /// The item it marks and the attribute, such as `fn render: #[mutants::skip]`.
+    /// The item and what exempts it, such as `fn render: #[mutants::skip]`.
     pub key: String,
-    /// The 1-based line where the attribute starts.
+    /// The 1-based line where the exemption starts.
     pub line: usize,
 }
 
 /// Finds the exemptions in one Rust file.
 pub fn find(path: &str, src: &str) -> Result<Vec<Exemption>, String> {
-    // cargo-mutants only mutates library and binary code.
-    let unmutated = ["tests", "benches", "examples"];
-    if path.split('/').any(|part| unmutated.contains(&part)) {
-        return Ok(Vec::new());
-    }
     let file = syn::parse_file(src).map_err(|e| format!("cannot parse {path}: {e}"))?;
     let mut finder = Finder {
         scopes: vec![Scope {
@@ -45,11 +47,11 @@ pub fn find(path: &str, src: &str) -> Result<Vec<Exemption>, String> {
 struct Scope {
     /// Such as `fn render`, or the file path for the outermost scope.
     name: String,
-    /// Whether the item is `#[cfg(test)]`, so its test attributes are expected.
+    /// Whether the item is `#[cfg(test)]`, so cargo-mutants never mutates it.
     test_only: bool,
 }
 
-/// Walks a file, tracking which item each attribute belongs to.
+/// Walks a file, tracking which item each exemption belongs to.
 struct Finder {
     /// The file, then each enclosing item.
     scopes: Vec<Scope>,
@@ -66,8 +68,26 @@ impl Finder {
         self.scopes.pop();
     }
 
+    /// Whether the current scope is test-only code.
+    fn in_test_code(&self) -> bool {
+        self.scopes.iter().any(|s| s.test_only)
+    }
+
+    /// Records an exemption in the current scope.
+    fn push(&mut self, what: String, line: usize) {
+        let key = format!("{}: {what}", self.location());
+        self.found.push(Exemption { key, line });
+    }
+
+    /// Records one of cargo-mutants' built-in skips, unless in test code.
+    fn builtin(&mut self, what: String, line: usize) {
+        if !self.in_test_code() {
+            self.push(what, line);
+        }
+    }
+
     /// The key prefix for the current scope: the enclosing items, or the file
-    /// path for attributes outside any item.
+    /// path for exemptions outside any item.
     fn location(&self) -> String {
         match &self.scopes[..] {
             [file] => file.name.clone(),
@@ -83,18 +103,43 @@ impl Finder {
 
 impl<'ast> Visit<'ast> for Finder {
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
-        let in_test_code = self.scopes.iter().any(|s| s.test_only);
-        if is_mutants_attr(attr) || (is_test_attr(attr) && !in_test_code) {
-            self.found.push(Exemption {
-                key: format!("{}: {}", self.location(), compact(attr)),
-                line: attr.span().start().line,
-            });
+        let line = attr.span().start().line;
+        let paths = attr_paths(attr);
+        let mutants = paths.as_ref().is_some_and(|paths| {
+            paths
+                .iter()
+                .any(|p| path_is(p, &["mutants", "skip"]) || path_is(p, &["mutants", "exclude_re"]))
+        });
+        // A `cfg_attr` whose arguments do not parse could hold anything.
+        let other = paths.is_none_or(|paths| paths.iter().any(|p| path_is(p, &["path"])))
+            || attr
+                .path()
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "test");
+        if mutants {
+            self.push(compact(attr), line);
+        } else if other {
+            self.builtin(compact(attr), line);
         }
     }
 
     fn visit_item(&mut self, item: &'ast Item) {
         let (name, attrs) = describe_item(item);
-        self.enter(name, attrs, |this| syn::visit::visit_item(this, item));
+        self.enter(name, attrs, |this| {
+            match item {
+                Item::Fn(f)
+                    if matches!(f.sig.safety, Safety::Unsafe(_)) && !f.block.stmts.is_empty() =>
+                {
+                    this.builtin("unsafe fn".into(), f.sig.span().start().line);
+                }
+                Item::Impl(i) if is_default_impl(i) => {
+                    this.builtin("impl Default".into(), i.impl_token.span.start().line);
+                }
+                _ => {}
+            }
+            syn::visit::visit_item(this, item);
+        });
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
@@ -104,7 +149,14 @@ impl<'ast> Visit<'ast> for Finder {
             ImplItem::Type(t) => (format!("type {}", t.ident), &t.attrs[..]),
             _ => ("item".to_owned(), &[][..]),
         };
-        self.enter(name, attrs, |this| syn::visit::visit_impl_item(this, item));
+        self.enter(name, attrs, |this| {
+            if let ImplItem::Fn(f) = item
+                && !f.block.stmts.is_empty()
+            {
+                this.skipped_method(&f.sig);
+            }
+            syn::visit::visit_impl_item(this, item);
+        });
     }
 
     fn visit_trait_item(&mut self, item: &'ast TraitItem) {
@@ -114,7 +166,36 @@ impl<'ast> Visit<'ast> for Finder {
             TraitItem::Type(t) => (format!("type {}", t.ident), &t.attrs[..]),
             _ => ("item".to_owned(), &[][..]),
         };
-        self.enter(name, attrs, |this| syn::visit::visit_trait_item(this, item));
+        self.enter(name, attrs, |this| {
+            if let TraitItem::Fn(f) = item
+                && f.default.as_ref().is_some_and(|b| !b.stmts.is_empty())
+            {
+                this.skipped_method(&f.sig);
+            }
+            syn::visit::visit_trait_item(this, item);
+        });
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let line = mac.path.span().start().line;
+        if path_is(&mac.path, &["macro_rules"]) {
+            self.builtin("macro_rules!".into(), line);
+        } else if path_is(&mac.path, &["include"]) {
+            self.builtin(format!("include!({})", compact(&mac.tokens)), line);
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+impl Finder {
+    /// Records a method cargo-mutants skips: an `unsafe` one or one named `new`.
+    fn skipped_method(&mut self, sig: &syn::Signature) {
+        let line = sig.span().start().line;
+        if matches!(sig.safety, Safety::Unsafe(_)) {
+            self.builtin("unsafe fn".into(), line);
+        } else if sig.ident == "new" {
+            self.builtin("method named new".into(), line);
+        }
     }
 }
 
@@ -128,6 +209,13 @@ fn describe_item(item: &Item) -> (String, &[Attribute]) {
         Item::Static(s) => (format!("static {}", s.ident), &s.attrs),
         Item::Struct(s) => (format!("struct {}", s.ident), &s.attrs),
         Item::Enum(e) => (format!("enum {}", e.ident), &e.attrs),
+        Item::Macro(m) => {
+            let name = m
+                .ident
+                .as_ref()
+                .map_or_else(|| compact(&m.mac.path), ToString::to_string);
+            (format!("macro {name}"), &m.attrs)
+        }
         Item::Impl(i) => {
             let target = compact(&i.self_ty);
             let name = match &i.trait_ {
@@ -140,26 +228,37 @@ fn describe_item(item: &Item) -> (String, &[Attribute]) {
     }
 }
 
-/// Whether an attribute is `mutants::skip` or `mutants::exclude_re`, directly or inside `cfg_attr`.
-fn is_mutants_attr(attr: &Attribute) -> bool {
-    let path = compact(attr.path());
-    let mutants = |s: &str| s.contains("mutants::skip") || s.contains("mutants::exclude_re");
-    path == "mutants::skip"
-        || path == "mutants::exclude_re"
-        || (path == "cfg_attr" && mutants(&compact(attr)))
+/// Whether an impl is a non-empty `impl Default for`, which cargo-mutants skips whole.
+fn is_default_impl(i: &syn::ItemImpl) -> bool {
+    let default = i
+        .trait_
+        .as_ref()
+        .is_some_and(|(path, _)| path.segments.last().is_some_and(|s| s.ident == "Default"));
+    default && !i.items.is_empty()
 }
 
-/// Whether an attribute's name ends in `test`, which makes cargo-mutants skip the function.
-fn is_test_attr(attr: &Attribute) -> bool {
-    attr.path()
-        .segments
-        .last()
-        .is_some_and(|s| s.ident.to_string().ends_with("test"))
+/// The attribute's own path, plus, for `cfg_attr`, the path of each argument.
+/// `None` when a `cfg_attr`'s arguments do not parse.
+fn attr_paths(attr: &Attribute) -> Option<Vec<Path>> {
+    let mut paths = vec![attr.path().clone()];
+    if path_is(attr.path(), &["cfg_attr"]) {
+        let args = attr
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .ok()?;
+        paths.extend(args.iter().map(|meta| meta.path().clone()));
+    }
+    Some(paths)
+}
+
+/// Whether a path has exactly these segments, ignoring a leading `::`, as
+/// cargo-mutants compares them.
+fn path_is(path: &Path, idents: &[&str]) -> bool {
+    path.segments.iter().map(|s| &s.ident).eq(idents.iter())
 }
 
 /// Whether an attribute is `#[cfg(test)]` or `#![cfg(test)]`.
 fn is_cfg_test(attr: &Attribute) -> bool {
-    attr.path().is_ident("cfg") && compact(&attr.meta) == "cfg(test)"
+    path_is(attr.path(), &["cfg"]) && compact(&attr.meta) == "cfg(test)"
 }
 
 /// Source text rebuilt from its tokens, so formatting does not change keys.
@@ -304,18 +403,83 @@ mod tests {
     }
 
     #[test]
-    fn integration_tests_and_examples_are_not_mutated_so_not_checked() {
-        assert!(
-            find("apps/cli/tests/run.rs", "#[mutants::skip]\nfn f() {}\n")
-                .unwrap()
-                .is_empty()
-        );
+    fn mutants_attributes_match_by_segment_like_cargo_mutants() {
+        let src = "#[::mutants::skip]\nfn a() {}\n#[cfg_attr(windows, mutants::skip)]\nfn b() {}\n#[cfg_attr(any(unix, windows), ::mutants::skip)]\nfn c() {}\n#[skip]\nfn d() {}\n#[not_mutants::skip]\nfn e() {}\n";
         assert_eq!(
-            find("src/lib.rs", "#[mutants::skip]\nfn f() {}\n")
-                .unwrap()
-                .len(),
+            keys(src),
+            [
+                "fn a: #[::mutants::skip]",
+                "fn b: #[cfg_attr(windows,mutants::skip)]",
+                "fn c: #[cfg_attr(any(unix,windows),::mutants::skip)]",
+            ]
+        );
+        // mutants:: attributes count even in test code.
+        assert_eq!(
+            keys("#[cfg(test)]\nmod t {\n    #[mutants::skip]\n    fn f() {}\n}\n").len(),
             1
         );
+    }
+
+    #[test]
+    fn only_a_last_segment_of_exactly_test_skips_a_function() {
+        let src =
+            "#[rstest]\nfn a() {}\n#[my_crate::no_test]\nfn b() {}\n#[sqlx::test]\nfn c() {}\n";
+        assert_eq!(keys(src), ["fn c: #[sqlx::test]"]);
+    }
+
+    #[test]
+    fn module_paths_count_outside_test_code() {
+        let src = "#[path = \"hidden.inc\"]\nmod hidden;\n#[cfg_attr(unix, path = \"u.rs\")]\nmod u;\n#[cfg(test)]\n#[path = \"tests.rs\"]\nmod tests;\n";
+        assert_eq!(
+            keys(src),
+            [
+                "mod hidden: #[path=\"hidden.inc\"]",
+                "mod u: #[cfg_attr(unix,path=\"u.rs\")]"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unparsable_cfg_attr_counts() {
+        assert_eq!(
+            keys("#[cfg_attr(unix, = x)]\nfn f() {}\n"),
+            ["fn f: #[cfg_attr(unix,=x)]"]
+        );
+    }
+
+    #[test]
+    fn code_cargo_mutants_skips_by_itself_counts() {
+        let src = [
+            "unsafe fn u() { work() }",
+            "unsafe fn empty() {}",
+            "fn new() -> u8 { 1 }",
+            "impl S { fn new() -> Self { S } unsafe fn m(&self) { work() } fn plain(&self) { work() } }",
+            "trait T { fn new() -> Self { make() } fn bare(); }",
+            "impl Default for S { fn default() -> Self { S } }",
+            "macro_rules! twice { ($x:expr) => { $x * 2 } }",
+            "fn f() { include!(\"gen.rs\"); }",
+        ]
+        .join("\n");
+        let found = find("src/lib.rs", &src).unwrap();
+        let summary: Vec<_> = found.iter().map(|e| (e.key.as_str(), e.line)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("fn u: unsafe fn", 1),
+                ("impl S::fn new: method named new", 4),
+                ("impl S::fn m: unsafe fn", 4),
+                ("trait T::fn new: method named new", 5),
+                ("impl Default for S: impl Default", 6),
+                ("macro twice: macro_rules!", 7),
+                ("fn f: include!(\"gen.rs\")", 8),
+            ]
+        );
+    }
+
+    #[test]
+    fn built_in_skips_in_test_code_do_not_count() {
+        let src = "#[cfg(test)]\nmod tests {\n    unsafe fn u() { w() }\n    impl Default for S { fn default() -> S { S } }\n    macro_rules! m { () => {} }\n}\n";
+        assert!(keys(src).is_empty());
     }
 
     #[test]

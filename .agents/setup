@@ -19,7 +19,8 @@ rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
 
 # Installs a release binary of a cargo subcommand into ~/.local/bin unless that
 # version is already there. Upgrading cargo-mutants can add mutants, so do it
-# in its own commit with a `Ratchet-Exemption:` trailer.
+# in its own commit with a `Ratchet-Exemption:` trailer, and keep its version
+# equal to CARGO_MUTANTS_VERSION in xtask/src/main.rs, which checks it.
 install_tool() {
   local name=$1 version=$2 url=$3 sha256=$4 tmp
   if "$HOME/.local/bin/$name" "${name#cargo-}" --version 2>/dev/null | grep -qx "$name $version"; then

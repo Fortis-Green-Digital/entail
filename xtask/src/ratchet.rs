@@ -112,6 +112,57 @@ pub fn difference(a: &Survivors, b: &Survivors) -> Vec<String> {
     extra
 }
 
+/// Fails unless `cargo mutants --version` printed the expected version, so a
+/// different install on `PATH` cannot change which mutants exist.
+pub fn check_version(output: &str, expected: &str) -> Result<(), String> {
+    let wanted = format!("cargo-mutants {expected}");
+    if output.trim() == wanted {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected `{wanted}` but `cargo mutants --version` printed `{}`; run .agents/setup",
+            output.trim()
+        ))
+    }
+}
+
+/// The part of `cargo metadata` output the membership check reads.
+#[derive(Deserialize)]
+struct Metadata {
+    /// The workspace's own packages.
+    packages: Vec<Package>,
+}
+
+/// One workspace package.
+#[derive(Deserialize)]
+struct Package {
+    /// The absolute path of its `Cargo.toml`.
+    manifest_path: String,
+}
+
+/// Tracked package manifests, relative to `root`, that are not workspace
+/// members. cargo-mutants never mutates such packages. The root manifest is
+/// left out: it is the workspace itself.
+pub fn packages_outside_workspace(
+    metadata: &str,
+    root: &str,
+    manifests: &[String],
+) -> Result<Vec<String>, String> {
+    let metadata: Metadata =
+        serde_json::from_str(metadata).map_err(|e| format!("cannot read cargo metadata: {e}"))?;
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let members: Vec<&str> = metadata
+        .packages
+        .iter()
+        .filter_map(|p| p.manifest_path.strip_prefix(&prefix))
+        .collect();
+    Ok(manifests
+        .iter()
+        .filter(|m| m.as_str() != "Cargo.toml" && !members.contains(&m.as_str()))
+        .cloned()
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +221,39 @@ apps/server/src/main.rs: replace main -> ExitCode with Default::default()
         assert_eq!(difference(&run, &baseline), ["a.rs: x", "a.rs: x"]);
         // Listed but gone: `y`.
         assert_eq!(difference(&baseline, &run), ["b.rs: y"]);
+    }
+
+    #[test]
+    fn only_the_pinned_version_passes() {
+        assert!(check_version("cargo-mutants 27.1.0\n", "27.1.0").is_ok());
+        assert!(check_version("cargo-mutants 27.1.01\n", "27.1.0").is_err());
+        assert!(check_version("cargo-mutants 27.2.0\n", "27.1.0").is_err());
+        assert!(check_version("", "27.1.0").is_err());
+    }
+
+    #[test]
+    fn packages_outside_the_workspace_are_reported() {
+        let metadata = r#"{"packages": [
+            {"manifest_path": "/w/libs/a/Cargo.toml"},
+            {"manifest_path": "/w/apps/b/Cargo.toml"}
+        ]}"#;
+        let manifests = [
+            "Cargo.toml",
+            "libs/a/Cargo.toml",
+            "apps/b/Cargo.toml",
+            "libs/dsl/Cargo.toml",
+        ]
+        .map(String::from);
+        assert_eq!(
+            packages_outside_workspace(metadata, "/w/", &manifests).unwrap(),
+            ["libs/dsl/Cargo.toml"]
+        );
+        assert!(
+            packages_outside_workspace(metadata, "/w", &manifests[..3])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(packages_outside_workspace("{}", "/w", &manifests).is_err());
     }
 
     #[test]

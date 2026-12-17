@@ -1,14 +1,29 @@
 #!/usr/bin/env bash
 # Runs entail's checks before a push, including the mutation ratchet.
-# `git push --no-verify` skips them; please don't.
+# `git push --no-verify` skips them; the nightly check catches what it skips.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-# The checks run on the working tree, so it must match what is being pushed.
-if ! git diff --quiet HEAD --; then
-  echo "pre-push: commit or stash your changes first; the checks run on the working tree" >&2
+# The checks run on the working tree, so it must be exactly HEAD: no edits
+# and no untracked files, which cargo-mutants would copy into its test tree.
+if [ -n "$(git status --porcelain)" ]; then
+  echo "pre-push: commit, stash, or delete your changes and untracked files first; the checks run on the working tree" >&2
   exit 1
 fi
+
+# Git lists each ref being pushed on stdin. Every one must point at HEAD,
+# because HEAD is what the checks test. Deleting a remote ref is allowed.
+head=$(git rev-parse HEAD)
+while read -r local_ref local_sha remote_ref _; do
+  if [[ $local_sha =~ ^0+$ ]]; then
+    continue
+  fi
+  commit=$(git rev-parse --verify --quiet "$local_sha^{commit}" || echo "$local_sha")
+  if [ "$commit" != "$head" ]; then
+    echo "pre-push: $local_ref is not HEAD; check it out and push it from there so the checks test it ($remote_ref)" >&2
+    exit 1
+  fi
+done
 
 cargo fmt --check
 cargo clippy --all-targets -- -Dwarnings

@@ -13,8 +13,11 @@ use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
 
-/// The committed list of mutants that no test catches yet.
-const BASELINE: &str = "mutants-baseline.txt";
+use guard::BASELINE;
+
+/// The cargo-mutants version the baseline was made with. Keep equal to the
+/// version `.agents/setup` installs; upgrading it can add mutants.
+const CARGO_MUTANTS_VERSION: &str = "27.1.0";
 
 /// Where cargo-mutants writes the results of a run.
 const OUTCOMES: &str = "mutants.out/outcomes.json";
@@ -67,6 +70,36 @@ fn main() -> ExitCode {
 
 /// Runs cargo-mutants on the workspace and applies the ratchet.
 fn mutants() -> Result<(), String> {
+    let version = Command::new("cargo")
+        .args(["mutants", "--version"])
+        .output()
+        .map_err(|e| format!("cannot run cargo mutants: {e}"))?;
+    ratchet::check_version(
+        &String::from_utf8_lossy(&version.stdout),
+        CARGO_MUTANTS_VERSION,
+    )?;
+    let metadata = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+    let root =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let manifests: Vec<String> = git(&["ls-files", "-z", "--", "Cargo.toml", "*/Cargo.toml"])?
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let outside = ratchet::packages_outside_workspace(
+        &String::from_utf8_lossy(&metadata.stdout),
+        &root.to_string_lossy(),
+        &manifests,
+    )?;
+    if !outside.is_empty() {
+        return Err(format!(
+            "these packages are not workspace members, so their mutants would not run: {}",
+            outside.join(", ")
+        ));
+    }
     let status = Command::new("cargo")
         .args(["mutants", "--workspace"])
         .status()
@@ -128,13 +161,14 @@ fn guard(base: &str, all: bool) -> Result<(), String> {
     range.extend(exclude.iter().map(String::as_str));
     let commits = git(&range)?;
 
+    let mut blobs = HashMap::new();
     let mut snapshots = HashMap::new();
     let mut problems = Vec::new();
     for commit in commits.lines() {
         let parent_revs = parents(commit)?;
         for rev in parent_revs.iter().map(String::as_str).chain([commit]) {
             if !snapshots.contains_key(rev) {
-                snapshots.insert(rev.to_owned(), snapshot(rev)?);
+                snapshots.insert(rev.to_owned(), snapshot(rev, &mut blobs)?);
             }
         }
         let parent_snapshots: Vec<_> = parent_revs
@@ -150,7 +184,7 @@ fn guard(base: &str, all: bool) -> Result<(), String> {
         );
         snapshots.extend(parent_revs.into_iter().zip(parent_snapshots));
     }
-    problems.extend(guard::unexplained(&snapshot("HEAD")?));
+    problems.extend(guard::tree_problems(&snapshot("HEAD", &mut blobs)?));
 
     let checked = commits.lines().count();
     if problems.is_empty() {
@@ -167,22 +201,16 @@ fn parents(commit: &str) -> Result<Vec<String>, String> {
     Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
 }
 
-/// Reads the files the guard compares at `rev`.
-fn snapshot(rev: &str) -> Result<guard::Snapshot, String> {
-    let show = |path: &str| git(&["show", &format!("{rev}:{path}")]).unwrap_or_default();
-    let files = git(&["ls-tree", "-r", "--name-only", rev])?;
-    Ok(guard::Snapshot {
-        baseline: show(BASELINE),
-        gate_files: files
-            .lines()
-            .filter(|path| guard::is_gate_file(path))
-            .map(|path| (path.to_owned(), show(path)))
-            .collect(),
-        sources: files
-            .lines()
-            .filter(|path| path.ends_with(".rs"))
-            .map(|path| (path.to_owned(), show(path)))
-            .collect(),
+/// Reads the files the guard compares at `rev`, caching blobs by ID.
+fn snapshot(rev: &str, blobs: &mut HashMap<String, String>) -> Result<guard::Snapshot, String> {
+    let tree = git(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    guard::snapshot_from(&tree, |id| {
+        if let Some(blob) = blobs.get(id) {
+            return Ok(blob.clone());
+        }
+        let blob = git(&["cat-file", "blob", id])?;
+        blobs.insert(id.to_owned(), blob.clone());
+        Ok(blob)
     })
 }
 
