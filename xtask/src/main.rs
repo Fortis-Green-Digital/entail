@@ -1,11 +1,13 @@
 //! Project checks for entail, run as `cargo xtask <command>`.
 //!
-//! This file only runs git and cargo. The rules live in `ratchet.rs` and
-//! `guard.rs`, which have the tests.
+//! This file only runs git and cargo. The rules live in `ratchet.rs`,
+//! `guard.rs`, and `exemptions.rs`, which have the tests.
 
+mod exemptions;
 mod guard;
 mod ratchet;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -13,9 +15,6 @@ use clap::{Parser, Subcommand};
 
 /// The committed list of mutants that no test catches yet.
 const BASELINE: &str = "mutants-baseline.txt";
-
-/// cargo-mutants' configuration file.
-const MUTANTS_CONFIG: &str = ".cargo/mutants.toml";
 
 /// Where cargo-mutants writes the results of a run.
 const OUTCOMES: &str = "mutants.out/outcomes.json";
@@ -33,12 +32,15 @@ struct Cli {
 enum Task {
     /// Run every mutant and compare the survivors with mutants-baseline.txt.
     Mutants,
-    /// Fail if the mutation gate is looser than at the merge base, unless a
-    /// commit since then has a `Ratchet-Exemption: <reason>` trailer.
+    /// Fail if a commit since the merge base loosens the mutation gate
+    /// without its own `Ratchet-Exemption: <reason>` trailer.
     Guard {
         /// The branch to compare with.
         #[arg(default_value = "origin/main")]
         base: String,
+        /// Check every commit since the ratchet began, ignoring `base`.
+        #[arg(long)]
+        all: bool,
     },
     /// Report test coverage per file. Never fails on low coverage.
     Coverage,
@@ -51,7 +53,7 @@ fn main() -> ExitCode {
     std::env::set_current_dir(root).expect("enter the workspace root");
     let result = match Cli::parse().task {
         Task::Mutants => mutants(),
-        Task::Guard { base } => guard(&base),
+        Task::Guard { base, all } => guard(&base, all),
         Task::Coverage => coverage(),
     };
     match result {
@@ -108,35 +110,79 @@ fn mutants() -> Result<(), String> {
     }
 }
 
-/// Compares the gate at HEAD with the merge base of `base` and HEAD.
-fn guard(base: &str) -> Result<(), String> {
-    let merge_base = git(&["merge-base", base, "HEAD"])?.trim().to_owned();
-    let range = format!("{merge_base}..HEAD");
-    let messages = git(&["log", "--format=%B%x00", &range])?
-        .split('\0')
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let problems = guard::check(&snapshot(&merge_base)?, &snapshot("HEAD")?, &messages);
+/// Checks each commit after the merge base with `base`, or with `all`, each
+/// commit since the one that added the baseline, then the reasons at HEAD.
+fn guard(base: &str, all: bool) -> Result<(), String> {
+    let exclude = if all {
+        let added = git(&["log", "--diff-filter=A", "--format=%H", "--", BASELINE])?;
+        let first = added
+            .lines()
+            .last()
+            .ok_or(format!("no commit adds {BASELINE}"))?
+            .to_owned();
+        parents(&first)?
+    } else {
+        vec![git(&["merge-base", base, "HEAD"])?.trim().to_owned()]
+    };
+    let mut range = vec!["rev-list", "--reverse", "--topo-order", "HEAD", "--not"];
+    range.extend(exclude.iter().map(String::as_str));
+    let commits = git(&range)?;
+
+    let mut snapshots = HashMap::new();
+    let mut problems = Vec::new();
+    for commit in commits.lines() {
+        let parent_revs = parents(commit)?;
+        for rev in parent_revs.iter().map(String::as_str).chain([commit]) {
+            if !snapshots.contains_key(rev) {
+                snapshots.insert(rev.to_owned(), snapshot(rev)?);
+            }
+        }
+        let parent_snapshots: Vec<_> = parent_revs
+            .iter()
+            .map(|rev| snapshots.remove(rev).unwrap())
+            .collect();
+        let message = git(&["log", "-1", "--format=%B", commit])?;
+        let found = guard::check_commit(&parent_snapshots, &snapshots[commit], &message);
+        problems.extend(
+            found
+                .into_iter()
+                .map(|problem| format!("{}: {problem}", &commit[..8])),
+        );
+        snapshots.extend(parent_revs.into_iter().zip(parent_snapshots));
+    }
+    problems.extend(guard::unexplained(&snapshot("HEAD")?));
+
+    let checked = commits.lines().count();
     if problems.is_empty() {
-        println!("The mutation gate is no looser than at {base}.");
+        println!("Commits checked: {checked}. None loosens the mutation gate without a reason.");
         return Ok(());
     }
     problems.iter().for_each(|problem| eprintln!("  {problem}"));
     Err("the mutation gate got looser".into())
 }
 
+/// The parents of a commit.
+fn parents(commit: &str) -> Result<Vec<String>, String> {
+    let line = git(&["rev-list", "--parents", "-n", "1", commit])?;
+    Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
+}
+
 /// Reads the files the guard compares at `rev`.
 fn snapshot(rev: &str) -> Result<guard::Snapshot, String> {
     let show = |path: &str| git(&["show", &format!("{rev}:{path}")]).unwrap_or_default();
-    let sources = git(&["ls-tree", "-r", "--name-only", rev])?
-        .lines()
-        .filter(|path| path.ends_with(".rs"))
-        .map(|path| (path.to_owned(), show(path)))
-        .collect();
+    let files = git(&["ls-tree", "-r", "--name-only", rev])?;
     Ok(guard::Snapshot {
         baseline: show(BASELINE),
-        mutants_config: show(MUTANTS_CONFIG),
-        sources,
+        gate_files: files
+            .lines()
+            .filter(|path| guard::is_gate_file(path))
+            .map(|path| (path.to_owned(), show(path)))
+            .collect(),
+        sources: files
+            .lines()
+            .filter(|path| path.ends_with(".rs"))
+            .map(|path| (path.to_owned(), show(path)))
+            .collect(),
     })
 }
 

@@ -26,9 +26,9 @@ a pinned binary), `libs/codegen` (type emitters).
 ## Decisions
 
 - **Rust** for the core. TypeScript only for a web UI, if one is needed.
-- **Cargo builds everything.** Bazel was removed: it duplicated what Cargo
-  does for a Rust-only workspace and made mutation testing depend on a
-  third-party rule. Declare dependency versions once in the root
+- **Cargo builds everything.** For a Rust-only workspace it covers building,
+  testing, linting, mutation testing, and coverage, so there is no second
+  build system. Declare dependency versions once in the root
   `[workspace.dependencies]`; crates use `.workspace = true`.
 - **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
@@ -60,18 +60,34 @@ a pinned binary), `libs/codegen` (type emitters).
   listed and on a listed line that no longer survives, so delete the line
   when your test kills it. When a full run takes over 3 minutes, switch the
   hook to `cargo mutants --in-diff` and run the full set on a schedule.
-- **Loosening the gate needs a reason in history.** `cargo xtask guard` fails
-  when, compared with the merge base on `origin/main`, `mutants-baseline.txt`
-  gained a line, Rust sources gained a `mutants::skip` or
-  `mutants::exclude_re` attribute, or `.cargo/mutants.toml` changed, unless a
-  commit in the push has a `Ratchet-Exemption: <reason>` trailer. Every such
-  attribute also needs a `// mutants: <reason>` comment on its line or the
-  line above. Upgrade cargo-mutants (pinned in `.agents/setup`) in its own
-  commit with the trailer, because new versions add mutants.
+- **Each commit that loosens the gate says why.** `cargo xtask guard` compares
+  every commit since the merge base on `origin/main` with its parent. A commit
+  loosens the gate when `mutants-baseline.txt` gains a line, when it adds an
+  exemption, or when it changes anything under `xtask/`, `.githooks/`, or
+  `.cargo/`, which decide how mutants run. Such a commit needs its own
+  `Ratchet-Exemption: <reason>` trailer; a trailer on another commit in the
+  push does not count. Exemptions are `mutants::skip` and `mutants::exclude_re`
+  attributes, including inside `cfg_attr`, and attributes whose name ends in
+  `test` outside `#[cfg(test)]` code, which cargo-mutants also skips. Each is
+  keyed by the item it marks, so moving code is free but swapping which
+  function is skipped is not. Every exemption needs a `// mutants: <reason>`
+  comment on its line or the line above. Upgrade cargo-mutants (pinned in
+  `.agents/setup`) in its own commit with the trailer, because new versions
+  add mutants.
 - **No CI yet.** `.githooks/pre-push` runs fmt, clippy, tests, the guard, and
-  the mutation run; `.agents/setup` sets `core.hooksPath`. `--no-verify`
-  skips it, so the hook is a default, not a guarantee. The server runs in an
-  Amp orb as a supervised service.
+  the mutation run. `.agents/setup` sets `core.hooksPath` in orbs; in any
+  other clone, run `git config core.hooksPath .githooks` once. `--no-verify`
+  skips the hook and Amp-hosted repositories have no server-side hooks, so an
+  Amp schedule checks `origin/main` every night at 02:00 London time with
+  `cargo xtask guard --all` and the full mutation run, and notifies the owner
+  of any failure or new exemption. Approval of a trailer's reason is left to
+  review once the project has a second contributor. The server runs in an Amp
+  orb as a supervised service.
+- **Estimate in agent time.** Give estimates as the agent's working time, kept
+  apart from review and waiting on people, as a range with what drives its
+  upper end. Base them on how long similar work in this repository took, from
+  commit times and tool run lengths, not on how long a person would need.
+  Record the actual time beside the estimate when the work lands.
 
 ## Commands
 
@@ -80,8 +96,8 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --check                       # cargo fmt to fix
 cargo clippy --all-targets -- -Dwarnings
-cargo xtask mutants                     # mutation run + baseline check (~50 s)
-cargo xtask guard                       # gate no looser than origin/main
+cargo xtask mutants                     # mutation run + baseline check (~80 s)
+cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 cargo run -p entail -- check examples/thermostat.entail
 ```
