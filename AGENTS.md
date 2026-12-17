@@ -12,9 +12,8 @@ The tree is organised by product area, not by language.
 
 ```text
 apps/cli/       `entail` binary: `entail check <files>`, printed with ariadne
-apps/server/    axum HTTP server: POST /check returns {"diagnostics": [...]}
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
-libs/check/     check_source(): parse + checks; the CLI and server both call it
+libs/check/     check_source(): parse + checks; the CLI calls it
 xtask/          `cargo xtask`: the mutation ratchet, its guard, and coverage
 examples/       sample specs
 ```
@@ -52,7 +51,7 @@ a pinned binary), `libs/codegen` (type emitters).
   lint cannot reject an `about` or `help` attribute; that part is review.
 - **Tests** are inline `#[cfg(test)]` modules. Each mutant is tested only
   against its own package's tests, so a library's tests must catch its
-  mutants; tests in the CLI or server that call it do not count.
+  mutants; tests in the CLI that call it do not count.
 - **Mutation testing is the ratchet; coverage only reports.** cargo-mutants
   runs every mutant on every push. `mutants-baseline.txt` lists the mutants
   no test catches yet, as `<file>: <description>` without line and column,
@@ -102,8 +101,7 @@ a pinned binary), `libs/codegen` (type emitters).
   checks with plain git, not the repository's code, that every commit
   changing `xtask/`, `.githooks/`, or `.cargo/` has a trailer. It notifies
   the owner of any failure or new exemption. Approval of a trailer's reason
-  is left to review once the project has a second contributor. The server
-  runs in an Amp orb as a supervised service.
+  is left to review once the project has a second contributor.
 - **Estimate in agent time.** Give estimates as the agent's working time, kept
   apart from review and waiting on people, as a range with what drives its
   upper end. Base them on how long similar work in this repository took, from
@@ -122,14 +120,3 @@ cargo xtask guard                       # commits since origin/main; --all for a
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 cargo run -p entail -- check examples/thermostat.entail
 ```
-
-In an orb, run the server with:
-
-```sh
-cargo build --release -p entail-server
-amp orb service start entail-server --command "$PWD/target/release/entail-server" --portal
-```
-
-The server listens on `$PORT` (default 8080). `POST /check` takes spec source
-up to 1 MB; a body that is too large or not UTF-8 gets `{"error": "..."}`
-with status 413 or 400.

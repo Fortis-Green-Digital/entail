@@ -1,4 +1,4 @@
-//! Checks on parsed specs. The CLI and the server both call [`check_source`].
+//! Checks on parsed specs. The CLI calls [`check_source`].
 
 use std::collections::HashSet;
 
