@@ -107,6 +107,8 @@ mod tests {
         for (body, status) in [
             (vec![0xff, 0xfe], StatusCode::BAD_REQUEST),
             (oversized, StatusCode::PAYLOAD_TOO_LARGE),
+            // A literal, so a wrong MAX_BODY_BYTES cannot move the test with it.
+            (vec![b' '; 1024 * 1024], StatusCode::OK),
         ] {
             let response = app()
                 .oneshot(Request::post("/check").body(Body::from(body)).unwrap())
@@ -115,7 +117,11 @@ mod tests {
             assert_eq!(response.status(), status);
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert!(json["error"].is_string(), "{json}");
+            assert_eq!(
+                json["error"].is_string(),
+                status != StatusCode::OK,
+                "{json}"
+            );
         }
     }
 }

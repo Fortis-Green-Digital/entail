@@ -5,5 +5,4 @@
 # and on a listed line that no longer survives. `cargo xtask guard` fails when
 # a line is added, unless a commit has a `Ratchet-Exemption: <reason>` trailer.
 apps/cli/src/main.rs: replace main -> ExitCode with Default::default()
-apps/server/src/main.rs: replace * with +
 apps/server/src/main.rs: replace main -> ExitCode with Default::default()
