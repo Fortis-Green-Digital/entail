@@ -35,8 +35,14 @@ struct Cli {
 /// The checks.
 #[derive(Subcommand)]
 enum Task {
-    /// Run every mutant and compare the survivors with mutants-baseline.txt.
-    Mutants,
+    /// Run the mutants and compare the survivors with mutants-baseline.txt.
+    Mutants {
+        /// Run only the mutants in code changed since the merge base with
+        /// this branch. New survivors still fail; stale baseline lines are
+        /// left to a full run.
+        #[arg(long, value_name = "BASE")]
+        in_diff: Option<String>,
+    },
     /// Fail if a commit since the merge base loosens the mutation gate
     /// without its own `Ratchet-Exemption: <reason>` trailer.
     Guard {
@@ -61,7 +67,7 @@ fn main() -> ExitCode {
         .expect("xtask is in the workspace");
     std::env::set_current_dir(root).expect("enter the workspace root");
     let result = match Cli::parse().task {
-        Task::Mutants => mutants(),
+        Task::Mutants { in_diff } => mutants(in_diff.as_deref()),
         Task::Guard { base, all } => guard(&base, all),
         Task::Coverage => coverage(),
         Task::Arch => arch(),
@@ -75,8 +81,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs cargo-mutants on the workspace and applies the ratchet.
-fn mutants() -> Result<(), String> {
+/// Runs cargo-mutants on the workspace, or with `in_diff` only on code changed
+/// since the merge base with that branch, and applies the ratchet.
+fn mutants(in_diff: Option<&str>) -> Result<(), String> {
     let version = Command::new("cargo")
         .args(["mutants", "--version"])
         .output()
@@ -107,8 +114,54 @@ fn mutants() -> Result<(), String> {
             outside.join(", ")
         ));
     }
+    // An earlier run's results must never stand in for this one's.
+    for old in ["mutants.out", "mutants.out.old"] {
+        if Path::new(old).exists() {
+            std::fs::remove_dir_all(old).map_err(|e| format!("cannot remove {old}: {e}"))?;
+        }
+    }
+    let mut args = vec!["mutants".to_owned(), "--workspace".to_owned()];
+    if let Some(base) = in_diff {
+        let commit = format!("{base}^{{commit}}");
+        if git(&["rev-parse", "--verify", "--quiet", &commit]).is_err() {
+            return Err(format!(
+                "cannot find {base} to compare with; run `git fetch origin` first"
+            ));
+        }
+        let merge_base = git(&["merge-base", base, "HEAD"])?;
+        // Plain text, whatever the user's diff settings or .gitattributes say.
+        let diff = git(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            merge_base.trim(),
+            "HEAD",
+        ])?;
+        std::fs::create_dir_all("target").map_err(|e| format!("cannot create target: {e}"))?;
+        std::fs::write("target/mutants.diff", diff)
+            .map_err(|e| format!("cannot write target/mutants.diff: {e}"))?;
+        args.extend(["--in-diff".to_owned(), "target/mutants.diff".to_owned()]);
+        // cargo-mutants writes no results when the diff has no mutants, so
+        // ask it first; a run that then writes no results fails below.
+        let list = Command::new("cargo")
+            .args(&args)
+            .arg("--list")
+            .output()
+            .map_err(|e| format!("cannot run cargo mutants: {e}"))?;
+        if !list.status.success() {
+            return Err(format!("cargo mutants --list failed: {}", list.status));
+        }
+        if ratchet::count_listed(&String::from_utf8_lossy(&list.stdout)) == 0 {
+            println!("The changes since {base} have no mutants to test.");
+            return Ok(());
+        }
+    }
     let status = Command::new("cargo")
-        .args(["mutants", "--workspace"])
+        .args(&args)
         .status()
         .map_err(|e| format!("cannot run cargo mutants: {e}"))?;
     // 2 means mutants were missed and 3 that some timed out; the ratchet
@@ -127,7 +180,7 @@ fn mutants() -> Result<(), String> {
         println!("timed out (counted as caught): {name}");
     }
     let new = ratchet::difference(&run.survivors, &baseline);
-    let gone = ratchet::difference(&baseline, &run.survivors);
+    let gone = ratchet::stale(&baseline, &run.survivors, in_diff.is_none());
     if !new.is_empty() {
         eprintln!(
             "\nNew survivors. Add a test that catches each one; diffs are in mutants.out/diff/:"

@@ -30,4 +30,5 @@ cargo clippy --all-targets -- -Dwarnings
 cargo test --workspace
 cargo xtask guard
 cargo xtask arch
-cargo xtask mutants
+# Only the mutants in this push's changes; the nightly check runs them all.
+cargo xtask mutants --in-diff origin/main

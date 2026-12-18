@@ -98,15 +98,18 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   against its own package's tests, so a library's tests must catch its
   mutants; tests in the CLI that call it do not count.
 - **Mutation testing is the ratchet; coverage only reports.** cargo-mutants
-  runs every mutant on every push. `mutants-baseline.txt` lists the mutants
+  runs on every push. `mutants-baseline.txt` lists the mutants
   no test catches yet, as `<file>: <description>` without line and column,
   and may only shrink. `cargo xtask mutants` fails on a survivor that is not
   listed and on a listed line that no longer survives, so delete the line
   when your test kills it. It also fails unless cargo-mutants is exactly the
   pinned version and every tracked package is a workspace member, because
-  either change alters which mutants exist. When a full run takes over 3
-  minutes, switch the hook to `cargo mutants --in-diff` and run the full set
-  on a schedule.
+  either change alters which mutants exist. The full run passed 3
+  minutes, so the pre-push hook runs `cargo xtask mutants --in-diff
+  origin/main`: only mutants in code changed since the merge base, which
+  still fails on a new survivor but cannot see a stale baseline line or an
+  untouched mutant that a removed test lets survive. The nightly check runs
+  the full set and catches those.
 - **Each commit that loosens the gate says why.** `cargo xtask guard` compares
   every commit since the merge base on `origin/main` with its parent. A commit
   loosens the gate when `mutants-baseline.txt` gains a line, when it adds an
@@ -161,7 +164,8 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --check                       # cargo fmt to fix
 cargo clippy --all-targets -- -Dwarnings
-cargo xtask mutants                     # mutation run + baseline check (~180 s)
+cargo xtask mutants                     # full mutation run + baseline check (~210 s)
+cargo xtask mutants --in-diff origin/main  # only changed code; what pre-push runs
 cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask arch                        # hexagonal layers: crate graph + compiled core source
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/

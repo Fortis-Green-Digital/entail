@@ -112,6 +112,22 @@ pub fn difference(a: &Survivors, b: &Survivors) -> Vec<String> {
     extra
 }
 
+/// How many mutants `cargo mutants --list` printed, one per line.
+pub fn count_listed(list: &str) -> usize {
+    list.lines().filter(|line| !line.trim().is_empty()).count()
+}
+
+/// Baseline lines that no longer survive, which must be deleted. A run of only
+/// the mutants in a diff cannot tell, because it skips most listed mutants, so
+/// it reports none; the full run, nightly and on request, does.
+pub fn stale(baseline: &Survivors, survivors: &Survivors, whole_run: bool) -> Vec<String> {
+    if whole_run {
+        difference(baseline, survivors)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Fails unless `cargo mutants --version` printed the expected version, so a
 /// different install on `PATH` cannot change which mutants exist.
 pub fn check_version(output: &str, expected: &str) -> Result<(), String> {
@@ -166,6 +182,21 @@ pub fn packages_outside_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_listed_mutants() {
+        let list = "a.rs:1:5: replace f -> u8 with 0\n\na.rs:1:5: replace f -> u8 with 1\n";
+        assert_eq!(count_listed(list), 2);
+        assert_eq!(count_listed(" \n"), 0);
+    }
+
+    #[test]
+    fn only_a_whole_run_finds_stale_baseline_lines() {
+        let baseline = parse_baseline("a.rs: x\na.rs: x\nb.rs: y\n");
+        let survivors = parse_baseline("a.rs: x\n");
+        assert_eq!(stale(&baseline, &survivors, true), ["a.rs: x", "b.rs: y"]);
+        assert_eq!(stale(&baseline, &survivors, false), Vec::<String>::new());
+    }
 
     /// Outcomes recorded from cargo-mutants 27.1.0 on this workspace, with
     /// each outcome cut down to its scenario and summary.
