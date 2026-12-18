@@ -7,9 +7,21 @@
 //!   the Thermostat shall "log every reading"
 //! }
 //! ```
+//!
+//! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 
-use std::fmt;
-use std::ops::Range;
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::ops::Range;
 
 use chumsky::error::RichPattern;
 use chumsky::input::{Input, ValueInput};

@@ -1,6 +1,18 @@
 //! Checks on parsed specs. The CLI calls [`check_source`].
+//!
+//! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 
-use std::collections::HashSet;
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use entail_dsl::{Diagnostic, Spec};
 
@@ -13,7 +25,7 @@ pub fn check_source(src: &str) -> Vec<Diagnostic> {
 }
 
 fn duplicate_ids(spec: &Spec) -> Vec<Diagnostic> {
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     let mut diagnostics = Vec::new();
     for req in &spec.requirements {
         if !seen.insert(req.id.text.as_str()) {
@@ -30,6 +42,7 @@ fn duplicate_ids(spec: &Spec) -> Vec<Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     #[test]
     fn flags_each_repeat_of_an_id_after_the_first() {
