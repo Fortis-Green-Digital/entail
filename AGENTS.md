@@ -14,17 +14,62 @@ The tree is organised by product area, not by language.
 apps/cli/       `entail` binary: `entail check <files>`, printed with ariadne
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
 libs/check/     check_source(): parse + checks; the CLI calls it
-xtask/          `cargo xtask`: the mutation ratchet, its guard, and coverage
+xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
+                check, and coverage
 examples/       sample specs
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
-the DSL), `libs/ontology` (AST → RDF/OWL), `libs/verify` (AST → SMT-LIB, z3 as
-a pinned binary), `libs/codegen` (type emitters).
+the DSL), `libs/ontology` (AST → RDF/OWL), `libs/verify` (AST → SMT-LIB and
+a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
+`libs/codegen` (type emitters that return text; the CLI writes the files).
+`.agents/setup` must install the pinned z3, with its sha256, before
+`adapters/z3` lands, because the adapter's own tests must kill its mutants.
 
 ## Decisions
 
 - **Rust** for the core. TypeScript only for a web UI, if one is needed.
+- **Hexagonal layers, by directory.** `libs/` is the core: the domain and
+  its ports, as traits. Core crates are `#![no_std]` with
+  `#![forbid(unsafe_code)]`, so they cannot touch files, the network,
+  processes, the environment, threads, or the clock; they take data and
+  return data. `adapters/` implement ports with I/O and depend only on core
+  crates. `apps/` wire adapters to the core and may depend on both. Add a
+  port only when a core crate needs a result from outside, like a solver
+  verdict. `cargo xtask arch` checks this. Rule 1 reads the resolved crate
+  graph: core crates may depend directly only on core crates and on the
+  allowlist in `xtask/src/arch.rs` (chumsky, logos, serde); every package
+  they build with, however indirectly, must come from crates.io and be
+  unpacked in cargo's registry, so a `[patch]`, a git or path source, or a
+  `[source]` replacement such as `cargo vendor` fails; and they may have
+  only a library target, since a build script or proc macro can emit code
+  that uses `std`. "Unpacked in cargo's registry" means the crates.io
+  directory, `index.crates.io-<hash>`, so a mirror registry fails too. Allowing a crate accepts its whole crates.io dependency
+  tree. Rule 2 runs `cargo check` on the core libraries and reads every
+  file rustc's dep-info lists, so `include!`, `#[path]`, and `[lib] path`
+  cannot hide a file, and a dep-info line it cannot read fails. Every file
+  must really be inside the package, after symlinks, so a core crate cannot
+  read `/etc/hostname` or another package's source at build time. The
+  crate root keeps `#![no_std]` and a `forbid` that lists `unsafe_code`.
+  Outside `#[cfg(test)]` items, no token is `std`, not even in a macro or as
+  a field name. Strings inside attributes other than `doc` are read as
+  code too, because derives such as serde's parse some back into code, so
+  `#[must_use = "..."]` text may not say `std` either. serde keys whose
+  value serde compiles as code (`bound`, `with`, `serialize_with`,
+  `deserialize_with`, `skip_serializing_if`, `default = ...`, `from`,
+  `into`, `try_from`, `getter`, `remote`, `crate`) are banned; name keys
+  such as `rename` are fine, and other shaping belongs in an app or
+  adapter. No token is `cfg`, `cfg_attr`, or `cfg_select` except in the
+  attribute `#[cfg(test)]` written out in full, which also rules out
+  `cfg!`, so every build compiles, and the check reads, the same code. Core
+  crates define no `macro_rules!`, because a macro can assemble any banned
+  token or attribute from pieces the check sees apart, and read no
+  `env!` or `option_env!`. Files a core crate includes, even with
+  `include_str!`, are read the same way, so they must be Rust tokens that
+  never say `std`; pass other data in from an app or adapter. Changing the
+  allowlist or rules changes `xtask/`, so it needs a `Ratchet-Exemption:`
+  trailer. The check cannot tell whether an app holds domain logic; that is
+  review.
 - **Cargo builds everything.** For a Rust-only workspace it covers building,
   testing, linting, mutation testing, and coverage, so there is no second
   build system. Declare dependency versions once in the root
@@ -97,7 +142,8 @@ a pinned binary), `libs/codegen` (type emitters).
   the hook, Amp-hosted repositories have no server-side hooks, and the guard
   is built from the code it checks, so a commit can switch it off. An Amp
   schedule therefore checks `origin/main` every night at 02:00 London time:
-  it runs `cargo xtask guard --all` and the full mutation run, and separately
+  it runs `cargo xtask guard --all`, `cargo xtask arch`, and the full
+  mutation run, and separately
   checks with plain git, not the repository's code, that every commit
   changing `xtask/`, `.githooks/`, or `.cargo/` has a trailer. It notifies
   the owner of any failure or new exemption. Approval of a trailer's reason
@@ -115,8 +161,9 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --check                       # cargo fmt to fix
 cargo clippy --all-targets -- -Dwarnings
-cargo xtask mutants                     # mutation run + baseline check (~80 s)
+cargo xtask mutants                     # mutation run + baseline check (~180 s)
 cargo xtask guard                       # commits since origin/main; --all for all history
+cargo xtask arch                        # hexagonal layers: crate graph + compiled core source
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 cargo run -p entail -- check examples/thermostat.entail
 cargo run -p entail -- check --format json examples/thermostat.entail
