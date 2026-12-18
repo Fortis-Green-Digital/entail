@@ -1,0 +1,3 @@
+req A-1 { the Heater shall "turn on" }
+stray words here
+req A-2 { the Heater shall "turn off" }

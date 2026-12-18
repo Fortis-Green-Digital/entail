@@ -1,0 +1,2 @@
+req A-1 { the Heater "turn on" }
+req A-2 { the Heater shall "turn off" }

@@ -1,0 +1,4 @@
+// Comments are ignored.
+req THERM-001 {
+  the Thermostat shall "log every reading"
+}

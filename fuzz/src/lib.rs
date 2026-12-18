@@ -221,6 +221,22 @@ mod tests {
         );
     }
 
+    /// Every committed seed keeps every property, so `cargo test` replays
+    /// what the fuzzer starts from, and any minimised finding added there.
+    #[test]
+    fn every_seed_keeps_every_property() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/seeds/check_file");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let data = std::fs::read(&path).unwrap();
+            let checked = check_file(&data, entail_dsl::parse, entail_check::check_source);
+            assert_eq!(checked, Ok(()), "{}", path.display());
+            seeds += 1;
+        }
+        assert!(seeds >= 13, "found only {seeds} seeds in {dir}");
+    }
+
     #[test]
     fn check_file_checks_each_property_and_skips_input_that_is_not_utf8() {
         let real = |src: &str| {
