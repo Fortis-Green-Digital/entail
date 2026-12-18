@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "apps/cli",
+    "fuzz",
     "libs/check",
     "libs/dsl",
     "xtask",
@@ -18,6 +19,7 @@ publish = false
 ariadne = "0.6.0"
 chumsky = "0.14.2"
 clap = { version = "4.6.10", features = ["derive"] }
+libfuzzer-sys = "0.4.13"
 logos = "0.16.2"
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"

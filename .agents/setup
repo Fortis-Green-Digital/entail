@@ -34,13 +34,18 @@ install_tool() {
   rm -rf "$tmp"
 }
 
-step "cargo-mutants and cargo-llvm-cov"
+step "cargo-mutants, cargo-llvm-cov, and cargo-fuzz"
 install_tool cargo-mutants 27.1.0 \
   https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz \
   dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
 install_tool cargo-llvm-cov 0.9.4 \
   https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz \
   d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+# The only Linux release is built for musl and defaults to a musl target, so
+# every `cargo fuzz` command passes --target x86_64-unknown-linux-gnu.
+install_tool cargo-fuzz 0.13.2 \
+  https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz \
+  b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
 
 step "cargo fetch"
 cargo fetch --locked

@@ -1,0 +1,23 @@
+[package]
+name = "entail-fuzz"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tells cargo-fuzz this is its fuzz directory.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+entail-check.workspace = true
+entail-dsl.workspace = true
+libfuzzer-sys.workspace = true
+
+[[bin]]
+name = "check_file"
+path = "fuzz_targets/check_file.rs"
+test = false
+doc = false
+bench = false
