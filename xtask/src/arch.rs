@@ -1,7 +1,9 @@
 //! Checks that the crates follow the hexagonal layers in AGENTS.md: core
 //! crates under `libs/` do no I/O and build only on core crates and
 //! crates.io packages; adapters under `adapters/` and apps under `apps/` do
-//! the I/O.
+//! the I/O. The fuzz crate in `fuzz/` is test code: it depends only on core
+//! crates and its allowlist, by any kind of dependency, and nothing depends
+//! on it.
 //!
 //! Rule 1 reads the resolved crate graph from `cargo metadata`, so a renamed
 //! dependency or a `[patch]` is judged by the package it resolves to. Rule 2
@@ -26,8 +28,13 @@ use crate::exemptions::{compact, is_cfg_test};
 /// The third-party packages a core crate may depend on directly.
 const CORE_ALLOWLIST: &[&str] = &["chumsky", "logos", "serde"];
 
+/// The packages outside the workspace a fuzz crate may depend on directly.
+/// Resolver 3 unifies features, so a feature the fuzz crate turned on in a
+/// package the product shares, such as chumsky, would change the product.
+const FUZZ_ALLOWLIST: &[&str] = &["arbitrary", "libfuzzer-sys"];
+
 /// The `source` cargo reports for a package from crates.io. Every package a
-/// core crate builds with, however indirectly, must come from here.
+/// core or fuzz crate builds with, however indirectly, must come from here.
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// The directory under `$CARGO_HOME/registry/src` that cargo unpacks
@@ -52,6 +59,8 @@ enum Layer {
     App,
     /// `xtask`: project checks, which are not part of the product.
     Tooling,
+    /// `fuzz`: fuzz targets, which test the product and are not part of it.
+    Fuzz,
 }
 
 impl Layer {
@@ -62,6 +71,7 @@ impl Layer {
             Some(("adapters", _)) => Some(Layer::Adapter),
             Some(("apps", _)) => Some(Layer::App),
             None if dir == "xtask" => Some(Layer::Tooling),
+            None if dir == "fuzz" => Some(Layer::Fuzz),
             _ => None,
         }
     }
@@ -70,18 +80,23 @@ impl Layer {
     fn may_depend_on(self, other: Layer) -> bool {
         let to_core = other == Layer::Core;
         match self {
-            Layer::Core | Layer::Adapter => to_core,
+            Layer::Core | Layer::Adapter | Layer::Fuzz => to_core,
             Layer::App => to_core || other == Layer::Adapter,
-            Layer::Tooling => true,
+            Layer::Tooling => other != Layer::Fuzz,
         }
     }
 
-    /// The rule a dependency from this layer broke.
-    fn rule(self) -> &'static str {
+    /// The rule a dependency from this layer on one in `other` broke.
+    fn rule(self, other: Layer) -> &'static str {
+        if other == Layer::Fuzz {
+            return "no package may depend on a fuzz package, because fuzz code tests the \
+                    product and is not part of it";
+        }
         match self {
             Layer::Core => "core crates may depend only on other core crates",
             Layer::Adapter => "adapters may depend only on core crates",
             Layer::App => "apps may depend only on core crates and adapters",
+            Layer::Fuzz => "fuzz packages may depend only on core crates",
             Layer::Tooling => "",
         }
     }
@@ -258,20 +273,38 @@ pub fn check_graph(metadata: &str, registry: &str) -> Result<Graph, String> {
                 dir: dir.clone(),
             });
         }
-        for dep in node.deps.iter().filter(|d| d.is_built()) {
+        let is_fuzz = *layer == Layer::Fuzz;
+        for dep in &node.deps {
+            let to_layer = layers.get(dep.pkg.as_str());
+            let to_fuzz = to_layer.is_some_and(|(l, _)| *l == Layer::Fuzz);
+            // Fuzz code is test code, so even a dev-dependency may not carry
+            // it into the product or the product's apps into it.
+            if !dep.is_built() && !is_fuzz && !to_fuzz {
+                continue;
+            }
             let to = package(&dep.pkg)?;
-            if let Some((to_layer, to_dir)) = layers.get(dep.pkg.as_str()) {
+            if let Some((to_layer, to_dir)) = to_layer {
                 if !layer.may_depend_on(*to_layer) {
                     problems.push(format!(
                         "{} ({dir}/) depends on {} ({to_dir}/); {}",
                         from.name,
                         to.name,
-                        layer.rule()
+                        layer.rule(*to_layer)
                     ));
                 }
                 continue;
             }
             let outside = !members.contains(dep.pkg.as_str());
+            if is_fuzz && outside && !FUZZ_ALLOWLIST.contains(&to.name.as_str()) {
+                let allowed = FUZZ_ALLOWLIST.join(", ");
+                problems.push(format!(
+                    "{} ({dir}/) is a fuzz crate and depends on {}, which is not on the fuzz \
+                     allowlist ({}); a feature it turns on would change the product's build, \
+                     so reach it through a core crate, or add it to FUZZ_ALLOWLIST in \
+                     xtask/src/arch.rs",
+                    from.name, to.name, allowed
+                ));
+            }
             if is_core && outside && !CORE_ALLOWLIST.contains(&to.name.as_str()) {
                 let allowed = CORE_ALLOWLIST.join(", ");
                 problems.push(format!(
@@ -282,8 +315,10 @@ pub fn check_graph(metadata: &str, registry: &str) -> Result<Graph, String> {
                 ));
             }
         }
-        if is_core {
-            let reached = not_from_crates_io(&node.id, &nodes, &members, &registry, &package)?;
+        if is_core || is_fuzz {
+            let kind = if is_core { "core" } else { "fuzz" };
+            let reached =
+                not_from_crates_io(&node.id, is_fuzz, &nodes, &members, &registry, &package)?;
             for (via, outside) in reached {
                 let source = match outside.source.as_deref() {
                     Some(CRATES_IO) => {
@@ -294,8 +329,8 @@ pub fn check_graph(metadata: &str, registry: &str) -> Result<Graph, String> {
                     None => "a local path".to_owned(),
                 };
                 problems.push(format!(
-                    "{} ({dir}/) is a core crate and builds with {} from {source}, through \
-                     {via}; every package a core crate builds with must come from crates.io, \
+                    "{} ({dir}/) is a {kind} crate and builds with {} from {source}, through \
+                     {via}; every package a {kind} crate builds with must come from crates.io, \
                      so remove the [patch], the [source] replacement, or the dependency",
                     from.name, outside.name
                 ));
@@ -311,10 +346,12 @@ pub fn check_graph(metadata: &str, registry: &str) -> Result<Graph, String> {
 /// source says so and cargo unpacked it under `registry`, the crates.io
 /// directory; a `[source]` replacement, such as `cargo vendor` or a mirror
 /// registry, keeps the source and moves the code.
-/// Workspace members are not entered: each core member is walked from its
-/// own node.
+/// With `dev`, the walk also starts from `start`'s dev-dependencies.
+/// Workspace members are not entered: each core and fuzz member is walked
+/// from its own node.
 fn not_from_crates_io<'a>(
     start: &str,
+    dev: bool,
     nodes: &HashMap<&str, &'a Node>,
     members: &HashSet<&str>,
     registry: &str,
@@ -324,7 +361,7 @@ fn not_from_crates_io<'a>(
     let mut seen = HashSet::new();
     let mut stack = Vec::new();
     for dep in nodes.get(start).map_or(&[][..], |n| &n.deps[..]) {
-        if dep.is_built() && !members.contains(dep.pkg.as_str()) {
+        if (dev || dep.is_built()) && !members.contains(dep.pkg.as_str()) {
             stack.push((package(&dep.pkg)?.name.clone(), dep.pkg.as_str()));
         }
     }
@@ -915,6 +952,77 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_code_tests_the_product_and_nothing_depends_on_it() {
+        let dsl = member("entail-dsl", "libs/dsl", &["lib"]);
+        let z3 = member("entail-z3", "adapters/z3", &["lib"]);
+        let cli = member("entail", "apps/cli", &["bin"]);
+        let xtask = member("xtask", "xtask", &["bin"]);
+        let fuzz = member("entail-fuzz", "fuzz", &["lib", "bin", "test"]);
+        let libfuzzer = crates_io("libfuzzer-sys");
+        let arbitrary = crates_io("arbitrary");
+        let chumsky = crates_io("chumsky");
+        let json = crates_io("serde_json");
+        let git = outside("cc", Some("git+https://example.com/cc"));
+        let local = outside("derive", None);
+        let dev = json!([{"kind": "dev", "target": null}]);
+        let build = json!([{"kind": "build", "target": null}]);
+        let found = graph(
+            &[&dsl, &z3, &cli, &xtask, &fuzz],
+            &[&libfuzzer, &arbitrary, &chumsky, &json, &git, &local],
+            &[
+                (&dsl, &fuzz, build),
+                (&cli, &fuzz, dev.clone()),
+                (&xtask, &fuzz, normal()),
+                (&fuzz, &dsl, normal()),
+                (&fuzz, &libfuzzer, normal()),
+                (&fuzz, &arbitrary, dev.clone()),
+                (&fuzz, &cli, dev.clone()),
+                (&fuzz, &z3, normal()),
+                (&fuzz, &chumsky, normal()),
+                (&fuzz, &json, dev),
+                (&libfuzzer, &git, normal()),
+                // Reached only through the fuzz crate's dev-dependency.
+                (&arbitrary, &local, normal()),
+            ],
+        );
+        let nothing_depends = "no package may depend on a fuzz package, because fuzz code \
+                               tests the product and is not part of it";
+        let only_core = "fuzz packages may depend only on core crates";
+        let allowlist = |name: &str| {
+            format!(
+                "entail-fuzz (fuzz/) is a fuzz crate and depends on {name}, which is not on the \
+                 fuzz allowlist (arbitrary, libfuzzer-sys); a feature it turns on would change \
+                 the product's build, so reach it through a core crate, or add it to \
+                 FUZZ_ALLOWLIST in xtask/src/arch.rs"
+            )
+        };
+        let tail = "every package a fuzz crate builds with must come from crates.io, so \
+                    remove the [patch], the [source] replacement, or the dependency";
+        assert_eq!(
+            found.problems,
+            [
+                format!("entail-dsl (libs/dsl/) depends on entail-fuzz (fuzz/); {nothing_depends}"),
+                format!("entail (apps/cli/) depends on entail-fuzz (fuzz/); {nothing_depends}"),
+                format!("xtask (xtask/) depends on entail-fuzz (fuzz/); {nothing_depends}"),
+                format!("entail-fuzz (fuzz/) depends on entail (apps/cli/); {only_core}"),
+                format!("entail-fuzz (fuzz/) depends on entail-z3 (adapters/z3/); {only_core}"),
+                allowlist("chumsky"),
+                allowlist("serde_json"),
+                format!(
+                    "entail-fuzz (fuzz/) is a fuzz crate and builds with cc from \
+                     git+https://example.com/cc, through libfuzzer-sys; {tail}"
+                ),
+                format!(
+                    "entail-fuzz (fuzz/) is a fuzz crate and builds with derive from a local \
+                     path, through arbitrary; {tail}"
+                ),
+            ]
+        );
+        let core: Vec<&str> = found.core.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(core, ["entail-dsl"]);
+    }
+
+    #[test]
     fn core_takes_only_allowlisted_packages() {
         let core = member("entail-check", "libs/check", &["lib"]);
         let adapter = member("entail-z3", "adapters/z3", &["lib"]);
@@ -1036,11 +1144,14 @@ mod tests {
         let tools = member("tools", "tools/gen", &["lib"]);
         let bare = member("libs", "libs", &["lib"]);
         let xtask = member("xtask", "xtask", &["bin"]);
+        // Only the directory `fuzz` itself is the fuzz layer.
+        let nested = member("fuzz-sub", "fuzz/sub", &["lib"]);
+        let sibling = member("fuzz-extra", "fuzz-extra", &["lib"]);
         let json = crates_io("serde_json");
         let local = outside("local", None);
         // An unplaced package's dependencies are not judged as a core crate's.
         let found = graph(
-            &[&tools, &bare, &xtask],
+            &[&tools, &bare, &xtask, &nested, &sibling],
             &[&json, &local],
             &[(&tools, &json, normal()), (&tools, &local, normal())],
         );
@@ -1049,6 +1160,9 @@ mod tests {
             [
                 "tools (tools/gen/) is in no layer; move it under libs/, adapters/, or apps/",
                 "libs (libs/) is in no layer; move it under libs/, adapters/, or apps/",
+                "fuzz-sub (fuzz/sub/) is in no layer; move it under libs/, adapters/, or apps/",
+                "fuzz-extra (fuzz-extra/) is in no layer; move it under libs/, adapters/, or \
+                 apps/",
             ]
         );
         assert_eq!(found.core, []);

@@ -34,7 +34,14 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   `#![forbid(unsafe_code)]`, so they cannot touch files, the network,
   processes, the environment, threads, or the clock; they take data and
   return data. `adapters/` implement ports with I/O and depend only on core
-  crates. `apps/` wire adapters to the core and may depend on both. Add a
+  crates. `apps/` wire adapters to the core and may depend on both. `fuzz/`,
+  exactly that directory, holds the fuzz targets: test code, not product.
+  It may depend only on core crates and on its own allowlist in
+  `xtask/src/arch.rs` (arbitrary, libfuzzer-sys), counting dev-dependencies,
+  and must build only with crates.io packages, like a core crate. No
+  package, xtask included, may depend on it by any kind of dependency. The
+  short allowlist matters because resolver 3 unifies features, so a feature
+  the fuzz crate turned on in chumsky or serde would change the CLI. Add a
   port only when a core crate needs a result from outside, like a solver
   verdict. `cargo xtask arch` checks this. Rule 1 reads the resolved crate
   graph: core crates may depend directly only on core crates and on the
