@@ -16,6 +16,8 @@ libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
 libs/check/     check_source(): parse + checks; the CLI calls it
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
+fuzz/           `check_file` fuzz target: properties of check_source on one
+                file, a counting allocator, committed seeds, a dictionary
 examples/       sample specs
 ```
 
@@ -178,7 +180,19 @@ cargo xtask arch                        # hexagonal layers: crate graph + compil
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 cargo run -p entail -- check examples/thermostat.entail
 cargo run -p entail -- check --format json examples/thermostat.entail
+# Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
+# seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
+# for musl, so --target picks the gnu toolchain the orb has.
+cargo fuzz run -s none --target x86_64-unknown-linux-gnu check_file \
+  /tmp/entail-fuzz fuzz/seeds/check_file -- \
+  -dict=fuzz/check_file.dict -timeout=10 -rss_limit_mb=256 -max_total_time=60
 ```
+
+A fuzz finding lands in `fuzz/artifacts/check_file/`. Minimise it with
+`cargo fuzz tmin -s none --target x86_64-unknown-linux-gnu check_file <file>`,
+fix the bug in the crate that owns it with a regression test there, because
+each package's own tests must kill its mutants, and copy the minimised input
+into `fuzz/seeds/check_file/`, which `cargo test` replays.
 
 `--format json` prints one JSON document on stdout, `{"files": [...]}`, with
 each file's `path` and its `diagnostics` or a read `error`. Each diagnostic
