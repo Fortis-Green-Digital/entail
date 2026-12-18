@@ -257,13 +257,13 @@ fn path_is(path: &Path, idents: &[&str]) -> bool {
 }
 
 /// Whether an attribute is `#[cfg(test)]` or `#![cfg(test)]`.
-fn is_cfg_test(attr: &Attribute) -> bool {
+pub fn is_cfg_test(attr: &Attribute) -> bool {
     path_is(attr.path(), &["cfg"]) && compact(&attr.meta) == "cfg(test)"
 }
 
 /// Source text rebuilt from its tokens, so formatting does not change keys.
 /// Only adjacent words keep a space; string literals keep their contents.
-fn compact(tokens: &impl ToTokens) -> String {
+pub fn compact(tokens: &impl ToTokens) -> String {
     let mut out = String::new();
     write_compact(tokens.to_token_stream(), &mut out);
     out

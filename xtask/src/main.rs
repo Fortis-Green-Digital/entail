@@ -1,8 +1,10 @@
 //! Project checks for entail, run as `cargo xtask <command>`.
 //!
-//! This file only runs git and cargo. The rules live in `ratchet.rs`,
-//! `guard.rs`, and `exemptions.rs`, which have the tests.
+//! This file only runs git and cargo and reads the files they name. The
+//! rules live in `ratchet.rs`, `guard.rs`, `exemptions.rs`, and `arch.rs`,
+//! which have the tests.
 
+mod arch;
 mod exemptions;
 mod guard;
 mod ratchet;
@@ -47,6 +49,10 @@ enum Task {
     },
     /// Report test coverage per file. Never fails on low coverage.
     Coverage,
+    /// Fail if the crates break the hexagonal layers: core crates under
+    /// libs/ must stay no_std and depend only on core crates and allowlisted
+    /// crates.io packages; adapters and apps do the I/O.
+    Arch,
 }
 
 fn main() -> ExitCode {
@@ -58,6 +64,7 @@ fn main() -> ExitCode {
         Task::Mutants => mutants(),
         Task::Guard { base, all } => guard(&base, all),
         Task::Coverage => coverage(),
+        Task::Arch => arch(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -235,6 +242,76 @@ fn coverage() -> Result<(), String> {
     }
     println!("\nReports: target/llvm-cov/lcov.info and target/llvm-cov/html/index.html");
     Ok(())
+}
+
+/// Checks the resolved crate graph, then every file rustc compiles for each
+/// core library, as its dep-info lists them. The rules live in `arch.rs`.
+fn arch() -> Result<(), String> {
+    // All features, so an optional dependency or file cannot hide.
+    let metadata = output(&[
+        "metadata",
+        "--format-version",
+        "1",
+        "--all-features",
+        "--locked",
+    ])?;
+    let cargo_home = std::env::var("CARGO_HOME")
+        .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.cargo")))
+        .map_err(|_| "cannot find the cargo home: set CARGO_HOME or HOME")?;
+    let graph = arch::check_graph(&metadata, &format!("{cargo_home}/registry/src"))?;
+    let mut problems = graph.problems;
+    let mut files = 0;
+    if !graph.core.is_empty() {
+        let mut check = vec!["check", "--quiet", "--locked", "--all-features", "--lib"];
+        check.extend(["--message-format", "json"]);
+        graph
+            .core
+            .iter()
+            .for_each(|p| check.extend(["-p", &p.name]));
+        let messages = output(&check)?;
+        let root = std::fs::canonicalize(".")
+            .map_err(|e| format!("cannot find the workspace root: {e}"))?;
+        // The real path, after symlinks, relative to the root, and the text.
+        let read = |path: &str| {
+            let real =
+                std::fs::canonicalize(path).map_err(|e| format!("cannot find {path}: {e}"))?;
+            let src =
+                std::fs::read_to_string(&real).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let shown = real.strip_prefix(&root).unwrap_or(&real);
+            Ok((shown.to_string_lossy().into_owned(), src))
+        };
+        let dep_infos = arch::dep_info_files(&messages, &graph.core)?;
+        for (package, dep_info) in graph.core.iter().zip(dep_infos) {
+            let listed = std::fs::read_to_string(&dep_info)
+                .map_err(|e| format!("cannot read {dep_info}: {e}"))?;
+            let (found, count) = arch::check_dep_info(&package.dir, &dep_info, &listed, read)?;
+            problems.extend(found);
+            files += count;
+        }
+    }
+    if problems.is_empty() {
+        println!(
+            "Core crates: {}, files compiled: {files}. Every crate follows the hexagonal layers.",
+            graph.core.len()
+        );
+        return Ok(());
+    }
+    problems.iter().for_each(|problem| eprintln!("  {problem}"));
+    Err("the crates break the hexagonal layers in AGENTS.md".into())
+}
+
+/// Runs a cargo command and returns its standard output; its errors go to
+/// the terminal.
+fn output(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("cargo")
+        .args(args)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("cargo {} failed: {}", args[0], output.status));
+    }
+    String::from_utf8(output.stdout).map_err(|_| format!("cargo {} printed non-UTF-8", args[0]))
 }
 
 /// Runs a cargo command, passing its output through.

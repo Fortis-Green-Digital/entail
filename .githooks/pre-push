@@ -29,4 +29,5 @@ cargo fmt --check
 cargo clippy --all-targets -- -Dwarnings
 cargo test --workspace
 cargo xtask guard
+cargo xtask arch
 cargo xtask mutants
