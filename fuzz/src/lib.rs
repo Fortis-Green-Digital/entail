@@ -7,6 +7,8 @@
 
 use entail_dsl::{Diagnostic, Spec};
 
+pub mod memory;
+
 /// A valid requirement appended to every input. The leading newline ends a
 /// trailing comment or unclosed string, so recovery must always reach it.
 const SENTINEL: &str = "\nreq FUZZ-OK { the S shall \"x\" }";
