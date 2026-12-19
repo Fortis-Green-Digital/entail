@@ -5,13 +5,13 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Diagnostic, Span, Spec};
+use entail_dsl::{Diagnostic, Span, Spec, Text, Trigger};
 
 pub mod memory;
 
 /// A valid requirement appended to every input. The leading newline ends a
 /// trailing comment or unclosed string, so recovery must always reach it.
-const SENTINEL: &str = "\nreq FUZZ-OK { the S shall \"x\" }";
+const SENTINEL: &str = "\nreq FUZZ-OK { the S shall x }";
 
 /// Checks every property on `data`, given `parse` and `check`, which the
 /// fuzz target sets to `entail_dsl::parse` and `entail_check::check_source`.
@@ -75,20 +75,24 @@ fn imports_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     Ok(())
 }
 
-/// Each requirement's ID and system are the source text at their spans, its
-/// response is the text at its span without the quotes, and each part lies
-/// inside the requirement's span.
+/// Each of a requirement's terms is the source text at its span, its note
+/// is the text at its span without the quotes, and each lies inside the
+/// requirement's span.
 fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for r in &spec.requirements {
-        let quoted = format!("\"{}\"", r.response.text);
-        let texts = [
-            (&r.id.span, r.id.text.as_str()),
-            (&r.system.span, r.system.text.as_str()),
-            (&r.response.span, quoted.as_str()),
-        ];
+        let mut terms: Vec<&Text> = vec![&r.id, &r.system, &r.action];
+        terms.extend(&r.features);
+        terms.extend(r.states.iter().flat_map(|s| [&s.subject, &s.value]));
+        terms.extend(r.trigger.iter().map(|t| match t {
+            Trigger::When(event) | Trigger::If(event) => event,
+        }));
+        terms.extend(&r.object);
+        let mut texts: Vec<(&Span, String)> =
+            terms.iter().map(|t| (&t.span, t.text.clone())).collect();
+        texts.extend(r.note.iter().map(|n| (&n.span, format!("\"{}\"", n.text))));
         for (span, text) in texts {
             let inside = r.span.start <= span.start && span.end <= r.span.end;
-            if !inside || src.get(span.clone()) != Some(text) {
+            if !inside || src.get(span.clone()) != Some(text.as_str()) {
                 return Err(format!("this requirement does not match its source: {r:?}"));
             }
         }
@@ -123,7 +127,7 @@ fn recovery_reaches_the_sentinel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entail_dsl::{Import, Related, Requirement, Text};
+    use entail_dsl::{Import, Related, Requirement, StateCondition};
 
     fn diagnostic(span: Span) -> Diagnostic {
         Diagnostic {
@@ -152,17 +156,31 @@ mod tests {
         }
     }
 
-    /// The requirement `req A-1 { the H shall "on" }`, parsed at byte 0.
+    /// The requirement in [`SRC`], with every kind of term.
     fn requirement() -> Requirement {
+        let term = |word: &str| {
+            let start = SRC.find(word).unwrap();
+            text(word, start..start + word.len())
+        };
+        let mut note = term("\"on\"");
+        note.text = "on".into();
         Requirement {
-            id: text("A-1", 4..7),
-            system: text("H", 14..15),
-            response: text("on", 22..26),
-            span: 0..28,
+            id: term("A-1"),
+            features: vec![term("F")],
+            states: vec![StateCondition {
+                subject: term("S"),
+                value: term("X"),
+            }],
+            trigger: Some(Trigger::When(term("E"))),
+            system: term("H"),
+            action: term("log"),
+            object: Some(term("R")),
+            note: Some(note),
+            span: 0..SRC.len(),
         }
     }
 
-    const SRC: &str = "req A-1 { the H shall \"on\" }";
+    const SRC: &str = "req A-1 { where F while S is X when E the H shall log R \"on\" }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -236,21 +254,44 @@ mod tests {
         };
         let matches = |r: Requirement| requirements_match_the_source(SRC, &spec(r)).is_ok();
         assert!(matches(requirement()));
+        // Shifts a span one byte right, onto the next character.
+        let shift = |t: &mut Text| t.span = t.span.start + 1..t.span.end + 1;
         let mut r = requirement();
         r.id.text = "A-2".into();
         assert!(!matches(r), "ID text");
         let mut r = requirement();
-        r.system.span = 13..14;
+        shift(&mut r.system);
         assert!(!matches(r), "system span");
         let mut r = requirement();
-        r.response.span = 23..25;
-        assert!(!matches(r), "response span without its quotes");
+        shift(&mut r.action);
+        assert!(!matches(r), "action span");
         let mut r = requirement();
-        r.span = 5..28;
+        r.object.as_mut().unwrap().text = "Q".into();
+        assert!(!matches(r), "object text");
+        let mut r = requirement();
+        shift(&mut r.features[0]);
+        assert!(!matches(r), "feature span");
+        let mut r = requirement();
+        r.states[0].subject.text = "T".into();
+        assert!(!matches(r), "state subject text");
+        let mut r = requirement();
+        shift(&mut r.states[0].value);
+        assert!(!matches(r), "state value span");
+        for trigger in [Trigger::When(text("E", 0..1)), Trigger::If(text("E", 0..1))] {
+            let mut r = requirement();
+            r.trigger = Some(trigger);
+            assert!(!matches(r), "trigger span");
+        }
+        let mut r = requirement();
+        let note = r.note.as_mut().unwrap();
+        note.span = note.span.start + 1..note.span.end - 1;
+        assert!(!matches(r), "note span without its quotes");
+        let mut r = requirement();
+        r.span.start = 5;
         assert!(!matches(r), "ID starts before the requirement");
         let mut r = requirement();
-        r.span = 0..25;
-        assert!(!matches(r), "response ends after the requirement");
+        r.span.end -= 3;
+        assert!(!matches(r), "note ends after the requirement");
     }
 
     /// A spec whose last requirement is `id` starting at `start`.
@@ -305,7 +346,7 @@ mod tests {
             assert_eq!(checked, Ok(()), "{}", path.display());
             seeds += 1;
         }
-        assert!(seeds >= 13, "found only {seeds} seeds in {dir}");
+        assert!(seeds >= 20, "found only {seeds} seeds in {dir}");
     }
 
     #[test]

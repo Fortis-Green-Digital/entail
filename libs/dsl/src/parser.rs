@@ -1,5 +1,6 @@
 //! The chumsky parser from tokens to a [`Spec`].
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -9,8 +10,38 @@ use chumsky::input::{Input, ValueInput};
 use chumsky::prelude::*;
 use logos::Logos;
 
-use crate::ast::{Diagnostic, Import, Requirement, Spec, Text};
+use crate::ast::{
+    Diagnostic, Import, Related, Requirement, Span, Spec, StateCondition, Text, Trigger,
+};
 use crate::lexer::{Keyword, Token};
+
+// What the parser expects at each name. A keyword found where one of these
+// is expected gets its own message, because a reserved word is a likely name.
+const REQUIREMENT_ID: &str = "requirement ID";
+const MODULE_NAME: &str = "module name";
+const FEATURE_NAME: &str = "feature name";
+const CLASS_NAME: &str = "class name";
+const STATE_NAME: &str = "state name";
+const EVENT_NAME: &str = "event name";
+const SYSTEM_NAME: &str = "system name";
+const ACTION_NAME: &str = "action name";
+const OBJECT_NAME: &str = "object name";
+const NAMES: [&str; 9] = [
+    REQUIREMENT_ID,
+    MODULE_NAME,
+    FEATURE_NAME,
+    CLASS_NAME,
+    STATE_NAME,
+    EVENT_NAME,
+    SYSTEM_NAME,
+    ACTION_NAME,
+    OBJECT_NAME,
+];
+/// Stands for the four clause keywords, so a broken body does not list each.
+const CONDITION: &str = "a `where`, `while`, `when`, or `if` clause";
+/// Time qualifiers parse only to be reported, so no list of what was
+/// expected mentions them.
+const TIME_QUALIFIER: &str = "time qualifier";
 
 /// Parses a spec. Parsing continues after a malformed item, so the returned
 /// spec holds every item that parsed, alongside a diagnostic for each one
@@ -59,9 +90,10 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                 }
                 spec.imports.push(import);
             }
-            Item::Requirement(requirement) => {
+            Item::Requirement(draft) => {
                 seen_req = true;
-                spec.requirements.push(requirement);
+                spec.requirements
+                    .extend(requirement(*draft, &mut diagnostics));
             }
             Item::BrokenRequirement => seen_req = true,
         }
@@ -78,9 +110,145 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
 #[derive(Clone)]
 enum Item {
     Import(Import),
-    Requirement(Requirement),
+    /// Boxed, because a draft is much larger than an import.
+    Requirement(Box<Draft>),
     /// A `req` that did not parse; its diagnostic is already reported.
     BrokenRequirement,
+}
+
+/// A requirement as written, before [`requirement`] checks the order and
+/// shape of its conditions.
+#[derive(Clone)]
+struct Draft {
+    id: Text,
+    conditions: Vec<Condition>,
+    system: Text,
+    action: Text,
+    object: Option<Text>,
+    /// The span of a time qualifier before the note.
+    time: Option<Span>,
+    note: Option<Text>,
+    span: Span,
+}
+
+/// One condition clause, at its keyword's span.
+#[derive(Clone)]
+struct Condition {
+    keyword: Span,
+    clause: Clause,
+}
+
+#[derive(Clone)]
+enum Clause {
+    Where(Vec<Text>),
+    /// Each state, with the span of a time qualifier after it.
+    While(Vec<(StateCondition, Option<Span>)>),
+    When(Text),
+    /// The event, and whether `then` follows it.
+    If(Text, bool),
+}
+
+impl Clause {
+    /// The clause's keyword, and its place in the order the clauses must
+    /// come in. `when` and `if` share a place: a requirement has only one.
+    fn keyword(&self) -> (&'static str, u8) {
+        match self {
+            Self::Where(_) => ("where", 0),
+            Self::While(_) => ("while", 1),
+            Self::When(_) => ("when", 2),
+            Self::If(..) => ("if", 2),
+        }
+    }
+}
+
+/// Checks the order and shape of `draft`'s conditions. Returns the
+/// requirement, or `None` after adding a diagnostic for each problem.
+fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requirement> {
+    let reported = diagnostics.len();
+    let mut features = Vec::new();
+    let mut states = Vec::new();
+    let mut trigger = None;
+    let mut times: Vec<Span> = draft.time.into_iter().collect();
+    // The clause furthest along the order so far: its keyword, place, and span.
+    let mut latest: Option<(&str, u8, Span)> = None;
+    for Condition { keyword, clause } in draft.conditions {
+        let (word, place) = clause.keyword();
+        if let Some((earlier, earlier_place, earlier_span)) = latest.clone()
+            && place <= earlier_place
+        {
+            let (message, label) = if place < earlier_place {
+                (
+                    "conditions go in the order `where`, `while`, then `when` or `if`".to_string(),
+                    format!("move this `{word}` clause before `{earlier}`"),
+                )
+            } else if place == 2 {
+                (
+                    "a requirement takes one `when` or `if` clause".to_string(),
+                    "write another requirement for this event".to_string(),
+                )
+            } else {
+                (
+                    format!("a requirement takes one `{word}` clause"),
+                    format!("write `and` instead of a second `{word}`"),
+                )
+            };
+            diagnostics.push(Diagnostic {
+                message,
+                label,
+                span: keyword,
+                related: Vec::from([Related {
+                    source: 0,
+                    span: earlier_span,
+                    label: format!("the `{earlier}` clause"),
+                }]),
+            });
+            continue;
+        }
+        latest = Some((word, place, keyword));
+        match clause {
+            Clause::Where(names) => features = names,
+            Clause::While(timed) => {
+                for (state, time) in timed {
+                    states.push(state);
+                    times.extend(time);
+                }
+            }
+            Clause::When(event) => trigger = Some(Trigger::When(event)),
+            Clause::If(event, then) => {
+                if !then {
+                    diagnostics.push(Diagnostic {
+                        message: "`if` needs `then` after its event".to_string(),
+                        label: "add `then` after this".to_string(),
+                        span: event.span.clone(),
+                        related: Vec::new(),
+                    });
+                }
+                trigger = Some(Trigger::If(event));
+            }
+        }
+    }
+    for span in times {
+        diagnostics.push(Diagnostic {
+            message: "time qualifiers are not supported yet".to_string(),
+            label: "put the timing in the quoted note for now".to_string(),
+            span,
+            related: Vec::new(),
+        });
+    }
+    if diagnostics.len() > reported {
+        return None;
+    }
+    Some(Requirement {
+        id: draft.id,
+        features,
+        states,
+        trigger,
+        system: draft.system,
+        action: draft.action,
+        object: draft.object,
+        note: draft.note,
+        span: draft.span,
+    })
 }
 
 fn keyword<'src>(keyword: Keyword) -> Token<'src> {
@@ -126,13 +294,94 @@ where
                 span: SimpleSpan::into_range(e.span()),
             }
         });
-    let response = select! { Token::Str(text) => text }.map_with(|text: &str, e| Text {
+    let note = select! { Token::Str(text) => text }.map_with(|text: &str, e| Text {
         text: text[1..text.len() - 1].to_string(),
         span: SimpleSpan::into_range(e.span()),
     });
+    // The span of a keyword, for diagnostics that point at a clause.
+    let at = |word| just(keyword(word)).map_with(|_, e| SimpleSpan::into_range(e.span()));
+
+    // A time qualifier, such as `within 1 s`. Time clauses wait for the Z3
+    // stage, which decides their syntax, so for now this only marks the
+    // slots where they will go: from a time keyword up to the next keyword,
+    // string, or brace. `requirement` reports each one.
+    let time = select! {
+        Token::Keyword(Keyword::Within | Keyword::Every | Keyword::After | Keyword::Before | Keyword::For) => ()
+    }
+    .then(
+        any()
+            .filter(|token: &Token| {
+                let ends = matches!(
+                    token,
+                    Token::Keyword(_)
+                        | Token::Str(_)
+                        | Token::UnclosedStr(_)
+                        | Token::LBrace
+                        | Token::RBrace
+                );
+                !ends
+            })
+            .repeated(),
+    )
+    .map_with(|_, e| SimpleSpan::into_range(e.span()))
+    .labelled(TIME_QUALIFIER);
+
+    // `[the] Subject is Value`, with a slot for a time qualifier after it.
+    let state = just(keyword(Keyword::The))
+        .or_not()
+        .ignore_then(name.labelled(CLASS_NAME))
+        .then_ignore(just(keyword(Keyword::Is)))
+        .then(name.labelled(STATE_NAME))
+        .then(time.or_not())
+        .map(|((subject, value), time)| (StateCondition { subject, value }, time));
+    let and = just(keyword(Keyword::And));
+    // Clauses parse in any order and number, so `requirement` can say what
+    // is wrong with them rather than what token was expected.
+    let condition = choice((
+        at(Keyword::Where)
+            .then(
+                name.labelled(FEATURE_NAME)
+                    .separated_by(and)
+                    .at_least(1)
+                    .collect(),
+            )
+            .map(|(keyword, features)| Condition {
+                keyword,
+                clause: Clause::Where(features),
+            }),
+        at(Keyword::While)
+            .then(state.separated_by(and).at_least(1).collect())
+            .map(|(keyword, states)| Condition {
+                keyword,
+                clause: Clause::While(states),
+            }),
+        at(Keyword::When)
+            .then(name.labelled(EVENT_NAME))
+            .map(|(keyword, event)| Condition {
+                keyword,
+                clause: Clause::When(event),
+            }),
+        at(Keyword::If)
+            .then(name.labelled(EVENT_NAME))
+            .then(just(keyword(Keyword::Then)).or_not())
+            .map(|((keyword, event), then)| Condition {
+                keyword,
+                clause: Clause::If(event, then.is_some()),
+            }),
+    ))
+    .labelled(CONDITION);
+    // `the System shall action Object?`, then slots for a time qualifier
+    // and a note.
+    let response = just(keyword(Keyword::The))
+        .ignore_then(name.labelled(SYSTEM_NAME))
+        .then_ignore(just(keyword(Keyword::Shall)))
+        .then(name.labelled(ACTION_NAME))
+        .then(name.labelled(OBJECT_NAME).or_not())
+        .then(time.or_not())
+        .then(note.labelled("quoted note").or_not());
 
     let import = just(keyword(Keyword::Import))
-        .ignore_then(module.labelled("module name"))
+        .ignore_then(module.labelled(MODULE_NAME))
         .map_with(|module, e| {
             Some(Item::Import(Import {
                 module,
@@ -140,10 +389,10 @@ where
             }))
         });
 
-    let body = just(keyword(Keyword::The))
-        .ignore_then(name.labelled("system name"))
-        .then_ignore(just(keyword(Keyword::Shall)))
-        .then(response.labelled("quoted response"))
+    let body = condition
+        .repeated()
+        .collect::<Vec<_>>()
+        .then(response)
         .map(Some)
         .delimited_by(just(Token::LBrace), just(Token::RBrace))
         // A malformed body skips to its closing brace. It stops early at a
@@ -157,17 +406,22 @@ where
         ));
 
     let requirement = just(keyword(Keyword::Req))
-        .ignore_then(name.labelled("requirement ID"))
+        .ignore_then(name.labelled(REQUIREMENT_ID))
         .then(body)
         .map_with(|(id, body), e| {
-            Some(body.map_or(Item::BrokenRequirement, |(system, response)| {
-                Item::Requirement(Requirement {
-                    id,
-                    system,
-                    response,
-                    span: SimpleSpan::into_range(e.span()),
-                })
-            }))
+            let Some((conditions, ((((system, action), object), time), note))) = body else {
+                return Some(Item::BrokenRequirement);
+            };
+            Some(Item::Requirement(Box::new(Draft {
+                id,
+                conditions,
+                system,
+                action,
+                object,
+                time,
+                note,
+                span: SimpleSpan::into_range(e.span()),
+            })))
         });
 
     choice((import, requirement))
@@ -195,7 +449,25 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
             related: Vec::new(),
         };
     }
+    let wants = |label: &'static str| {
+        error
+            .expected()
+            .any(|pattern| *pattern == RichPattern::Label(label.into()))
+    };
+    let wants_name = NAMES.into_iter().any(wants);
     let message = match error.found() {
+        // The strict rule: a note qualifies an action and cannot replace it.
+        Some(Token::Str(_)) if wants(ACTION_NAME) => {
+            return Diagnostic {
+                message: "a requirement must name its action".to_string(),
+                label: "expected action name; a quoted note may follow it".to_string(),
+                span,
+                related: Vec::new(),
+            };
+        }
+        Some(token @ Token::Keyword(_)) if wants_name => {
+            format!("{token} is a reserved word, so it cannot be a name")
+        }
         Some(token) => format!("unexpected {token}"),
         None => "unexpected end of file".to_string(),
     };
@@ -204,6 +476,7 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
         // `none_of` in recovery adds "something else", which tells an
         // author nothing.
         .filter(|&pattern| *pattern != RichPattern::SomethingElse)
+        .filter(|&pattern| *pattern != RichPattern::Label(TIME_QUALIFIER.into()))
         .map(|pattern| match pattern {
             // chumsky would wrap our token names in its own quotes.
             RichPattern::Token(token) => token.to_string(),
@@ -228,33 +501,247 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
 mod tests {
     use super::*;
 
+    /// Parses `src`, which must hold exactly one requirement and no errors.
+    fn one(src: &str) -> Requirement {
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(diagnostics, [], "{src}");
+        let [req] = <[_; 1]>::try_from(spec.requirements).unwrap();
+        req
+    }
+
+    /// The text of `t`, after checking that its span holds that text.
+    fn at<'a>(src: &str, t: &'a Text) -> &'a str {
+        assert_eq!(&src[t.span.clone()], t.text, "{t:?}");
+        &t.text
+    }
+
     #[test]
     fn parses_a_ubiquitous_requirement() {
         let src = r#"
             // Comments are ignored.
             req THERM-001 {
-              the Thermostat shall "log every reading"
+              the Thermostat shall log Reading "every second"
             }
         "#;
-        let (spec, diagnostics) = parse(src);
-        assert_eq!(diagnostics, []);
-        let [req] = spec.requirements.as_slice() else {
-            panic!("expected one requirement, got {:?}", spec.requirements);
-        };
-        assert_eq!(req.id.text, "THERM-001");
-        assert_eq!(&src[req.id.span.clone()], "THERM-001");
-        assert_eq!(req.system.text, "Thermostat");
-        assert_eq!(req.response.text, "log every reading");
-        assert_eq!(&src[req.response.span.clone()], "\"log every reading\"");
+        let req = one(src);
+        assert_eq!(at(src, &req.id), "THERM-001");
+        assert_eq!(at(src, &req.system), "Thermostat");
+        assert_eq!(at(src, &req.action), "log");
+        assert_eq!(at(src, req.object.as_ref().unwrap()), "Reading");
+        let note = req.note.unwrap();
+        assert_eq!(note.text, "every second");
+        assert_eq!(&src[note.span], "\"every second\"");
+        assert_eq!(
+            (req.features, req.states, req.trigger),
+            (Vec::new(), Vec::new(), None)
+        );
         assert!(src[req.span.clone()].starts_with("req THERM-001 {"));
         assert!(src[req.span.clone()].ends_with('}'));
+    }
+
+    #[test]
+    fn the_object_and_the_note_are_optional() {
+        let req = one("req A { the T shall shut-down }");
+        assert_eq!(
+            (req.action.text.as_str(), req.object, req.note),
+            ("shut-down", None, None)
+        );
+        let src = "req A { the T shall shut-down \"now\" }";
+        let req = one(src);
+        assert_eq!(req.object, None);
+        assert_eq!(req.note.unwrap().text, "now");
+    }
+
+    #[test]
+    fn parses_every_condition_in_the_canonical_order() {
+        let src = "req A { where Display and Remote \
+                   while the T is Heating and Door is Open \
+                   when ReadingArrives the T shall log Reading }";
+        let req = one(src);
+        let features: Vec<&str> = req.features.iter().map(|f| at(src, f)).collect();
+        assert_eq!(features, ["Display", "Remote"]);
+        let states: Vec<(&str, &str)> = req
+            .states
+            .iter()
+            .map(|s| (at(src, &s.subject), at(src, &s.value)))
+            .collect();
+        assert_eq!(states, [("T", "Heating"), ("Door", "Open")]);
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        assert_eq!(at(src, event), "ReadingArrives");
+
+        let src = "req A { while Door is Open if SensorFault then the T shall shut-down }";
+        let req = one(src);
+        let Some(Trigger::If(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        assert_eq!(at(src, event), "SensorFault");
+        assert_eq!(req.states.len(), 1);
+    }
+
+    /// Parses `src`, which must hold one requirement that does not parse,
+    /// and returns its diagnostics.
+    fn broken(src: &str) -> Vec<Diagnostic> {
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(spec.requirements, [], "{src}");
+        diagnostics
+    }
+
+    #[test]
+    fn conditions_out_of_order_point_at_the_clause_they_follow() {
+        for (src, at, label, after) in [
+            (
+                "req A { when E while T is H the T shall x }",
+                "while",
+                "move this `while` clause before `when`",
+                "when",
+            ),
+            (
+                "req A { while T is H where F the T shall x }",
+                "where",
+                "move this `where` clause before `while`",
+                "while",
+            ),
+            (
+                "req A { if E then where F the T shall x }",
+                "where",
+                "move this `where` clause before `if`",
+                "if",
+            ),
+        ] {
+            let diagnostics = broken(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            let d = &diagnostics[0];
+            assert_eq!(
+                d.message,
+                "conditions go in the order `where`, `while`, then `when` or `if`"
+            );
+            assert_eq!(d.label, label);
+            let [related] = d.related.as_slice() else {
+                panic!("{d:?}");
+            };
+            assert_eq!(
+                (related.source, related.span.start),
+                (0, src.find(after).unwrap())
+            );
+            assert_eq!(related.label, format!("the `{after}` clause"));
+        }
+    }
+
+    #[test]
+    fn each_kind_of_condition_comes_once() {
+        let src = "req A { where F where G where H while S is X while S is Y the T shall x }";
+        let diagnostics = broken(src);
+        let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
+        let repeats: Vec<usize> = src
+            .match_indices("where")
+            .skip(1)
+            .chain(src.match_indices("while").skip(1))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(starts, repeats);
+        assert_eq!(
+            diagnostics[0].message,
+            "a requirement takes one `where` clause"
+        );
+        assert_eq!(
+            diagnostics[0].label,
+            "write `and` instead of a second `where`"
+        );
+        assert_eq!(
+            diagnostics[2].message,
+            "a requirement takes one `while` clause"
+        );
+        // Each repeat points back at the first clause of its kind.
+        assert_eq!(
+            diagnostics[1].related[0].span.start,
+            src.find("where").unwrap()
+        );
+        assert_eq!(
+            diagnostics[2].related[0].span.start,
+            src.find("while").unwrap()
+        );
+
+        for (src, first, second) in [
+            ("req A { when E when F the T shall x }", "when", "when"),
+            ("req A { when E if F then the T shall x }", "when", "if"),
+            ("req A { if E then when F the T shall x }", "if", "when"),
+        ] {
+            let diagnostics = broken(src);
+            let d = &diagnostics[0];
+            assert_eq!(flagged(src, &diagnostics), [second], "{src}");
+            assert_eq!(d.span.start, src.rfind(second).unwrap(), "{src}");
+            assert_eq!(d.message, "a requirement takes one `when` or `if` clause");
+            assert_eq!(d.label, "write another requirement for this event");
+            assert_eq!(d.related[0].span, 8..8 + first.len(), "{src}");
+        }
+    }
+
+    #[test]
+    fn if_needs_then() {
+        let src = "req A { if SensorFault the T shall shut-down }";
+        let diagnostics = broken(src);
+        assert_eq!(flagged(src, &diagnostics), ["SensorFault"]);
+        assert_eq!(diagnostics[0].message, "`if` needs `then` after its event");
+        assert_eq!(diagnostics[0].label, "add `then` after this");
+    }
+
+    #[test]
+    fn a_time_qualifier_is_reported_in_either_slot() {
+        let src = "req A { while Door is Open for 30 s and Light is On \
+                   the T shall log Reading within 1 s \"x\" }";
+        let diagnostics = broken(src);
+        assert_eq!(flagged(src, &diagnostics), ["for 30 s", "within 1 s"]);
+        for d in &diagnostics {
+            assert_eq!(d.message, "time qualifiers are not supported yet");
+            assert_eq!(d.label, "put the timing in the quoted note for now");
+        }
+        for word in ["every", "after", "before"] {
+            let src = format!("req A {{ the T shall shut-down {word} s }}");
+            assert_eq!(flagged(&src, &broken(&src)), [format!("{word} s")]);
+        }
+        // A time qualifier is not something to suggest.
+        let src = "req A { the T shall log Reading oops }";
+        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
+    }
+
+    #[test]
+    fn a_note_cannot_stand_in_for_the_action() {
+        let src = "req A { the T shall \"log every reading\" }";
+        let diagnostics = broken(src);
+        assert_eq!(flagged(src, &diagnostics), ["\"log every reading\""]);
+        assert_eq!(diagnostics[0].message, "a requirement must name its action");
+        assert_eq!(
+            diagnostics[0].label,
+            "expected action name; a quoted note may follow it"
+        );
+        // A string anywhere else is only unexpected.
+        let src = "req A { the T \"x\" }";
+        assert_eq!(broken(src)[0].message, "unexpected \"x\"");
+    }
+
+    #[test]
+    fn a_broken_body_names_the_clauses_once() {
+        let src = "req A { oops }";
+        let diagnostics = broken(src);
+        assert_eq!(diagnostics[0].message, "unexpected `oops`");
+        assert_eq!(
+            diagnostics[0].label,
+            "expected a `where`, `while`, `when`, or `if` clause or `the`"
+        );
+        let src = "req A { where F oops }";
+        assert_eq!(
+            broken(src)[0].label,
+            "expected `and` or a `where`, `while`, `when`, or `if` clause or `the`"
+        );
     }
 
     #[test]
     fn reports_a_missing_shall_and_keeps_parsing() {
         let src = r#"
             req A-1 { the Heater "turn on" }
-            req A-2 { the Heater shall "turn off" }
+            req A-2 { the Heater shall turn-off }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2"]);
@@ -269,9 +756,9 @@ mod tests {
     #[test]
     fn recovers_from_text_between_requirements() {
         let src = r#"
-            req A-1 { the Heater shall "turn on" }
+            req A-1 { the Heater shall turn-on }
             stray words here
-            req A-2 { the Heater shall "turn off" }
+            req A-2 { the Heater shall turn-off }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-1", "A-2"]);
@@ -281,7 +768,7 @@ mod tests {
 
     #[test]
     fn reports_an_unclosed_requirement_at_end_of_file() {
-        let src = r#"req A-1 { the Heater shall "turn on""#;
+        let src = r#"req A-1 { the Heater shall turn-on"#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(spec.requirements, []);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -310,7 +797,7 @@ mod tests {
 
     #[test]
     fn keeps_valid_requirements_before_a_trailing_error() {
-        let valid = "req A-1 { the Heater shall \"on\" }\nreq A-2 { the Heater shall \"off\" }\n";
+        let valid = "req A-1 { the Heater shall on }\nreq A-2 { the Heater shall off }\n";
         for (tail, at) in [
             ("req A-3 { the Heater", ""),
             ("stray", "stray"),
@@ -328,9 +815,9 @@ mod tests {
     #[test]
     fn reports_each_of_two_consecutive_broken_requirements() {
         let src = r#"
-            req A-1 the Heater shall "on" }
-            req A-2 the Heater shall "off" }
-            req A-3 { the Heater shall "ok" }
+            req A-1 the Heater shall on }
+            req A-2 the Heater shall off }
+            req A-3 { the Heater shall ok }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-3"]);
@@ -342,10 +829,10 @@ mod tests {
     #[test]
     fn an_unclosed_brace_does_not_swallow_later_requirements() {
         let src = r#"
-            req A-1 { the Heater shall "on"
-            req A-2 { the Heater shall "off" }
-            req A-3 { the Heater shall "x" } }
-            req A-4 { the Heater shall "y" }
+            req A-1 { the Heater shall on
+            req A-2 { the Heater shall off }
+            req A-3 { the Heater shall x } }
+            req A-4 { the Heater shall y }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2", "A-3", "A-4"]);
@@ -359,8 +846,7 @@ mod tests {
         // Definitions do not parse yet, but a broken requirement must not
         // swallow one: recovery stops at its keyword and reports it alone.
         for word in ["import", "class", "action", "state", "event", "feature"] {
-            let src =
-                format!("req A-1 {{ the Heater shall\n{word} X\nreq A-2 {{ the H shall \"y\" }}");
+            let src = format!("req A-1 {{ the Heater shall\n{word} X\nreq A-2 {{ the H shall y }}");
             let (spec, diagnostics) = parse(&src);
             assert_eq!(ids(&spec), ["A-2"], "{word}");
             let at = src.find(&format!("\n{word}")).unwrap() + 1;
@@ -368,7 +854,7 @@ mod tests {
             // The body stops at the keyword, and the item parser fails on
             // the same token, but the author sees one diagnostic.
             assert_eq!(starts, [at], "{word}: {diagnostics:?}");
-            assert_eq!(diagnostics[0].label, "expected quoted response", "{word}");
+            assert_eq!(diagnostics[0].label, "expected action name", "{word}");
         }
     }
 
@@ -384,7 +870,7 @@ mod tests {
 
     #[test]
     fn a_dotted_name_cannot_hide_a_keyword() {
-        let src = "req A { the H shall \"x\" }\nHeater.req B { the H shall \"y\" }";
+        let src = "req A { the H shall x }\nHeater.req B { the H shall y }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A", "B"]);
         assert_eq!(flagged(src, &diagnostics), ["Heater"]);
@@ -392,7 +878,7 @@ mod tests {
 
     #[test]
     fn explains_an_unclosed_string() {
-        let src = "req A-1 { the Heater shall \"turn on }\nreq A-2 { the Heater shall \"off\" }";
+        let src = "req A-1 { the Heater shall \"turn on }\nreq A-2 { the Heater shall off }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2"]);
         assert_eq!(flagged(src, &diagnostics), ["\"turn on }"]);
@@ -401,7 +887,7 @@ mod tests {
 
     #[test]
     fn names_an_invalid_character() {
-        let src = r#"req A-1 { the Héater shall "on" }"#;
+        let src = r#"req A-1 { the Héater shall on }"#;
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["é"]);
         assert_eq!(diagnostics[0].message, "unexpected character `é`");
@@ -410,24 +896,69 @@ mod tests {
 
     #[test]
     fn a_reserved_word_cannot_be_a_name() {
-        let src = r#"req A-1 { the when shall "on" }"#;
-        let (spec, diagnostics) = parse(src);
-        assert_eq!(spec.requirements, []);
-        assert_eq!(flagged(src, &diagnostics), ["when"]);
-        assert_eq!(diagnostics[0].message, "unexpected `when`");
-        assert_eq!(diagnostics[0].label, "expected system name");
+        // Each name in the grammar, with a keyword where it goes.
+        for (src, word, label) in [
+            (
+                "req when { the T shall x }",
+                "when",
+                "expected requirement ID",
+            ),
+            (
+                "req A { where state the T shall x }",
+                "state",
+                "expected feature name",
+            ),
+            (
+                "req A { while is is X the T shall x }",
+                "is",
+                "expected `the` or class name",
+            ),
+            (
+                "req A { while T is event the T shall x }",
+                "event",
+                "expected state name",
+            ),
+            (
+                "req A { when if the T shall x }",
+                "if",
+                "expected event name",
+            ),
+            (
+                "req A { if not then the T shall x }",
+                "not",
+                "expected event name",
+            ),
+            ("req A { the when shall x }", "when", "expected system name"),
+            ("req A { the T shall or }", "or", "expected action name"),
+            (
+                "req A { the T shall log the }",
+                "the",
+                "expected object name or quoted note or `}`",
+            ),
+            ("import of", "of", "expected module name"),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(spec.requirements, [], "{src}");
+            assert_eq!(flagged(src, &diagnostics), [word], "{src}");
+            let message = format!("`{word}` is a reserved word, so it cannot be a name");
+            assert_eq!(diagnostics[0].message, message, "{src}");
+            assert_eq!(diagnostics[0].label, label, "{src}");
+        }
+        // A keyword where no name may go is only unexpected.
+        let src = "req A { the T then }";
+        assert_eq!(broken(src)[0].message, "unexpected `then`");
     }
 
     #[test]
     fn a_comment_may_end_the_file_without_a_newline() {
-        let (spec, diagnostics) = parse("req A-1 { the Heater shall \"on\" } // done");
+        let (spec, diagnostics) = parse("req A-1 { the Heater shall on } // done");
         assert_eq!(diagnostics, []);
         assert_eq!(ids(&spec), ["A-1"]);
     }
 
     #[test]
     fn parses_imports_of_plain_and_dotted_modules() {
-        let src = "import devices\nimport hvac.sensors\nreq A-1 { the H shall \"on\" }";
+        let src = "import devices\nimport hvac.sensors\nreq A-1 { the H shall on }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(diagnostics, []);
         assert_eq!(modules(&spec), ["devices", "hvac.sensors"]);
@@ -438,7 +969,7 @@ mod tests {
 
     #[test]
     fn an_import_after_a_requirement_is_kept_but_flagged() {
-        let src = "import a\nreq A-1 { the H shall \"on\" }\nimport b\nimport c";
+        let src = "import a\nreq A-1 { the H shall on }\nimport b\nimport c";
         let (spec, diagnostics) = parse(src);
         assert_eq!(modules(&spec), ["a", "b", "c"]);
         assert_eq!(flagged(src, &diagnostics), ["import b", "import c"]);
@@ -451,7 +982,7 @@ mod tests {
 
     #[test]
     fn an_import_needs_a_module_name() {
-        let src = "import \"devices\"\nimport when\nreq A-1 { the H shall \"on\" }";
+        let src = "import \"devices\"\nimport when\nreq A-1 { the H shall on }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(spec.imports, []);
         assert_eq!(ids(&spec), ["A-1"]);
@@ -509,7 +1040,7 @@ mod tests {
     fn diagnostics_come_in_source_order() {
         // The order check runs after parsing, so its diagnostic for the
         // import must be sorted in among the parser's own.
-        let src = "req A-1 { the H shall \"on\" }\nimport a\nreq A-2 { oops }";
+        let src = "req A-1 { the H shall on }\nimport a\nreq A-2 { oops }";
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["import a", "oops"]);
     }

@@ -25,13 +25,39 @@ pub struct Import {
     pub span: Span,
 }
 
+/// A requirement: optional conditions, in the order `where`, `while`, then
+/// `when` or `if … then`, before `the System shall action Object? "note"?`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requirement {
     pub id: Text,
+    /// The features of its `where` clause, joined with `and`.
+    pub features: Vec<Text>,
+    /// The states of its `while` clause, joined with `and`.
+    pub states: Vec<StateCondition>,
+    /// Its `when` or `if … then` clause.
+    pub trigger: Option<Trigger>,
     pub system: Text,
-    /// The response, without its quotes.
-    pub response: Text,
+    pub action: Text,
+    pub object: Option<Text>,
+    /// The unchecked note after the response, without its quotes.
+    pub note: Option<Text>,
     pub span: Span,
+}
+
+/// `[the] Subject is Value` in a `while` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateCondition {
+    pub subject: Text,
+    pub value: Text,
+}
+
+/// The event a requirement responds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trigger {
+    /// `when Event`: an event-driven requirement.
+    When(Text),
+    /// `if Event then`: an unwanted-behaviour requirement.
+    If(Text),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

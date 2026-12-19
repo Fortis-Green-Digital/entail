@@ -1,13 +1,18 @@
 //! The entail DSL: lexer, parser, and spanned AST.
 //!
-//! A file starts with `import` lines, then holds requirements. The grammar
-//! currently has one requirement form, the ubiquitous EARS requirement:
+//! A file starts with `import` lines, then holds requirements. A requirement
+//! follows the EARS patterns: optional `where`, `while`, and `when` or
+//! `if … then` clauses, in that order, before `the System shall action
+//! Object?` and an optional quoted note:
 //!
 //! ```text
-//! import devices
+//! import thermostat
 //!
-//! req THERM-001 {
-//!   the Thermostat shall "log every reading"
+//! req THERM-006 {
+//!   where Display
+//!   while the Thermostat is Heating and Power is On
+//!   when SensorFault
+//!   the Thermostat shall show Error "within 1 s"
 //! }
 //! ```
 //!
@@ -24,5 +29,7 @@ mod ast;
 mod lexer;
 mod parser;
 
-pub use ast::{Diagnostic, Import, Related, Requirement, Span, Spec, Text};
+pub use ast::{
+    Diagnostic, Import, Related, Requirement, Span, Spec, StateCondition, Text, Trigger,
+};
 pub use parser::parse;

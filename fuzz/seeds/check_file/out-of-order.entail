@@ -1,0 +1,4 @@
+req A-1 { when E while T is H the T shall x }
+req A-2 { if E then where F the T shall x }
+req A-3 { where F where G while S is X while S is Y the T shall x }
+req A-4 { when E if F then the T shall x }

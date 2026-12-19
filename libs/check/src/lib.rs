@@ -54,10 +54,10 @@ mod tests {
     #[test]
     fn flags_each_repeat_of_an_id_after_the_first() {
         let src = r#"
-            req A-1 { the Heater shall "turn on" }
-            req A-2 { the Heater shall "turn off" }
-            req A-1 { the Heater shall "stay on" }
-            req A-1 { the Heater shall "stay off" }
+            req A-1 { the Heater shall turn-on }
+            req A-2 { the Heater shall turn-off }
+            req A-1 { the Heater shall stay-on }
+            req A-1 { the Heater shall stay-off }
         "#;
         let diagnostics = check_source(src);
         let flagged: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
@@ -78,8 +78,8 @@ mod tests {
     #[test]
     fn reports_parse_and_check_diagnostics_in_source_order() {
         let src = r#"
-            req A-1 { the Heater shall "turn on" }
-            req A-1 { the Heater shall "turn off" }
+            req A-1 { the Heater shall turn-on }
+            req A-1 { the Heater shall turn-off }
             req A-2 { the Heater "broken" }
         "#;
         let messages: Vec<String> = check_source(src).into_iter().map(|d| d.message).collect();

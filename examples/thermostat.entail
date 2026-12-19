@@ -1,8 +1,25 @@
-// A valid spec: entail check exits 0.
-req THERM-001 {
-  the Thermostat shall "log every reading"
-}
+// A valid spec: entail check exits 0. Each requirement shows one EARS
+// pattern. Its terms will come from an ontology once definitions land.
 
-req THERM-002 {
-  the Thermostat shall "display the current temperature"
+// Ubiquitous
+req THERM-001 { the Thermostat shall log Reading }
+
+// Event-driven, with an unchecked note
+req THERM-002 { when ReadingArrives the Thermostat shall log Reading "within 1 s" }
+
+// State-driven
+req THERM-003 { while the Thermostat is Heating the Thermostat shall log Reading }
+
+// Unwanted behaviour
+req THERM-004 { if SensorFault then the Thermostat shall shut-down }
+
+// Optional feature
+req THERM-005 { where Display the Thermostat shall show Error }
+
+// Complex: conditions go in the order `where`, `while`, then `when` or `if`
+req THERM-006 {
+  where Display
+  while Thermostat is Heating and Power is On
+  when SensorFault
+  the Thermostat shall show Error
 }

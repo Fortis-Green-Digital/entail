@@ -85,8 +85,17 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   `[workspace.dependencies]`; crates use `.workspace = true`.
 - **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
-  an importer and goes out through a printer. DSL clauses may be formal or
-  quoted prose, so the importer never has to guess meaning.
+  an importer and goes out through a printer. **Requirements are strict:**
+  every clause names formal terms (system, action, object, states, events,
+  features), and a trailing quoted string is only an unchecked note, so
+  `shall "log every reading"` is an error that asks for an action. The
+  importer never guesses meaning: it emits prose, and the checker tells the
+  author which terms to formalise. Conditions go in the order `where`,
+  `while`, then one `when` or `if … then`, before `the S shall action
+  Object? "note"?`; the parser accepts any order and reports what is wrong
+  afterwards, so authors get a targeted message instead of a token list.
+  Time qualifiers have slots (before the note, after a state) that report
+  "not supported yet" until the Z3 stage decides their syntax.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `req`, and later the ontology

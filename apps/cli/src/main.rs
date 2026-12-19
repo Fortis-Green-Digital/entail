@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn check_fails_if_any_file_has_a_problem() {
-        let good = spec_file("good.entail", r#"req A { the H shall "x" }"#);
+        let good = spec_file("good.entail", "req A { the H shall x }");
         let bad = spec_file("bad.entail", r#"req A { the H "x" }"#);
         let missing = std::env::temp_dir().join("entail-no-such-file.entail");
         let check = |files: &[PathBuf]| check(files, Format::Human, &mut Vec::new());
@@ -233,9 +233,9 @@ mod tests {
 
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
-        let good = spec_file("json-good.entail", r#"req A { the H shall "x" }"#);
+        let good = spec_file("json-good.entail", "req A { the H shall x }");
         // The error is on line 2, after a multi-byte `é` in the same span.
-        let bad_src = "req A { the H shall \"x\" }\nreq B { the H \"é\" }";
+        let bad_src = "req A { the H shall x }\nreq B { the H \"é\" }";
         let bad = spec_file("json-bad.entail", bad_src);
         let missing = std::env::temp_dir().join("entail-no-such-file.entail");
         let files = [good.clone(), bad.clone(), missing.clone()];

@@ -1,4 +1,4 @@
-req A-1 { the Heater shall "on"
-req A-2 { the Heater shall "off" }
-req A-3 { the Heater shall "x" } }
-req A-4 { the Heater shall "y" }
+req A-1 { the Heater shall on
+req A-2 { the Heater shall off }
+req A-3 { the Heater shall x } }
+req A-4 { the Heater shall y }
