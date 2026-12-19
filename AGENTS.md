@@ -11,14 +11,16 @@ for TypeScript, Rust, and Java.
 The tree is organised by product area, not by language.
 
 ```text
-apps/cli/       `entail` binary: `entail check <files>`, printed with ariadne
+apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
+                reads `entail.toml`, finds files, loads imported modules
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
-libs/check/     check_source(): parse + checks; the CLI calls it
+libs/check/     check_project(): parse + checks across files; the CLI calls
+                it, and imports() to learn which modules to load
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
                 file, a counting allocator, committed seeds, a dictionary
-examples/       sample specs
+examples/       a small project: entail.toml, ontology/, specs/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
@@ -121,6 +123,34 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   (`within`, `every`, `after`, `before`, `for`) and `not` and `or`, so a
   later feature never turns a name some spec already uses into a keyword.
   Reserve a new keyword as early as you know you need it.
+- **A project is `entail.toml` plus files whose extension gives their
+  role.** `.onto.entail` files hold definitions and are modules named by
+  their path under an ontology root (`ontology/hvac/sensors.onto.entail` is
+  `hvac.sensors`); `.spec.entail` files hold requirements and are never
+  imported. Any other name is an error asking for one of the two, as is a
+  `req` in an ontology file, a definition in a spec file, or an ontology
+  file no import could name (outside the ontology roots, or with a `.` in a
+  folder or file name). `entail.toml` has `[project] base_iri` (absolute,
+  ending in `#` or `/`, only IRI characters) and `[paths] specs` and
+  `ontology`, defaulting to `["specs"]` and `["ontology"]`; ontology roots
+  may not overlap, so each file has one module name. With no files, `entail
+  check` finds `entail.toml` in the current directory or a parent and checks
+  every `.entail` file under the roots, sorted, without following symlinks
+  below a root; a project with no files is an error. With files, each
+  belongs to the project whose `entail.toml` is nearest above it, or, in no
+  project, to its own folder, which is then the ontology root for it and
+  everything it imports; it reports only on those files, after loading what
+  they import. The CLI does the I/O: it asks the core what a file imports,
+  reads those modules, and repeats, then passes every file to the core
+  sorted by real path, so which of two clashing items is flagged never
+  depends on which files were named. The core resolves names among the
+  sources it is given, flags missing modules and cycles at the `import`, and
+  checks requirement IDs and the ontology across all of them, so a name is
+  defined once per project and a superclass may come from another module.
+  `check_source` checks one file alone with no role rules; the fuzz target
+  uses it. Graph walks in the core are iterative with memory linear in the
+  graph, and written so that no mutant can loop while allocating, because
+  one that does takes the orb down with the mutation run.
 - **Diagnostics are the product.** `message` says what is wrong and `label`
   says what was expected at the span. Write them for spec authors, not for
   parser developers.
@@ -205,8 +235,8 @@ cargo xtask mutants --in-diff origin/main  # only changed code; what pre-push ru
 cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask arch                        # hexagonal layers: crate graph + compiled core source
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
-cargo run -p entail -- check examples/thermostat.entail
-cargo run -p entail -- check --format json examples/thermostat.entail
+(cd examples && cargo run -p entail -- check)   # the whole example project
+(cd examples && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
 # for musl, so --target picks the gnu toolchain the orb has.
@@ -222,7 +252,11 @@ each package's own tests must kill its mutants, and copy the minimised input
 into `fuzz/seeds/check_file/`, which `cargo test` replays.
 
 `--format json` prints one JSON document on stdout, `{"files": [...]}`, with
-each file's `path` and its `diagnostics` or a read `error`. Each diagnostic
-has its byte `span` plus `line`, `column`, `end_line`, and `end_column`,
-counted from 1, with columns in characters and only `\n` ending a line.
-`end_column` is just past the span's last character.
+each reported file's `path` and its `diagnostics` or a read `error`, sorted
+by path. Each diagnostic has its byte `span` plus `line`, `column`,
+`end_line`, and `end_column`, counted from 1, with columns in characters and
+only `\n` ending a line. `end_column` is just past the span's last character.
+Each also has `related`, always present and often empty: places in any file
+that explain it, each with its own `path`, `label`, `span`, and the same line
+and column fields. When an `entail.toml` has a problem, it is the entry for every file
+in its project.

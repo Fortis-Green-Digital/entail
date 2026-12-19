@@ -148,7 +148,7 @@ pub struct Diagnostic {
     /// Byte offsets into the UTF-8 source, not character or UTF-16 offsets.
     pub span: Span,
     /// Other places that explain the problem, such as an earlier definition.
-    /// The JSON output does not show them yet; projects will decide how.
+    /// The CLI shapes them in its JSON output, because they need a path.
     #[serde(skip)]
     pub related: Vec<Related>,
 }

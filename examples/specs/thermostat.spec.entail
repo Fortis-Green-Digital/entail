@@ -1,5 +1,6 @@
-// A valid spec: entail check exits 0. Each requirement shows one EARS
-// pattern. Its terms will come from an ontology once definitions land.
+// A valid spec: `entail check` in examples/ exits 0. Each requirement shows
+// one EARS pattern, using terms from the `thermostat` module.
+import thermostat
 
 // Ubiquitous
 req THERM-001 { the Thermostat shall log Reading }

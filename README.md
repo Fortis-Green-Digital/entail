@@ -1,11 +1,20 @@
 # entail
 
-entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous). Later stages will turn the DSL into an RDF/OWL ontology, verify it with Z3, and generate types. Today the `entail check` command parses spec files and reports every problem it finds.
+entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous). Later stages will turn the DSL into an RDF/OWL ontology, verify it with Z3, and generate types. Today the `entail check` command parses a project's spec and ontology files and reports every problem it finds.
 
 ```text
-// examples/thermostat.entail
+// examples/ontology/thermostat.onto.entail
+import devices
+class Thermostat : Device "Wall-mounted controller"
+event ReadingArrives
+action log(Reading)
+
+// examples/specs/thermostat.spec.entail
+import thermostat
 req THERM-002 { when ReadingArrives the Thermostat shall log Reading "within 1 s" }
 ```
+
+A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one.
 
 For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
 
@@ -30,10 +39,10 @@ Amp orbs run `.agents/setup` instead, which installs the same versions.
 git clone <repository-url> entail && cd entail
 git config core.hooksPath .githooks   # run the checks before every push
 cargo build --workspace
-cargo run -p entail -- check examples/thermostat.entail
+(cd examples && cargo run -p entail -- check)
 ```
 
-`entail check` prints nothing and exits 0 when a file is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.
+`entail check` with no files checks every file in the project around the current folder; with files, it checks those and the modules they import. It prints nothing and exits 0 when everything is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.
 
 ## Running the checks
 

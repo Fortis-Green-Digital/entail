@@ -4,14 +4,21 @@
 // must have one. `cargo clippy -- -Dwarnings` fails on a missing doc comment.
 #![warn(clippy::missing_docs_in_private_items)]
 
+mod config;
+mod load;
+
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
+use ariadne::{Color, Config, IndexType, Label, Report, ReportKind};
 use clap::{Parser, Subcommand, ValueEnum};
+use entail_check::{Role, Source};
 use entail_dsl::{Diagnostic, Span};
 use serde::Serialize;
+
+use load::{File, Group};
 
 /// Specify, validate, and record project specifications.
 #[derive(Parser)]
@@ -25,13 +32,20 @@ struct Cli {
 /// The `entail` subcommands.
 #[derive(Subcommand)]
 enum Command {
-    /// Parse and check spec files, printing every problem found.
+    /// Parse and check spec and ontology files, printing every problem found.
+    ///
+    /// Without files, checks every file in the project: the folders listed
+    /// in `entail.toml`, which is looked for in the current directory and
+    /// then in each parent. With files, checks those and reports only on
+    /// them, after loading every module they import. Each file belongs to
+    /// the project whose `entail.toml` is nearest above it; its modules
+    /// resolve against that project's ontology folders or, in no project,
+    /// the file's own folder.
     Check {
         /// How to print the problems.
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
-        /// Spec files to check.
-        #[arg(required = true)]
+        /// Files to check, each ending in `.onto.entail` or `.spec.entail`.
         files: Vec<PathBuf>,
     },
 }
@@ -41,24 +55,32 @@ enum Command {
 enum Format {
     /// A readable report on standard error, with the source of each problem.
     Human,
-    /// One JSON document on standard output, with an entry for each file.
-    /// Spans are byte offsets. Lines and columns count from 1, columns in
-    /// characters, and only `\n` ends a line. `end_column` is just past the
-    /// span's last character.
+    /// One JSON document on standard output, `{"files": [...]}`, with an
+    /// entry for each file reported on, sorted by path: its `path`, and its
+    /// `diagnostics` or a read `error`. A diagnostic has a `message`, a
+    /// `label`, a byte `span`, its `line`, `column`, `end_line`, and
+    /// `end_column`, and `related`, a list of other places that explain it,
+    /// such as where an ID was first used. Each related place has its own
+    /// `path`, `label`, `span`, and line and column fields. Lines and
+    /// columns count from 1, columns in characters, and only `\n` ends a
+    /// line. `end_column` is just past the span's last character. When an
+    /// `entail.toml` has a problem, it is the entry for every file in its
+    /// project.
     Json,
 }
 
 /// The JSON output of `entail check --format json`.
 #[derive(Serialize)]
 struct JsonReport {
-    /// One entry per file, in the order they were given.
+    /// One entry per file reported on, sorted by path.
     files: Vec<JsonFile>,
 }
 
 /// One file's entry in [`JsonReport`].
 #[derive(Serialize)]
 struct JsonFile {
-    /// The path as given on the command line.
+    /// The path as given on the command line, or from the current directory
+    /// for a file found in the project.
     path: String,
     /// The file's problems, or why it could not be read.
     #[serde(flatten)]
@@ -81,6 +103,30 @@ struct JsonDiagnostic {
     /// The message, label, and byte span.
     #[serde(flatten)]
     diagnostic: Diagnostic,
+    /// Where the span starts and ends.
+    #[serde(flatten)]
+    place: Place,
+    /// Other places that explain the problem, which may be in other files.
+    related: Vec<JsonRelated>,
+}
+
+/// A related label, with its file and the line and column of its span.
+#[derive(Serialize)]
+struct JsonRelated {
+    /// The file the span is in.
+    path: String,
+    /// What to show at the span.
+    label: String,
+    /// Byte offsets into that file.
+    span: Span,
+    /// Where the span starts and ends.
+    #[serde(flatten)]
+    place: Place,
+}
+
+/// The line and column of each end of a span.
+#[derive(Serialize)]
+struct Place {
     /// The line the span starts on.
     line: usize,
     /// The column the span starts at.
@@ -91,91 +137,332 @@ struct JsonDiagnostic {
     end_column: usize,
 }
 
+/// What `entail check` found, before it is printed.
+struct Found {
+    /// Every file read, including modules that are not reported on.
+    files: Vec<File>,
+    /// One entry per file reported on.
+    entries: Vec<Entry>,
+}
+
+/// One file reported on.
+struct Entry {
+    /// The path to show.
+    path: String,
+    /// What checking it found.
+    outcome: Outcome,
+}
+
+/// What checking one file found.
+enum Outcome {
+    /// The file's diagnostics, whose related labels' `source` is an index
+    /// into [`Found::files`], like `file`.
+    Checked {
+        /// The file, as an index into [`Found::files`].
+        file: usize,
+        /// The file's problems.
+        diagnostics: Vec<Diagnostic>,
+    },
+    /// Why the file could not be read.
+    Unreadable(String),
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { files, format } => {
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    eprintln!("error: cannot read the current directory: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-            check(&files, format, &mut stdout)
+            let stderr = std::io::stderr();
+            // Colour only a terminal.
+            let color = stderr.is_terminal();
+            check(&cwd, &files, format, &mut stdout, &mut stderr.lock(), color)
         }
     }
 }
 
-/// Checks each file, printing its diagnostics in `format`; JSON goes to `out`.
-/// Fails if any file has a diagnostic or cannot be read.
-fn check(files: &[PathBuf], format: Format, out: &mut impl Write) -> ExitCode {
-    let mut failed = false;
-    let mut report = JsonReport { files: Vec::new() };
-    for path in files {
-        let name = path.display().to_string();
-        let src = match std::fs::read_to_string(path) {
-            Ok(src) => src,
-            Err(error) => {
-                failed = true;
-                match format {
-                    Format::Human => eprintln!("error: cannot read {name}: {error}"),
-                    Format::Json => report.files.push(JsonFile {
-                        path: name,
-                        outcome: JsonOutcome::Error(error.to_string()),
-                    }),
-                }
-                continue;
-            }
-        };
-        let diagnostics = entail_check::check_source(&src);
-        failed |= !diagnostics.is_empty();
-        match format {
-            Format::Human => {
-                // Colour only a terminal, and index the source once per file.
-                let config = Config::new()
-                    .with_index_type(IndexType::Byte)
-                    .with_color(std::io::stderr().is_terminal());
-                let mut source = (name.as_str(), Source::from(&src));
-                for diagnostic in diagnostics {
-                    // Each file is checked alone, so every related span is in it.
-                    // ariadne starts a new group, headed by the wrong line,
-                    // for a label above the one before it, so order by place.
-                    let order = |span: &Span| i32::try_from(span.start).unwrap_or(i32::MAX);
-                    let related = diagnostic.related.iter().map(|r| {
-                        Label::new((name.as_str(), r.span.clone()))
-                            .with_message(&r.label)
-                            .with_color(Color::Blue)
-                            .with_order(order(&r.span))
-                    });
-                    Report::build(ReportKind::Error, (name.as_str(), diagnostic.span.clone()))
-                        .with_config(config)
-                        .with_message(&diagnostic.message)
-                        .with_label(
-                            Label::new((name.as_str(), diagnostic.span.clone()))
-                                .with_message(&diagnostic.label)
-                                .with_color(Color::Red)
-                                .with_order(order(&diagnostic.span)),
-                        )
-                        .with_labels(related)
-                        .finish()
-                        .eprint(&mut source)
-                        .expect("write to stderr");
-                }
-            }
-            Format::Json => {
-                let located = diagnostics.into_iter().map(|d| locate(&src, d)).collect();
-                report.files.push(JsonFile {
-                    path: name,
-                    outcome: JsonOutcome::Diagnostics(located),
-                });
+/// Checks `files`, relative to `cwd`, or the project around `cwd` when there
+/// are none, printing problems in `format`. JSON goes to `out`; the human
+/// report, in colour if `color`, and errors go to `err`. Fails if any file
+/// reported on has a problem or cannot be read.
+fn check(
+    cwd: &Path,
+    files: &[PathBuf],
+    format: Format,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    color: bool,
+) -> ExitCode {
+    let found = match gather(cwd, files) {
+        Ok(found) => found,
+        Err(problem) => {
+            let _ = writeln!(err, "error: {problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let failed = found.entries.iter().any(|entry| match &entry.outcome {
+        Outcome::Checked { diagnostics, .. } => !diagnostics.is_empty(),
+        Outcome::Unreadable(_) => true,
+    });
+    match format {
+        Format::Human => print_human(&found, err, color),
+        Format::Json => {
+            if let Err(error) = write_json(out, &json_report(&found)) {
+                // Such as a broken pipe when the reader, like `head`, exits early.
+                let _ = writeln!(err, "error: cannot write the report: {error}");
+                return ExitCode::FAILURE;
             }
         }
-    }
-    if let Format::Json = format
-        && let Err(error) = write_json(out, &report)
-    {
-        // Such as a broken pipe when the reader, like `head`, exits early.
-        eprintln!("error: cannot write the report: {error}");
-        return ExitCode::FAILURE;
     }
     if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Where a file's imports resolve.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Home {
+    /// The project of this `entail.toml`.
+    Project(PathBuf),
+    /// This folder, for a file in no project.
+    Folder(PathBuf),
+}
+
+/// Reads and checks the files to report on: `files`, or with none, every
+/// file in the project around `cwd`. Each named file belongs to the project
+/// whose `entail.toml` is nearest above it, or to its own folder. Fails
+/// when there is nothing to check.
+fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
+    let mut found = Found {
+        files: Vec::new(),
+        entries: Vec::new(),
+    };
+    let shown = |path: &Path| load::shown(cwd, path);
+    // Each home with its named files, or `None` to check all its files.
+    let mut homes: BTreeMap<Home, Option<Vec<(String, PathBuf)>>> = BTreeMap::new();
+    if files.is_empty() {
+        let Some(toml) = config::find(cwd) else {
+            return Err(format!(
+                "there is no `{}` in {} or its parents; name the files to check",
+                config::FILE_NAME,
+                cwd.display()
+            ));
+        };
+        homes.insert(Home::Project(toml), None);
+    }
+    for file in files {
+        let path = cwd.join(file);
+        let folder = path.parent().unwrap_or(cwd);
+        let folder = folder
+            .canonicalize()
+            .unwrap_or_else(|_| folder.to_path_buf());
+        let home = config::find(&folder).map_or(Home::Folder(folder), Home::Project);
+        let named = homes.entry(home).or_insert_with(|| Some(Vec::new()));
+        named
+            .get_or_insert_default()
+            .push((file.display().to_string(), path));
+    }
+    for (home, named) in homes {
+        let group = match home {
+            Home::Folder(folder) => Group {
+                roots: Vec::from([folder]),
+                given: named.unwrap_or_default(),
+            },
+            Home::Project(toml) => {
+                let path = shown(&toml);
+                let text = std::fs::read_to_string(&toml)
+                    .map_err(|error| format!("cannot read {path}: {error}"))?;
+                let project = match config::parse(toml.parent().unwrap_or(cwd), &text) {
+                    Ok(project) => project,
+                    Err(mut diagnostics) => {
+                        let file = found.files.len();
+                        for related in diagnostics.iter_mut().flat_map(|d| &mut d.related) {
+                            related.source = file;
+                        }
+                        found.files.push(File {
+                            path: path.clone(),
+                            text,
+                            role: None,
+                            module: None,
+                            unnamed: None,
+                        });
+                        let outcome = Outcome::Checked { file, diagnostics };
+                        found.entries.push(Entry { path, outcome });
+                        continue;
+                    }
+                };
+                let given = match named {
+                    Some(named) => named,
+                    None => {
+                        let roots = [project.specs, project.ontology.clone()].concat();
+                        let (paths, unreadable) = load::discover(&roots);
+                        if paths.is_empty() && unreadable.is_empty() {
+                            return Err(format!(
+                                "there are no `.entail` files in the folders {path} lists"
+                            ));
+                        }
+                        for (folder, error) in unreadable {
+                            let outcome = Outcome::Unreadable(error);
+                            found.entries.push(Entry {
+                                path: shown(&folder),
+                                outcome,
+                            });
+                        }
+                        paths.into_iter().map(|p| (shown(&p), p)).collect()
+                    }
+                };
+                Group {
+                    roots: project.ontology,
+                    given,
+                }
+            }
+        };
+        let mut group = group;
+        // Sorted, so the order files are named in cannot change which
+        // spelling of a file named twice is shown.
+        group.given.sort();
+        check_group(&group, cwd, &mut found);
+    }
+    found.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// Loads and checks one group, adding an entry for each file reported on.
+fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
+    let loaded = load::load(group, cwd, &mut found.files);
+    for (path, error) in loaded.unreadable {
+        let outcome = Outcome::Unreadable(error);
+        found.entries.push(Entry { path, outcome });
+    }
+    for file in loaded.unknown {
+        let path = found.files[file].path.clone();
+        let (message, label) = load::unknown_role(&path);
+        let diagnostics = Vec::from([Diagnostic {
+            message,
+            label,
+            span: 0..0,
+            related: Vec::new(),
+        }]);
+        let outcome = Outcome::Checked { file, diagnostics };
+        found.entries.push(Entry { path, outcome });
+    }
+    let sources: Vec<Source> = loaded
+        .members
+        .iter()
+        .map(|&i| {
+            let file = &found.files[i];
+            Source {
+                module: file.module.as_deref(),
+                text: &file.text,
+                role: file.role.unwrap_or(Role::Spec),
+            }
+        })
+        .collect();
+    let mut checked = entail_check::check_project(&sources);
+    for member in loaded.reported {
+        let mut diagnostics = std::mem::take(&mut checked[member]);
+        let file = loaded.members[member];
+        diagnostics.splice(0..0, found.files[file].unnamed.clone());
+        for related in diagnostics.iter_mut().flat_map(|d| &mut d.related) {
+            related.source = loaded.members[related.source];
+        }
+        let path = found.files[file].path.clone();
+        let outcome = Outcome::Checked { file, diagnostics };
+        found.entries.push(Entry { path, outcome });
+    }
+}
+
+/// Writes every entry to `err`, with each problem's source, in colour if
+/// `color`.
+fn print_human(found: &Found, err: &mut impl Write, color: bool) {
+    let config = Config::new()
+        .with_index_type(IndexType::Byte)
+        .with_color(color);
+    let mut sources = ariadne::sources(
+        found
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.text.clone())),
+    );
+    // ariadne starts a new group, headed by the wrong line, for a label
+    // above the one before it, so order labels by place.
+    let order = |span: &Span| i32::try_from(span.start).unwrap_or(i32::MAX);
+    for entry in &found.entries {
+        let (file, diagnostics) = match &entry.outcome {
+            Outcome::Checked { file, diagnostics } => (*file, diagnostics),
+            Outcome::Unreadable(error) => {
+                let _ = writeln!(err, "error: cannot read {}: {error}", entry.path);
+                continue;
+            }
+        };
+        let path = &found.files[file].path;
+        for diagnostic in diagnostics {
+            let related = diagnostic.related.iter().map(|r| {
+                // ariadne heads a report with the file of its first label,
+                // so labels in other files come after this file's.
+                let at = if r.source == file {
+                    order(&r.span)
+                } else {
+                    i32::MAX
+                };
+                Label::new((found.files[r.source].path.clone(), r.span.clone()))
+                    .with_message(&r.label)
+                    .with_color(Color::Blue)
+                    .with_order(at)
+            });
+            Report::build(ReportKind::Error, (path.clone(), diagnostic.span.clone()))
+                .with_config(config)
+                .with_message(&diagnostic.message)
+                .with_label(
+                    Label::new((path.clone(), diagnostic.span.clone()))
+                        .with_message(&diagnostic.label)
+                        .with_color(Color::Red)
+                        .with_order(order(&diagnostic.span)),
+                )
+                .with_labels(related)
+                .finish()
+                // Like `eprintln!`, carry on if standard error is gone.
+                .write(&mut sources, &mut *err)
+                .ok();
+        }
+    }
+}
+
+/// The JSON report of every entry.
+fn json_report(found: &Found) -> JsonReport {
+    let files = found.entries.iter().map(|entry| JsonFile {
+        path: entry.path.clone(),
+        outcome: match &entry.outcome {
+            Outcome::Checked { file, diagnostics } => {
+                let text = &found.files[*file].text;
+                let located = diagnostics.iter().map(|d| JsonDiagnostic {
+                    diagnostic: d.clone(),
+                    place: place(text, &d.span),
+                    related: d
+                        .related
+                        .iter()
+                        .map(|r| JsonRelated {
+                            path: found.files[r.source].path.clone(),
+                            label: r.label.clone(),
+                            span: r.span.clone(),
+                            place: place(&found.files[r.source].text, &r.span),
+                        })
+                        .collect(),
+                });
+                JsonOutcome::Diagnostics(located.collect())
+            }
+            Outcome::Unreadable(error) => JsonOutcome::Error(error.clone()),
+        },
+    });
+    JsonReport {
+        files: files.collect(),
     }
 }
 
@@ -186,12 +473,11 @@ fn write_json(out: &mut impl Write, report: &JsonReport) -> std::io::Result<()> 
     out.flush()
 }
 
-/// Adds the line and column of both ends of `diagnostic`'s span in `src`.
-fn locate(src: &str, diagnostic: Diagnostic) -> JsonDiagnostic {
-    let (line, column) = position(src, diagnostic.span.start);
-    let (end_line, end_column) = position(src, diagnostic.span.end);
-    JsonDiagnostic {
-        diagnostic,
+/// The line and column of both ends of `span` in `src`.
+fn place(src: &str, span: &Span) -> Place {
+    let (line, column) = position(src, span.start);
+    let (end_line, end_column) = position(src, span.end);
+    Place {
         line,
         column,
         end_line,
@@ -210,49 +496,129 @@ fn position(src: &str, offset: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Writes `src` to a fresh file in the temp directory.
-    fn spec_file(name: &str, src: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("{}-{name}", std::process::id()));
-        std::fs::write(&path, src).unwrap();
-        path
+    /// Writes `files`, as `(path, text)`, under a fresh folder in the temp
+    /// directory, and returns the folder's canonical path.
+    pub(crate) fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("entail-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir.canonicalize().unwrap()
+    }
+
+    const TOML: (&str, &str) = (
+        "entail.toml",
+        "[project]\nbase_iri = \"https://example.com/t#\"\n",
+    );
+
+    /// Runs `entail check` in `cwd` on `files`, returning its human report.
+    fn human(cwd: &Path, files: &[&str]) -> (ExitCode, String) {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        let mut err = Vec::new();
+        let code = check(cwd, &files, Format::Human, &mut Vec::new(), &mut err, false);
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    /// Runs `entail check --format json` in `cwd` on `files`.
+    fn json(cwd: &Path, files: &[&str]) -> (ExitCode, serde_json::Value) {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        let mut out = Vec::new();
+        let code = check(cwd, &files, Format::Json, &mut out, &mut Vec::new(), false);
+        let json = if out.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&out).unwrap()
+        };
+        (code, json)
+    }
+
+    /// Each file's path with the messages of its diagnostics, or its error.
+    fn summary(json: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+        let entries = json["files"].as_array().unwrap();
+        entries
+            .iter()
+            .map(|f| {
+                let messages = match f.get("diagnostics") {
+                    Some(d) => d
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| d["message"].to_string())
+                        .collect(),
+                    None => Vec::from([format!("error: {}", f["error"].as_str().unwrap())]),
+                };
+                (f["path"].as_str().unwrap().to_string(), messages)
+            })
+            .collect()
+    }
+
+    fn entry(path: &str, messages: &[&str]) -> (String, Vec<String>) {
+        let quoted = messages.iter().map(|m| serde_json::json!(m).to_string());
+        (path.to_string(), quoted.collect())
     }
 
     #[test]
     fn check_fails_if_any_file_has_a_problem() {
-        let good = spec_file("good.entail", "req A { the H shall x }");
-        let bad = spec_file("bad.entail", r#"req A { the H "x" }"#);
-        let missing = std::env::temp_dir().join("entail-no-such-file.entail");
-        let check = |files: &[PathBuf]| check(files, Format::Human, &mut Vec::new());
-        assert_eq!(check(std::slice::from_ref(&good)), ExitCode::SUCCESS);
-        assert_eq!(check(&[good.clone(), bad]), ExitCode::FAILURE);
-        assert_eq!(check(&[missing, good]), ExitCode::FAILURE);
+        let dir = tree(
+            "fails",
+            &[
+                ("good.spec.entail", r#"req A { the H shall x }"#),
+                ("bad.spec.entail", r#"req B { the H "x" }"#),
+            ],
+        );
+        let check = |files: &[&str]| human(&dir, files).0;
+        assert_eq!(check(&["good.spec.entail"]), ExitCode::SUCCESS);
+        assert_eq!(
+            check(&["good.spec.entail", "bad.spec.entail"]),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            check(&["missing.spec.entail", "good.spec.entail"]),
+            ExitCode::FAILURE
+        );
+        // With no project, there is nothing to check without files.
+        assert_eq!(check(&[]), ExitCode::FAILURE);
+        assert_eq!(
+            json(&dir, &[]),
+            (ExitCode::FAILURE, serde_json::Value::Null)
+        );
     }
 
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
-        let good = spec_file("json-good.entail", "req A { the H shall x }");
         // The error is on line 2, after a multi-byte `é` in the same span.
         let bad_src = "req A { the H shall x }\nreq B { the H \"é\" }";
-        let bad = spec_file("json-bad.entail", bad_src);
-        let missing = std::env::temp_dir().join("entail-no-such-file.entail");
-        let files = [good.clone(), bad.clone(), missing.clone()];
-
-        let mut out = Vec::new();
-        assert_eq!(check(&files, Format::Json, &mut out), ExitCode::FAILURE);
-        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let dir = tree(
+            "json",
+            &[
+                ("good.spec.entail", r#"req C { the H shall x }"#),
+                ("bad.spec.entail", bad_src),
+            ],
+        );
+        let (code, json) = json(
+            &dir,
+            &["good.spec.entail", "bad.spec.entail", "no.spec.entail"],
+        );
+        assert_eq!(code, ExitCode::FAILURE);
         let entries = json["files"].as_array().unwrap();
         let paths: Vec<&str> = entries
             .iter()
             .map(|f| f["path"].as_str().unwrap())
             .collect();
-        let expected: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-        assert_eq!(paths, expected);
+        assert_eq!(
+            paths,
+            ["bad.spec.entail", "good.spec.entail", "no.spec.entail"]
+        );
 
-        assert_eq!(entries[0]["diagnostics"], serde_json::json!([]), "{json}");
-        let diagnostics = entries[1]["diagnostics"].as_array().unwrap();
+        assert_eq!(entries[1]["diagnostics"], serde_json::json!([]), "{json}");
+        let diagnostics = entries[0]["diagnostics"].as_array().unwrap();
         assert_eq!(diagnostics.len(), 1, "{json}");
         let d = &diagnostics[0];
         assert_eq!(d["label"], "expected `shall`");
@@ -261,18 +627,366 @@ mod tests {
         // `"é"` is 3 characters but 4 bytes, so a byte column would end at 19.
         let lines_columns = [&d["line"], &d["column"], &d["end_line"], &d["end_column"]];
         assert_eq!(lines_columns, [2, 15, 2, 18]);
+        assert_eq!(d["related"], serde_json::json!([]));
         assert!(entries[2]["error"].is_string(), "{json}");
         assert!(entries[2].get("diagnostics").is_none(), "{json}");
 
-        let mut out = Vec::new();
-        assert_eq!(
-            check(std::slice::from_ref(&good), Format::Json, &mut out),
-            ExitCode::SUCCESS
-        );
-        assert!(!out.is_empty());
+        let (code, good) = super::tests::json(&dir, &["good.spec.entail"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(summary(&good), [entry("good.spec.entail", &[])]);
 
         // A reader that went away fails the run instead of panicking.
-        assert_eq!(check(&[good], Format::Json, &mut Closed), ExitCode::FAILURE);
+        let files = [PathBuf::from("good.spec.entail")];
+        assert_eq!(
+            check(
+                &dir,
+                &files,
+                Format::Json,
+                &mut Closed,
+                &mut Vec::new(),
+                false
+            ),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn checks_the_whole_project_from_any_folder_in_it() {
+        let dir = tree(
+            "project",
+            &[
+                TOML,
+                ("ontology/devices.onto.entail", "import hvac.sensors"),
+                (
+                    "ontology/hvac/sensors.onto.entail",
+                    "// sensors\nimport devices",
+                ),
+                (
+                    "specs/a.spec.entail",
+                    "import devices\nreq A-1 { the H shall x }",
+                ),
+                ("specs/b/b.spec.entail", "\nreq A-1 { the H shall y }"),
+                ("specs/old.entail", ""),
+                ("other/c.spec.entail", "req A-1 { the H shall z }"),
+            ],
+        );
+        let cycle = |a: &str, b: &str| format!("import cycle: `{a}` already depends on `{b}`");
+        let expected = [
+            entry(
+                "ontology/devices.onto.entail",
+                &[&cycle("hvac.sensors", "devices")],
+            ),
+            entry(
+                "ontology/hvac/sensors.onto.entail",
+                &[&cycle("devices", "hvac.sensors")],
+            ),
+            entry("specs/a.spec.entail", &[]),
+            entry("specs/b/b.spec.entail", &["duplicate requirement ID `A-1`"]),
+            entry(
+                "specs/old.entail",
+                &["`old.entail` does not say whether it holds definitions or requirements"],
+            ),
+        ];
+        let (code, report) = json(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(summary(&report), expected);
+        let related = &report["files"][3]["diagnostics"][0]["related"];
+        assert_eq!(
+            related,
+            &serde_json::json!([{
+                "path": "specs/a.spec.entail",
+                "label": "first used here",
+                "span": {"start": 19, "end": 22},
+                "line": 2, "column": 5, "end_line": 2, "end_column": 8,
+            }])
+        );
+        // From a folder inside, paths are shown from there.
+        let (_, inner) = json(&dir.join("specs/b"), &[]);
+        let paths: Vec<String> = summary(&inner).into_iter().map(|(p, _)| p).collect();
+        let expected = [
+            "../../ontology/devices.onto.entail",
+            "../../ontology/hvac/sensors.onto.entail",
+            "../a.spec.entail",
+            "../old.entail",
+            "b.spec.entail",
+        ];
+        assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn reports_only_on_the_files_named_in_any_order() {
+        let dir = tree(
+            "named",
+            &[
+                TOML,
+                ("ontology/devices.onto.entail", "import missing"),
+                ("ontology/hvac/sensors.onto.entail", "import devices"),
+                (
+                    "specs/a.spec.entail",
+                    "import hvac.sensors\nreq A-1 { the H shall x }",
+                ),
+                ("specs/b.spec.entail", "req A-1 { the H shall y }"),
+            ],
+        );
+        let (code, report) = json(&dir, &["specs/a.spec.entail"]);
+        // `devices`, loaded through `hvac.sensors`, has a problem, but only
+        // the named file is reported on.
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(summary(&report), [entry("specs/a.spec.entail", &[])]);
+        let both = ["specs/b.spec.entail", "specs/a.spec.entail"];
+        let (code, report) = json(&dir, &both);
+        assert_eq!(code, ExitCode::FAILURE);
+        let expected = [
+            entry("specs/a.spec.entail", &[]),
+            entry("specs/b.spec.entail", &["duplicate requirement ID `A-1`"]),
+        ];
+        assert_eq!(summary(&report), expected);
+        let (_, reversed) = json(&dir, &[both[1], both[0], both[1]]);
+        assert_eq!(summary(&reversed), expected);
+        let (_, report) = json(&dir, &["ontology/devices.onto.entail"]);
+        let missing = "cannot find module `missing`";
+        assert_eq!(
+            summary(&report),
+            [entry("ontology/devices.onto.entail", &[missing])]
+        );
+    }
+
+    #[test]
+    fn outside_a_project_modules_resolve_in_the_named_files_folder() {
+        let dir = tree(
+            "outside",
+            &[
+                ("one/devices.onto.entail", ""),
+                ("one/hvac/sensors.onto.entail", "import devices"),
+                (
+                    "one/s.spec.entail",
+                    "import hvac.sensors\nreq A { the H shall x }",
+                ),
+                (
+                    "two/t.spec.entail",
+                    "import devices\nreq A { the H shall x }",
+                ),
+            ],
+        );
+        let (code, report) = json(&dir, &["two/t.spec.entail", "one/s.spec.entail"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        // Each folder is checked apart, so the IDs do not clash.
+        assert_eq!(
+            summary(&report),
+            [
+                entry("one/s.spec.entail", &[]),
+                entry("two/t.spec.entail", &["cannot find module `devices`"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_problem_in_entail_toml_is_its_only_entry() {
+        let dir = tree(
+            "bad-toml",
+            &[
+                (
+                    "entail.toml",
+                    "[project]\nbase_iri = \"https://example.com/t\"\n",
+                ),
+                ("specs/a.spec.entail", "req A { }"),
+            ],
+        );
+        let (code, report) = json(&dir.join("specs"), &["a.spec.entail"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        let message = "`base_iri` must end in `#` or `/`, so that names can follow it";
+        assert_eq!(summary(&report), [entry("../entail.toml", &[message])]);
+        let d = &report["files"][0]["diagnostics"][0];
+        assert_eq!([&d["line"], &d["column"]], [2, 12]);
+        let (code, report) = human(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(report.contains("entail.toml:2:12"), "{report}");
+    }
+
+    #[test]
+    fn human_output_reports_related_labels_in_other_files() {
+        // ariadne panics on a label whose file it cannot find, so this shows
+        // every label's file is known.
+        let dir = tree(
+            "human",
+            &[
+                TOML,
+                ("ontology/a.onto.entail", "import b"),
+                ("ontology/b.onto.entail", "import a"),
+                ("specs/s.spec.entail", "req A { the H shall x }"),
+                (
+                    "specs/t.spec.entail",
+                    "req A { the H shall x }\nreq A { the H shall x }",
+                ),
+                ("specs/x.entail", ""),
+            ],
+        );
+        let (code, report) = human(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        // Each report's message, then the files it shows, in order. A report
+        // opens with the file the problem is in, wherever its labels are.
+        let outline: Vec<&str> = report
+            .lines()
+            .filter(|line| line.starts_with("Error:") || line.contains("─[ "))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                "Error: import cycle: `b` already depends on `a`",
+                "╭─[ ontology/a.onto.entail:1:1 ]",
+                "├─[ ontology/b.onto.entail:1:1 ]",
+                "Error: import cycle: `a` already depends on `b`",
+                "╭─[ ontology/b.onto.entail:1:1 ]",
+                "├─[ ontology/a.onto.entail:1:1 ]",
+                "Error: duplicate requirement ID `A`",
+                "╭─[ specs/t.spec.entail:1:5 ]",
+                "├─[ specs/s.spec.entail:1:5 ]",
+                "Error: duplicate requirement ID `A`",
+                "╭─[ specs/t.spec.entail:2:5 ]",
+                "├─[ specs/s.spec.entail:1:5 ]",
+                "Error: `x.entail` does not say whether it holds definitions or requirements",
+                "╭─[ specs/x.entail:1:1 ]",
+            ],
+            "{report}"
+        );
+        assert!(report.contains("╰── first used here"), "{report}");
+        let (code, report) = human(&dir, &["missing.spec.entail"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            report.starts_with("error: cannot read missing.spec.entail: "),
+            "{report}"
+        );
+        let (code, report) = human(&tree("no-project", &[]), &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            report.starts_with("error: there is no `entail.toml` in "),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn naming_a_file_reports_the_clashes_the_project_check_does() {
+        let dir = tree(
+            "clash",
+            &[
+                TOML,
+                ("ontology/a.onto.entail", "class X"),
+                ("ontology/b.onto.entail", "import a\nclass X"),
+                ("specs/a.spec.entail", "req A { the X shall go }"),
+                ("specs/b.spec.entail", "req A { the X shall go }"),
+            ],
+        );
+        let clash = "`X` is already defined as a class";
+        let duplicate = "duplicate requirement ID `A`";
+        let (_, all) = json(&dir, &[]);
+        let expected = [
+            entry("ontology/a.onto.entail", &[]),
+            entry("ontology/b.onto.entail", &[clash]),
+            entry("specs/a.spec.entail", &[]),
+            entry("specs/b.spec.entail", &[duplicate]),
+        ];
+        assert_eq!(summary(&all), expected);
+        // b names its clash with a whether or not a is named too.
+        let (code, report) = json(&dir, &["ontology/b.onto.entail"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            summary(&report),
+            [entry("ontology/b.onto.entail", &[clash])]
+        );
+        // However the files are spelled or ordered, b keeps the duplicate.
+        let (_, report) = json(&dir, &["specs/a.spec.entail", "./specs/b.spec.entail"]);
+        assert_eq!(
+            summary(&report),
+            [
+                entry("./specs/b.spec.entail", &[duplicate]),
+                entry("specs/a.spec.entail", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_file_belongs_to_the_project_above_it() {
+        let dir = tree(
+            "file-project",
+            &[
+                ("p/entail.toml", TOML.1),
+                ("p/ontology/devices.onto.entail", "class Device"),
+                (
+                    "p/specs/s.spec.entail",
+                    "import devices\nreq A { the Device shall go }",
+                ),
+                ("p/specs/x.onto.entail", ""),
+                ("p/ontology/hvac.fan.onto.entail", ""),
+            ],
+        );
+        let (code, report) = json(
+            &dir,
+            &[
+                "p/specs/s.spec.entail",
+                "p/specs/x.onto.entail",
+                "p/ontology/hvac.fan.onto.entail",
+            ],
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            summary(&report),
+            [
+                entry(
+                    "p/ontology/hvac.fan.onto.entail",
+                    &["no import can name `hvac.fan.onto.entail`"]
+                ),
+                entry("p/specs/s.spec.entail", &[]),
+                entry(
+                    "p/specs/x.onto.entail",
+                    &["`x.onto.entail` is not in an ontology folder, so no import can name it"]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_problem_in_entail_toml_can_point_at_another_line_of_it() {
+        let dir = tree(
+            "overlap",
+            &[
+                (
+                    "entail.toml",
+                    "[project]\nbase_iri = \"x:#\"\n[paths]\nontology = [\"o\", \"o/p\"]\n",
+                ),
+                ("o/p/x", ""),
+            ],
+        );
+        let (_, report) = json(&dir, &[]);
+        let related = &report["files"][0]["diagnostics"][0]["related"][0];
+        assert_eq!(related["path"], "entail.toml", "{report}");
+        assert_eq!([&related["line"], &related["column"]], [4, 13]);
+    }
+
+    #[test]
+    fn a_project_with_no_files_fails() {
+        let dir = tree("empty", &[TOML]);
+        let (code, report) = human(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            report,
+            "error: there are no `.entail` files in the folders entail.toml lists\n"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_fails_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tree("shut", &[TOML, ("specs/shut/a.spec.entail", "")]);
+        let shut = dir.join("specs/shut");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (code, report) = json(&dir, &[]);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        let entries = report["files"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{report}");
+        assert_eq!(entries[0]["path"], "specs/shut");
+        assert!(entries[0]["error"].is_string(), "{report}");
     }
 
     /// A writer whose reader has gone, like stdout piped to `head`.

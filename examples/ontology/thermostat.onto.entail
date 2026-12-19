@@ -1,0 +1,14 @@
+// The module `thermostat`, which builds on `devices`.
+import devices
+
+class Thermostat : Device "Wall-mounted controller"
+class Reading
+class Error
+state Mode of Thermostat = Idle | Heating
+state Power of Thermostat = On | Off
+event ReadingArrives
+event SensorFault
+feature Display
+action log(Reading)
+action show(Error)
+action shut-down

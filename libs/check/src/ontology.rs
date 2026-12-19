@@ -1,6 +1,8 @@
-//! Checks within one file's ontology definitions: duplicate names, names
-//! that do not resolve to a class, duplicate state values, and subclass
-//! cycles.
+//! Checks on a project's ontology definitions, across every file: duplicate
+//! names, names that do not resolve to a class, duplicate state values, and
+//! subclass cycles. Names are unique across the project, so a definition in
+//! one module clashes with one in another. Which names a file may use, given
+//! its imports, is not checked here.
 //!
 //! Every walk is iterative and every table is linear in the number of
 //! definitions, because a long subclass chain is the easiest way for an
@@ -14,32 +16,43 @@ use alloc::vec::Vec;
 
 use entail_dsl::{Class, Definition, Diagnostic, Related, Text};
 
-/// Checks `definitions`, which come in source order.
-pub(crate) fn check(definitions: &[Definition]) -> Vec<Diagnostic> {
+/// A definition and the index of the source it is in.
+type Placed<'a> = (usize, &'a Definition);
+
+/// Checks the definitions of each source, given as its index and its
+/// definitions in source order, with sources in order. Returns each
+/// diagnostic with the index of the source it belongs in.
+pub(crate) fn check(files: &[(usize, &[Definition])]) -> Vec<(usize, Diagnostic)> {
     let mut diagnostics = Vec::new();
     // The first definition of each name. Later ones are duplicates, and the
     // checks below skip them so one mistake gives one diagnostic.
-    let mut defined: BTreeMap<&str, &Definition> = BTreeMap::new();
+    let mut defined: BTreeMap<&str, Placed> = BTreeMap::new();
     let mut firsts = Vec::new();
-    for definition in definitions {
-        let name = definition.name();
-        if let Some(first) = defined.get(name.text.as_str()) {
-            diagnostics.push(Diagnostic {
-                message: format!(
+    for &(source, definitions) in files {
+        for definition in definitions {
+            let name = definition.name();
+            if let Some(&(at, first)) = defined.get(name.text.as_str()) {
+                let message = format!(
                     "`{}` is already defined as {}",
                     name.text,
                     with_article(first.kind())
-                ),
-                label: "rename or remove this definition".to_string(),
-                span: name.span.clone(),
-                related: vec![related(first.name(), "first defined here".to_string())],
-            });
-            continue;
+                );
+                diagnostics.push((
+                    source,
+                    Diagnostic {
+                        message,
+                        label: "rename or remove this definition".to_string(),
+                        span: name.span.clone(),
+                        related: vec![related(at, first.name(), "first defined here".to_string())],
+                    },
+                ));
+                continue;
+            }
+            defined.insert(&name.text, (source, definition));
+            firsts.push((source, definition));
         }
-        defined.insert(&name.text, definition);
-        firsts.push(definition);
     }
-    for definition in &firsts {
+    for &(source, definition) in &firsts {
         let (reference, role) = match definition {
             Definition::Class(Class {
                 superclass: Some(superclass),
@@ -52,7 +65,8 @@ pub(crate) fn check(definitions: &[Definition]) -> Vec<Diagnostic> {
             Definition::State(group) => (&group.owner, "a state group's owner"),
             _ => continue,
         };
-        diagnostics.extend(not_a_class(&defined, reference, role));
+        let found = not_a_class(&defined, reference, role);
+        diagnostics.extend(found.map(|d| (source, d)));
     }
     diagnostics.extend(duplicate_values(&firsts));
     diagnostics.extend(subclass_cycles(&firsts));
@@ -69,9 +83,10 @@ fn with_article(kind: &str) -> String {
     format!("{article} {kind}")
 }
 
-fn related(at: &Text, label: String) -> Related {
+/// A label at `at`, in source `source`.
+fn related(source: usize, at: &Text, label: String) -> Related {
     Related {
-        source: 0,
+        source,
         span: at.span.clone(),
         label,
     }
@@ -80,16 +95,16 @@ fn related(at: &Text, label: String) -> Related {
 /// The diagnostic for `reference`, which must name a class as `role`,
 /// unless it does.
 fn not_a_class(
-    defined: &BTreeMap<&str, &Definition>,
+    defined: &BTreeMap<&str, Placed>,
     reference: &Text,
     role: &str,
 ) -> Option<Diagnostic> {
     let name = &reference.text;
     let (message, related) = match defined.get(name.as_str()) {
-        Some(Definition::Class(_)) => return None,
-        Some(other) => (
+        Some((_, Definition::Class(_))) => return None,
+        Some(&(source, other)) => (
             format!("`{name}` is {}, not a class", with_article(other.kind())),
-            vec![related(other.name(), "defined here".to_string())],
+            vec![related(source, other.name(), "defined here".to_string())],
         ),
         None => (format!("`{name}` is not defined"), Vec::new()),
     };
@@ -104,10 +119,10 @@ fn not_a_class(
 /// Flags a state value that an earlier group of the same owner, or the
 /// same group, already has. Values are scoped by owner, so two owners may
 /// share one.
-fn duplicate_values(firsts: &[&Definition]) -> Vec<Diagnostic> {
+fn duplicate_values(firsts: &[Placed]) -> Vec<(usize, Diagnostic)> {
     let mut diagnostics = Vec::new();
-    let mut seen: BTreeMap<(&str, &str), &Text> = BTreeMap::new();
-    for definition in firsts {
+    let mut seen: BTreeMap<(&str, &str), (usize, &Text)> = BTreeMap::new();
+    for &(source, definition) in firsts {
         let Definition::State(group) = definition else {
             continue;
         };
@@ -116,16 +131,17 @@ fn duplicate_values(firsts: &[&Definition]) -> Vec<Diagnostic> {
         // owner or group, so many repeats of a value cannot multiply a long
         // name: memory stays linear in the input.
         for value in &group.values {
-            let Some(earlier) = seen.get(&(owner, value.text.as_str())) else {
-                seen.insert((owner, &value.text), value);
+            let Some(&(at, earlier)) = seen.get(&(owner, value.text.as_str())) else {
+                seen.insert((owner, &value.text), (source, value));
                 continue;
             };
-            diagnostics.push(Diagnostic {
+            let diagnostic = Diagnostic {
                 message: format!("`{}` is already a state of this owner", value.text),
                 label: "a value must be unique among its owner's state groups".to_string(),
                 span: value.span.clone(),
-                related: vec![related(earlier, "first defined here".to_string())],
-            });
+                related: vec![related(at, earlier, "first defined here".to_string())],
+            };
+            diagnostics.push((source, diagnostic));
         }
     }
     diagnostics
@@ -140,26 +156,29 @@ enum Visit {
     Done,
 }
 
+/// A class and the index of the source it is in.
+type PlacedClass<'a> = (usize, &'a Class);
+
 /// Flags each subclass cycle once, at the superclass of its class that
-/// comes first in the source. Each class has at most one superclass, so
+/// comes first in the sources. Each class has at most one superclass, so
 /// every class is walked once, and the walk keeps one path.
-fn subclass_cycles(firsts: &[&Definition]) -> Vec<Diagnostic> {
-    let classes: Vec<&Class> = firsts
+fn subclass_cycles(firsts: &[Placed]) -> Vec<(usize, Diagnostic)> {
+    let classes: Vec<PlacedClass> = firsts
         .iter()
-        .filter_map(|definition| match definition {
-            Definition::Class(class) => Some(class),
+        .filter_map(|&(source, definition)| match definition {
+            Definition::Class(class) => Some((source, class)),
             _ => None,
         })
         .collect();
     let index: BTreeMap<&str, usize> = classes
         .iter()
         .enumerate()
-        .map(|(i, class)| (class.name.text.as_str(), i))
+        .map(|(i, (_, class))| (class.name.text.as_str(), i))
         .collect();
     // Each class's superclass, as its index and the text that names it.
     let parents: Vec<Option<(usize, &Text)>> = classes
         .iter()
-        .map(|class| {
+        .map(|(_, class)| {
             let reference = class.superclass.as_ref()?;
             Some((*index.get(reference.text.as_str())?, reference))
         })
@@ -196,24 +215,24 @@ fn subclass_cycles(firsts: &[&Definition]) -> Vec<Diagnostic> {
 
 /// The diagnostic for `cycle`, the indices of classes that each have the
 /// next as superclass, at the superclass of the class that comes first in
-/// the source, with a related label at each other superclass.
+/// the sources, with a related label at each other superclass.
 fn cycle_diagnostic(
-    classes: &[&Class],
+    classes: &[PlacedClass],
     parents: &[Option<(usize, &Text)>],
     cycle: &[usize],
-) -> Option<Diagnostic> {
-    // Indices follow the source, so the smallest came first.
+) -> Option<(usize, Diagnostic)> {
+    // Indices follow the sources, so the smallest came first.
     let start = (0..cycle.len()).min_by_key(|&k| cycle[k])?;
     let mut steps = cycle[start..]
         .iter()
         .chain(&cycle[..start])
-        .map(|&i| Some((&classes[i].name.text, parents[i]?.1)));
-    let (name, reference) = steps.next()??;
+        .map(|&i| Some((classes[i].0, &classes[i].1.name.text, parents[i]?.1)));
+    let (source, name, reference) = steps.next()??;
     let related_labels: Vec<Related> = steps
         .flatten()
-        .map(|(class, parent)| {
+        .map(|(at, class, parent)| {
             let label = format!("`{class}` is a subclass of `{}`", parent.text);
-            related(parent, label)
+            related(at, parent, label)
         })
         .collect();
     let (message, label) = if related_labels.is_empty() {
@@ -227,12 +246,13 @@ fn cycle_diagnostic(
             format!("this superclass leads back to `{name}`"),
         )
     };
-    Some(Diagnostic {
+    let diagnostic = Diagnostic {
         message,
         label,
         span: reference.span.clone(),
         related: related_labels,
-    })
+    };
+    Some((source, diagnostic))
 }
 
 #[cfg(test)]
@@ -240,10 +260,17 @@ mod tests {
     use super::*;
     use alloc::string::String;
 
+    /// Checks one file's definitions, as source 0.
+    fn one_file(definitions: &[Definition]) -> Vec<Diagnostic> {
+        let found = check(&[(0, definitions)]);
+        assert!(found.iter().all(|&(source, _)| source == 0), "{found:?}");
+        found.into_iter().map(|(_, d)| d).collect()
+    }
+
     fn checked(src: &str) -> Vec<Diagnostic> {
         let (spec, parsed) = entail_dsl::parse(src);
         assert_eq!(parsed, [], "{src:?}");
-        let mut diagnostics = check(&spec.definitions);
+        let mut diagnostics = one_file(&spec.definitions);
         diagnostics.sort_by_key(|d| d.span.start);
         diagnostics
     }
@@ -515,7 +542,7 @@ mod tests {
         }
         src.push_str("class C0 : X\nclass X : C0\n");
         let (spec, _) = entail_dsl::parse(&src);
-        let diagnostics = check(&spec.definitions);
+        let diagnostics = one_file(&spec.definitions);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "`C0` is a subclass of itself");
     }

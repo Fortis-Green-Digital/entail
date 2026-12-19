@@ -1,0 +1,8 @@
+# A small entail project. `entail check` in this folder checks every file.
+[project]
+base_iri = "https://example.com/thermostat#"
+
+# These are the defaults, listed to show them.
+[paths]
+specs = ["specs"]
+ontology = ["ontology"]
