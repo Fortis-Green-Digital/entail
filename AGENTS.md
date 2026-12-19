@@ -89,11 +89,19 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   quoted prose, so the importer never has to guess meaning.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
-  A malformed `req { … }` block yields a diagnostic and parsing continues
-  with the next one. Recovery skips flat to the next `}` or `req`, never by
-  balancing braces, so a broken block cannot swallow later ones. Keep
-  recovery iterative; recursive recovery made memory grow with each `{`. No
-  lossless tree (rowan) until an LSP or formatter is a goal.
+  A file is a flat list of items (`import`, `req`, and later the ontology
+  definitions), each starting with its own keyword. A malformed item yields
+  a diagnostic and parsing continues with the next one. Recovery skips flat
+  to the next `}` or item keyword (`req`, `import`, `class`, `action`,
+  `state`, `event`, `feature`), never by balancing braces, so a broken
+  block cannot swallow later ones. Keep items flat and recovery iterative;
+  recursive recovery made memory grow with each `{`. No lossless tree
+  (rowan) until an LSP or formatter is a goal.
+- **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
+  lexes every keyword the planned grammar needs, including the time words
+  (`within`, `every`, `after`, `before`, `for`) and `not` and `or`, so a
+  later feature never turns a name some spec already uses into a keyword.
+  Reserve a new keyword as early as you know you need it.
 - **Diagnostics are the product.** `message` says what is wrong and `label`
   says what was expected at the span. Write them for spec authors, not for
   parser developers.

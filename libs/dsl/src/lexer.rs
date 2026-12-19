@@ -1,0 +1,215 @@
+//! Tokens of the DSL.
+//!
+//! Every keyword the plan needs is reserved here, including ones no parser
+//! uses yet, so that adding a feature never turns a name a spec already uses
+//! into a keyword.
+
+use core::fmt;
+
+use logos::Logos;
+
+#[derive(Logos, Debug, Clone, Copy, PartialEq, Eq)]
+#[logos(skip r"[ \t\r\n]+")]
+#[logos(skip(r"//[^\n]*", allow_greedy = true))]
+pub(crate) enum Token<'src> {
+    /// Text the lexer does not recognise, such as `é` or `@`.
+    Invalid(&'src str),
+    #[token("req", |_| Keyword::Req)]
+    #[token("import", |_| Keyword::Import)]
+    #[token("class", |_| Keyword::Class)]
+    #[token("action", |_| Keyword::Action)]
+    #[token("state", |_| Keyword::State)]
+    #[token("event", |_| Keyword::Event)]
+    #[token("feature", |_| Keyword::Feature)]
+    #[token("the", |_| Keyword::The)]
+    #[token("shall", |_| Keyword::Shall)]
+    #[token("when", |_| Keyword::When)]
+    #[token("while", |_| Keyword::While)]
+    #[token("if", |_| Keyword::If)]
+    #[token("then", |_| Keyword::Then)]
+    #[token("where", |_| Keyword::Where)]
+    #[token("and", |_| Keyword::And)]
+    #[token("or", |_| Keyword::Or)]
+    #[token("not", |_| Keyword::Not)]
+    #[token("is", |_| Keyword::Is)]
+    #[token("of", |_| Keyword::Of)]
+    #[token("within", |_| Keyword::Within)]
+    #[token("every", |_| Keyword::Every)]
+    #[token("after", |_| Keyword::After)]
+    #[token("before", |_| Keyword::Before)]
+    #[token("for", |_| Keyword::For)]
+    Keyword(Keyword),
+    #[token("{")]
+    LBrace,
+    #[token("}")]
+    RBrace,
+    #[token("(")]
+    LParen,
+    #[token(")")]
+    RParen,
+    #[token(":")]
+    Colon,
+    #[token(",")]
+    Comma,
+    #[token("=")]
+    Equals,
+    #[token("|")]
+    Bar,
+    #[token(".")]
+    Dot,
+    #[regex(r"[A-Za-z][A-Za-z0-9_-]*")]
+    Name(&'src str),
+    #[regex(r#""[^"\n]*""#)]
+    Str(&'src str),
+    /// A string with no closing quote on its line. Logos prefers the longest
+    /// match, so a closed string always lexes as `Str`.
+    #[regex(r#""[^"\n]*"#)]
+    UnclosedStr(&'src str),
+}
+
+/// A reserved word. None of them can be a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keyword {
+    Req,
+    Import,
+    Class,
+    Action,
+    State,
+    Event,
+    Feature,
+    The,
+    Shall,
+    When,
+    While,
+    If,
+    Then,
+    Where,
+    And,
+    Or,
+    Not,
+    Is,
+    Of,
+    Within,
+    Every,
+    After,
+    Before,
+    For,
+}
+
+impl Keyword {
+    /// Keywords that start a top-level item. They never appear inside one,
+    /// so recovery stops at them.
+    pub(crate) const ITEM_STARTS: [Keyword; 7] = [
+        Keyword::Req,
+        Keyword::Import,
+        Keyword::Class,
+        Keyword::Action,
+        Keyword::State,
+        Keyword::Event,
+        Keyword::Feature,
+    ];
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Req => "req",
+            Self::Import => "import",
+            Self::Class => "class",
+            Self::Action => "action",
+            Self::State => "state",
+            Self::Event => "event",
+            Self::Feature => "feature",
+            Self::The => "the",
+            Self::Shall => "shall",
+            Self::When => "when",
+            Self::While => "while",
+            Self::If => "if",
+            Self::Then => "then",
+            Self::Where => "where",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Not => "not",
+            Self::Is => "is",
+            Self::Of => "of",
+            Self::Within => "within",
+            Self::Every => "every",
+            Self::After => "after",
+            Self::Before => "before",
+            Self::For => "for",
+        }
+    }
+}
+
+impl fmt::Display for Token<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let symbol = match self {
+            Self::Invalid(text) => return write!(f, "character `{text}`"),
+            Self::Keyword(keyword) => keyword.text(),
+            Self::LBrace => "{",
+            Self::RBrace => "}",
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::Colon => ":",
+            Self::Comma => ",",
+            Self::Equals => "=",
+            Self::Bar => "|",
+            Self::Dot => ".",
+            Self::Name(text) => text,
+            Self::Str(text) | Self::UnclosedStr(text) => return write!(f, "{text}"),
+        };
+        write!(f, "`{symbol}`")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+
+    fn lex(src: &str) -> Vec<Token<'_>> {
+        Token::lexer(src).map(|t| t.unwrap()).collect()
+    }
+
+    #[test]
+    fn every_keyword_lexes_as_itself_and_prints_its_text() {
+        let src = "req import class action state event feature the shall when while \
+                   if then where and or not is of within every after before for";
+        let words: Vec<&str> = src.split_whitespace().collect();
+        let tokens = lex(src);
+        assert_eq!(tokens.len(), words.len());
+        for (token, word) in tokens.iter().zip(words) {
+            assert!(
+                matches!(token, Token::Keyword(_)),
+                "{word} lexed as {token:?}"
+            );
+            assert_eq!(token.to_string(), alloc::format!("`{word}`"));
+        }
+    }
+
+    #[test]
+    fn a_keyword_inside_a_longer_name_is_a_name() {
+        assert_eq!(
+            lex("if-1 forecast stated s"),
+            [
+                Token::Name("if-1"),
+                Token::Name("forecast"),
+                Token::Name("stated"),
+                Token::Name("s"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prints_punctuation_in_backticks() {
+        let printed: Vec<_> = lex("{ } ( ) : , = | .")
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                "`{`", "`}`", "`(`", "`)`", "`:`", "`,`", "`=`", "`|`", "`.`"
+            ]
+        );
+    }
+}

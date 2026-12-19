@@ -5,7 +5,7 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Diagnostic, Spec};
+use entail_dsl::{Diagnostic, Span, Spec};
 
 pub mod memory;
 
@@ -29,18 +29,22 @@ pub fn check_file(
     spans_slice_the_source(src, &diagnostics)?;
     in_source_order(&diagnostics)?;
     let (spec, _) = parse(src);
+    imports_match_the_source(src, &spec)?;
     requirements_match_the_source(src, &spec)?;
     // Parsed directly, so a duplicate `FUZZ-OK` in `src` cannot hide it.
     let (spec, diagnostics) = parse(&format!("{src}{SENTINEL}"));
     recovery_reaches_the_sentinel(src.len(), &spec, &diagnostics)
 }
 
-/// Every span is a valid range of `src` that starts and ends on a character
-/// boundary, as the CLI's line and column code needs.
+/// Every span, including related ones, is a valid range of `src` that
+/// starts and ends on a character boundary, as the CLI's line and column
+/// code and ariadne need. A single file is source 0.
 fn spans_slice_the_source(src: &str, diagnostics: &[Diagnostic]) -> Result<(), String> {
     for d in diagnostics {
+        let related = d.related.iter().map(|r| (r.source, &r.span));
         // `get` also refuses a span that ends before it starts.
-        if src.get(d.span.clone()).is_none() {
+        let bad = |(source, span): (usize, &Span)| source != 0 || src.get(span.clone()).is_none();
+        if bad((0, &d.span)) || related.clone().any(bad) {
             return Err(format!(
                 "this diagnostic's span cannot slice the source: {d:?}"
             ));
@@ -54,6 +58,18 @@ fn in_source_order(diagnostics: &[Diagnostic]) -> Result<(), String> {
     for pair in diagnostics.windows(2) {
         if pair[0].span.start > pair[1].span.start {
             return Err(format!("these diagnostics are out of order: {pair:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Each import's module is the source text at its span, inside the import.
+fn imports_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
+    for i in &spec.imports {
+        let span = &i.module.span;
+        let inside = i.span.start <= span.start && span.end <= i.span.end;
+        if !inside || src.get(span.clone()) != Some(i.module.text.as_str()) {
+            return Err(format!("this import does not match its source: {i:?}"));
         }
     }
     Ok(())
@@ -107,14 +123,26 @@ fn recovery_reaches_the_sentinel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entail_dsl::{Requirement, Span, Text};
+    use entail_dsl::{Import, Related, Requirement, Text};
 
     fn diagnostic(span: Span) -> Diagnostic {
         Diagnostic {
             message: "m".into(),
             label: "l".into(),
             span,
+            related: vec![],
         }
+    }
+
+    /// A diagnostic at 0..1 with one related span.
+    fn with_related(source: usize, span: Span) -> Diagnostic {
+        let mut d = diagnostic(0..1);
+        d.related.push(Related {
+            source,
+            span,
+            label: "r".into(),
+        });
+        d
     }
 
     fn text(text: &str, span: Span) -> Text {
@@ -150,6 +178,46 @@ mod tests {
         assert!(flagged(3..5), "ends past the source");
         let bad_second = [diagnostic(0..1), diagnostic(0..2)];
         assert!(spans_slice_the_source(src, &bad_second).is_err());
+        let related = |source, span| spans_slice_the_source(src, &[with_related(source, span)]);
+        assert_eq!(related(0, 3..4), Ok(()), "a related span in this file");
+        assert!(related(0, 2..3).is_err(), "a related span inside `é`");
+        assert!(
+            related(1, 3..4).is_err(),
+            "a related span in another source"
+        );
+    }
+
+    /// The import `import hvac.x`, parsed at byte 0.
+    fn import() -> Import {
+        Import {
+            module: text("hvac.x", 7..13),
+            span: 0..13,
+        }
+    }
+
+    #[test]
+    fn imports_must_match_their_source() {
+        let src = "import hvac.x";
+        let matches = |i: Import| {
+            let spec = Spec {
+                imports: vec![import(), i],
+                requirements: vec![],
+            };
+            imports_match_the_source(src, &spec).is_ok()
+        };
+        assert!(matches(import()));
+        let mut i = import();
+        i.module.text = "hvac.y".into();
+        assert!(!matches(i), "module text");
+        let mut i = import();
+        i.module.span = 6..12;
+        assert!(!matches(i), "module span");
+        let mut i = import();
+        i.span = 8..13;
+        assert!(!matches(i), "module starts before the import");
+        let mut i = import();
+        i.span = 0..12;
+        assert!(!matches(i), "module ends after the import");
     }
 
     #[test]
@@ -163,6 +231,7 @@ mod tests {
     #[test]
     fn requirements_must_match_their_source() {
         let spec = |r: Requirement| Spec {
+            imports: vec![],
             requirements: vec![requirement(), r],
         };
         let matches = |r: Requirement| requirements_match_the_source(SRC, &spec(r)).is_ok();
@@ -190,6 +259,7 @@ mod tests {
         last.id.text = id.into();
         last.span.start = start;
         Spec {
+            imports: vec![],
             requirements: vec![requirement(), last],
         }
     }
@@ -213,6 +283,7 @@ mod tests {
         assert!(
             !reached(
                 &Spec {
+                    imports: vec![],
                     requirements: vec![]
                 },
                 &[]
@@ -252,6 +323,7 @@ mod tests {
         let no_spec = |_: &str| {
             (
                 Spec {
+                    imports: vec![],
                     requirements: vec![],
                 },
                 vec![],
@@ -259,6 +331,11 @@ mod tests {
         };
         let bad_span = |_: &str| vec![diagnostic(9..9)];
         let backwards = |_: &str| vec![diagnostic(1..1), diagnostic(0..0)];
+        let wrong_import = |src: &str| {
+            let mut spec = entail_dsl::parse(src).0;
+            spec.imports.push(import());
+            (spec, vec![])
+        };
         let wrong_id = |src: &str| {
             let mut spec = entail_dsl::parse(src).0;
             spec.requirements.push(requirement());
@@ -268,6 +345,7 @@ mod tests {
         let parse = entail_dsl::parse;
         assert!(check_file(b"ab", parse, bad_span).is_err());
         assert!(check_file(b"ab", parse, backwards).is_err());
+        assert!(check_file(b"ab", wrong_import, check).is_err());
         assert!(check_file(b"ab", wrong_id, check).is_err());
         assert!(check_file(b"ab", no_spec, check).is_err());
         assert_eq!(check_file(&[0xff], no_spec, bad_span), Ok(()));

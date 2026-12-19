@@ -1,0 +1,9 @@
+import devices
+import hvac.sensors
+req A-1 { the Heater shall "on" }
+import late
+import when
+import hvac .x
+req A-2 { the Heater shall
+class Sensor
+req A-3 { the Heater shall "off" }

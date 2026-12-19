@@ -9,12 +9,12 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use entail_dsl::{Diagnostic, Spec};
+use entail_dsl::{Diagnostic, Related, Spec};
 
 /// Parses `src` and checks the result, returning every diagnostic found.
 pub fn check_source(src: &str) -> Vec<Diagnostic> {
@@ -25,16 +25,23 @@ pub fn check_source(src: &str) -> Vec<Diagnostic> {
 }
 
 fn duplicate_ids(spec: &Spec) -> Vec<Diagnostic> {
-    let mut seen = BTreeSet::new();
+    let mut first = BTreeMap::new();
     let mut diagnostics = Vec::new();
     for req in &spec.requirements {
-        if !seen.insert(req.id.text.as_str()) {
-            diagnostics.push(Diagnostic {
-                message: format!("duplicate requirement ID `{}`", req.id.text),
-                label: "an earlier requirement already uses this ID".to_string(),
-                span: req.id.span.clone(),
-            });
-        }
+        let Some(&earlier) = first.get(req.id.text.as_str()) else {
+            first.insert(req.id.text.as_str(), &req.id.span);
+            continue;
+        };
+        diagnostics.push(Diagnostic {
+            message: format!("duplicate requirement ID `{}`", req.id.text),
+            label: "an earlier requirement already uses this ID".to_string(),
+            span: req.id.span.clone(),
+            related: Vec::from([Related {
+                source: 0,
+                span: earlier.clone(),
+                label: "first used here".to_string(),
+            }]),
+        });
     }
     diagnostics
 }
@@ -57,6 +64,15 @@ mod tests {
         let repeats: Vec<usize> = src.match_indices("A-1").skip(1).map(|(i, _)| i).collect();
         assert_eq!(flagged, repeats);
         assert_eq!(diagnostics[0].message, "duplicate requirement ID `A-1`");
+        let first = src.find("A-1").unwrap();
+        for d in &diagnostics {
+            let [related] = d.related.as_slice() else {
+                panic!("expected one related label, got {d:?}");
+            };
+            assert_eq!((related.source, related.span.start), (0, first));
+            assert_eq!(&src[related.span.clone()], "A-1");
+            assert_eq!(related.label, "first used here");
+        }
     }
 
     #[test]

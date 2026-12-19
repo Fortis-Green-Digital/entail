@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
 use clap::{Parser, Subcommand, ValueEnum};
-use entail_dsl::Diagnostic;
+use entail_dsl::{Diagnostic, Span};
 use serde::Serialize;
 
 /// Specify, validate, and record project specifications.
@@ -131,14 +131,26 @@ fn check(files: &[PathBuf], format: Format, out: &mut impl Write) -> ExitCode {
                     .with_color(std::io::stderr().is_terminal());
                 let mut source = (name.as_str(), Source::from(&src));
                 for diagnostic in diagnostics {
+                    // Each file is checked alone, so every related span is in it.
+                    // ariadne starts a new group, headed by the wrong line,
+                    // for a label above the one before it, so order by place.
+                    let order = |span: &Span| i32::try_from(span.start).unwrap_or(i32::MAX);
+                    let related = diagnostic.related.iter().map(|r| {
+                        Label::new((name.as_str(), r.span.clone()))
+                            .with_message(&r.label)
+                            .with_color(Color::Blue)
+                            .with_order(order(&r.span))
+                    });
                     Report::build(ReportKind::Error, (name.as_str(), diagnostic.span.clone()))
                         .with_config(config)
                         .with_message(&diagnostic.message)
                         .with_label(
-                            Label::new((name.as_str(), diagnostic.span))
+                            Label::new((name.as_str(), diagnostic.span.clone()))
                                 .with_message(&diagnostic.label)
-                                .with_color(Color::Red),
+                                .with_color(Color::Red)
+                                .with_order(order(&diagnostic.span)),
                         )
+                        .with_labels(related)
                         .finish()
                         .eprint(&mut source)
                         .expect("write to stderr");
