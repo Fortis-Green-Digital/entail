@@ -2,3 +2,6 @@ req A-1 { while Door is Open for 30 s and Light is On the T shall log R within 1
 req A-2 { the T shall x every }
 req A-3 { while Door is Open after
 req A-4 { the T shall x before 2 ms "y }
+req A-5 { the T shall log within 1 s Reading }
+req A-6 { the T shall x within 1.5 ms % }
+req A-7 { when E while Door is Open for 30 s if F the T shall x }

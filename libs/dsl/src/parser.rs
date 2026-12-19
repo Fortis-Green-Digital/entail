@@ -202,9 +202,12 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
                     label: format!("the `{earlier}` clause"),
                 }]),
             });
-            continue;
+        } else {
+            latest = Some((word, place, keyword));
         }
-        latest = Some((word, place, keyword));
+        // A misplaced clause still gets its own checks, so moving it does
+        // not reveal new errors. Any diagnostic drops the requirement, so
+        // what it stores here does not matter then.
         match clause {
             Clause::Where(names) => features = names,
             Clause::While(timed) => {
@@ -303,26 +306,23 @@ where
 
     // A time qualifier, such as `within 1 s`. Time clauses wait for the Z3
     // stage, which decides their syntax, so for now this only marks the
-    // slots where they will go: from a time keyword up to the next keyword,
-    // string, or brace. `requirement` reports each one.
+    // slots where they will go: a time keyword, an optional number, and an
+    // optional unit, such as `within 1.5 s`. The lexer has no numbers yet,
+    // so digits arrive as invalid characters. Anything else, such as an
+    // object written after the qualifier, is reported where it is.
+    // `requirement` reports each qualifier.
+    let digits = any()
+        .filter(|token: &Token| match token {
+            Token::Invalid(text) => text.bytes().all(|b| b.is_ascii_digit()),
+            Token::Dot => true,
+            _ => false,
+        })
+        .labelled(TIME_QUALIFIER);
     let time = select! {
         Token::Keyword(Keyword::Within | Keyword::Every | Keyword::After | Keyword::Before | Keyword::For) => ()
     }
-    .then(
-        any()
-            .filter(|token: &Token| {
-                let ends = matches!(
-                    token,
-                    Token::Keyword(_)
-                        | Token::Str(_)
-                        | Token::UnclosedStr(_)
-                        | Token::LBrace
-                        | Token::RBrace
-                );
-                !ends
-            })
-            .repeated(),
-    )
+    .then(digits.repeated())
+    .then(name.labelled(TIME_QUALIFIER).or_not())
     .map_with(|_, e| SimpleSpan::into_range(e.span()))
     .labelled(TIME_QUALIFIER);
 
@@ -466,7 +466,9 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
             };
         }
         Some(token @ Token::Keyword(_)) if wants_name => {
-            format!("{token} is a reserved word, so it cannot be a name")
+            // The author may have used the word as a name or left a name
+            // out, so the message must be true either way.
+            format!("expected a name, found the reserved word {token}")
         }
         Some(token) => format!("unexpected {token}"),
         None => "unexpected end of file".to_string(),
@@ -679,6 +681,22 @@ mod tests {
     }
 
     #[test]
+    fn a_misplaced_clause_still_gets_its_own_checks() {
+        // Moving the clause must not reveal errors it already had.
+        let src = "req A { when E while Door is Open for 30 s the T shall x }";
+        assert_eq!(flagged(src, &broken(src)), ["while", "for 30 s"]);
+        let src = "req A { when E if F the T shall x }";
+        let diagnostics = broken(src);
+        assert_eq!(flagged(src, &diagnostics), ["if", "F"]);
+        assert_eq!(diagnostics[1].message, "`if` needs `then` after its event");
+        // The misplaced clause does not become the one later clauses follow.
+        let src = "req A { when E where F if G then the T shall x }";
+        let diagnostics = broken(src);
+        assert_eq!(flagged(src, &diagnostics), ["where", "if"]);
+        assert_eq!(diagnostics[1].related[0].span, 8..12);
+    }
+
+    #[test]
     fn if_needs_then() {
         let src = "req A { if SensorFault the T shall shut-down }";
         let diagnostics = broken(src);
@@ -704,6 +722,30 @@ mod tests {
         // A time qualifier is not something to suggest.
         let src = "req A { the T shall log Reading oops }";
         assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
+        let src = "req A { the T shall x within 1 s oops }";
+        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
+    }
+
+    #[test]
+    fn a_time_qualifier_takes_a_number_and_a_unit_and_nothing_else() {
+        for (src, at) in [
+            ("req A { the T shall x within 1.5 ms }", "within 1.5 ms"),
+            ("req A { the T shall x within 30 }", "within 30"),
+            ("req A { the T shall x within s \"y\" }", "within s"),
+        ] {
+            assert_eq!(flagged(src, &broken(src)), [at], "{src}");
+        }
+        // What follows the qualifier is reported, not swallowed. The
+        // requirement is broken, so the qualifier itself is not reported.
+        for (src, at) in [
+            ("req A { the T shall log within 1 s Reading }", "Reading"),
+            ("req A { the T shall x within 1 s % }", "%"),
+            ("req A { the T shall x within 1 s -2 }", "-"),
+            ("req A { the T shall x within 1 s \"y }", "\"y }"),
+            ("req A { the T shall x within 1 s { }", "{"),
+        ] {
+            assert_eq!(flagged(src, &broken(src)), [at], "{src}");
+        }
     }
 
     #[test]
@@ -940,10 +982,16 @@ mod tests {
             let (spec, diagnostics) = parse(src);
             assert_eq!(spec.requirements, [], "{src}");
             assert_eq!(flagged(src, &diagnostics), [word], "{src}");
-            let message = format!("`{word}` is a reserved word, so it cannot be a name");
+            let message = format!("expected a name, found the reserved word `{word}`");
             assert_eq!(diagnostics[0].message, message, "{src}");
             assert_eq!(diagnostics[0].label, label, "{src}");
         }
+        // A missing name gets the same message, which stays true.
+        let src = "req A { if then the T shall x }";
+        let d = &broken(src)[0];
+        assert_eq!(&src[d.span.clone()], "then");
+        assert_eq!(d.message, "expected a name, found the reserved word `then`");
+        assert_eq!(d.label, "expected event name");
         // A keyword where no name may go is only unexpected.
         let src = "req A { the T then }";
         assert_eq!(broken(src)[0].message, "unexpected `then`");
