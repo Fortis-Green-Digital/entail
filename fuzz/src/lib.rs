@@ -5,7 +5,7 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Diagnostic, Span, Spec, Text, Trigger};
+use entail_dsl::{Definition, Diagnostic, Span, Spec, Text, Trigger};
 
 pub mod memory;
 
@@ -30,6 +30,7 @@ pub fn check_file(
     in_source_order(&diagnostics)?;
     let (spec, _) = parse(src);
     imports_match_the_source(src, &spec)?;
+    definitions_match_the_source(src, &spec)?;
     requirements_match_the_source(src, &spec)?;
     // Parsed directly, so a duplicate `FUZZ-OK` in `src` cannot hide it.
     let (spec, diagnostics) = parse(&format!("{src}{SENTINEL}"));
@@ -70,6 +71,41 @@ fn imports_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
         let inside = i.span.start <= span.start && span.end <= i.span.end;
         if !inside || src.get(span.clone()) != Some(i.module.text.as_str()) {
             return Err(format!("this import does not match its source: {i:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Each definition's names are the source text at their spans, a class's
+/// note is the text at its span without the quotes, and each part lies
+/// inside the definition's span.
+fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
+    for d in &spec.definitions {
+        let (span, names, doc) = match d {
+            Definition::Class(c) => (
+                &c.span,
+                vec![Some(&c.name), c.superclass.as_ref()],
+                c.doc.as_ref(),
+            ),
+            Definition::Action(a) => (&a.span, vec![Some(&a.name), a.object.as_ref()], None),
+            Definition::State(g) => {
+                let mut names = vec![Some(&g.name), Some(&g.owner)];
+                names.extend(g.values.iter().map(Some));
+                (&g.span, names, None)
+            }
+            Definition::Event(t) | Definition::Feature(t) => (&t.span, vec![Some(&t.name)], None),
+        };
+        let mut texts: Vec<(&Span, String)> = names
+            .into_iter()
+            .flatten()
+            .map(|t| (&t.span, t.text.clone()))
+            .collect();
+        texts.extend(doc.map(|t| (&t.span, format!("\"{}\"", t.text))));
+        for (part, text) in texts {
+            let inside = span.start <= part.start && part.end <= span.end;
+            if !inside || src.get(part.clone()) != Some(text.as_str()) {
+                return Err(format!("this definition does not match its source: {d:?}"));
+            }
         }
     }
     Ok(())
@@ -127,7 +163,9 @@ fn recovery_reaches_the_sentinel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entail_dsl::{Import, Related, Requirement, StateCondition};
+    use entail_dsl::{
+        Action, Class, Import, Related, Requirement, StateCondition, StateGroup, Term,
+    };
 
     fn diagnostic(span: Span) -> Diagnostic {
         Diagnostic {
@@ -219,6 +257,7 @@ mod tests {
         let matches = |i: Import| {
             let spec = Spec {
                 imports: vec![import(), i],
+                definitions: vec![],
                 requirements: vec![],
             };
             imports_match_the_source(src, &spec).is_ok()
@@ -238,6 +277,87 @@ mod tests {
         assert!(!matches(i), "module ends after the import");
     }
 
+    const DEFINITIONS: &str =
+        "class A : B \"n\"\naction a(A)\nstate S of A = X | Y\nevent E\nfeature F";
+
+    /// The definitions of `DEFINITIONS`, parsed at byte 0.
+    fn definitions() -> Vec<Definition> {
+        vec![
+            Definition::Class(Class {
+                name: text("A", 6..7),
+                superclass: Some(text("B", 10..11)),
+                doc: Some(text("n", 12..15)),
+                span: 0..15,
+            }),
+            Definition::Action(Action {
+                name: text("a", 23..24),
+                object: Some(text("A", 25..26)),
+                span: 16..27,
+            }),
+            Definition::State(StateGroup {
+                name: text("S", 34..35),
+                owner: text("A", 39..40),
+                values: vec![text("X", 43..44), text("Y", 47..48)],
+                span: 28..48,
+            }),
+            Definition::Event(Term {
+                name: text("E", 55..56),
+                span: 49..56,
+            }),
+            Definition::Feature(Term {
+                name: text("F", 65..66),
+                span: 57..66,
+            }),
+        ]
+    }
+
+    #[test]
+    fn definitions_must_match_their_source() {
+        assert_eq!(entail_dsl::parse(DEFINITIONS).0.definitions, definitions());
+        let matches = |src: &str, definitions: Vec<Definition>| {
+            let spec = Spec {
+                imports: vec![],
+                definitions,
+                requirements: vec![],
+            };
+            definitions_match_the_source(src, &spec).is_ok()
+        };
+        assert!(matches(DEFINITIONS, definitions()));
+        // Each part, in a source that differs only there.
+        for (from, to) in [
+            ("class A", "class Z"),
+            (": B", ": C"),
+            ("\"n\"", "(n)"),
+            ("a(A)", "a(B)"),
+            ("S of", "T of"),
+            ("of A", "of B"),
+            ("X |", "Z |"),
+            ("| Y", "| Z"),
+            ("event E", "event G"),
+            ("feature F", "feature G"),
+        ] {
+            let src = DEFINITIONS.replace(from, to);
+            assert!(!matches(&src, definitions()), "{to}");
+        }
+        // A definition's span that ends before its last part or starts
+        // after its first.
+        let mut d = definitions();
+        if let Definition::Class(c) = &mut d[0] {
+            c.span.end = 14;
+        }
+        assert!(!matches(DEFINITIONS, d), "note ends after the class");
+        let mut d = definitions();
+        if let Definition::Action(a) = &mut d[1] {
+            a.span.start = 24;
+        }
+        assert!(!matches(DEFINITIONS, d), "name starts before the action");
+        let mut d = definitions();
+        if let Definition::State(g) = &mut d[2] {
+            g.span.end = 47;
+        }
+        assert!(!matches(DEFINITIONS, d), "last value ends after the group");
+    }
+
     #[test]
     fn diagnostics_must_be_in_source_order() {
         let ordered = [diagnostic(0..5), diagnostic(3..4), diagnostic(3..3)];
@@ -250,6 +370,7 @@ mod tests {
     fn requirements_must_match_their_source() {
         let spec = |r: Requirement| Spec {
             imports: vec![],
+            definitions: vec![],
             requirements: vec![requirement(), r],
         };
         let matches = |r: Requirement| requirements_match_the_source(SRC, &spec(r)).is_ok();
@@ -301,6 +422,7 @@ mod tests {
         last.span.start = start;
         Spec {
             imports: vec![],
+            definitions: vec![],
             requirements: vec![requirement(), last],
         }
     }
@@ -325,6 +447,7 @@ mod tests {
             !reached(
                 &Spec {
                     imports: vec![],
+                    definitions: vec![],
                     requirements: vec![]
                 },
                 &[]
@@ -346,7 +469,7 @@ mod tests {
             assert_eq!(checked, Ok(()), "{}", path.display());
             seeds += 1;
         }
-        assert!(seeds >= 20, "found only {seeds} seeds in {dir}");
+        assert!(seeds >= 25, "found only {seeds} seeds in {dir}");
     }
 
     #[test]
@@ -365,6 +488,7 @@ mod tests {
             (
                 Spec {
                     imports: vec![],
+                    definitions: vec![],
                     requirements: vec![],
                 },
                 vec![],
@@ -377,6 +501,11 @@ mod tests {
             spec.imports.push(import());
             (spec, vec![])
         };
+        let wrong_definition = |src: &str| {
+            let mut spec = entail_dsl::parse(src).0;
+            spec.definitions.extend(definitions());
+            (spec, vec![])
+        };
         let wrong_id = |src: &str| {
             let mut spec = entail_dsl::parse(src).0;
             spec.requirements.push(requirement());
@@ -387,6 +516,7 @@ mod tests {
         assert!(check_file(b"ab", parse, bad_span).is_err());
         assert!(check_file(b"ab", parse, backwards).is_err());
         assert!(check_file(b"ab", wrong_import, check).is_err());
+        assert!(check_file(b"ab", wrong_definition, check).is_err());
         assert!(check_file(b"ab", wrong_id, check).is_err());
         assert!(check_file(b"ab", no_spec, check).is_err());
         assert_eq!(check_file(&[0xff], no_spec, bad_span), Ok(()));

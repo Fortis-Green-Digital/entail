@@ -16,10 +16,13 @@ use alloc::vec::Vec;
 
 use entail_dsl::{Diagnostic, Related, Spec};
 
+mod ontology;
+
 /// Parses `src` and checks the result, returning every diagnostic found.
 pub fn check_source(src: &str) -> Vec<Diagnostic> {
     let (spec, mut diagnostics) = entail_dsl::parse(src);
     diagnostics.extend(duplicate_ids(&spec));
+    diagnostics.extend(ontology::check(&spec.definitions));
     diagnostics.sort_by_key(|d| d.span.start);
     diagnostics
 }

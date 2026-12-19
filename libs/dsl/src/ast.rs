@@ -14,6 +14,8 @@ pub type Span = Range<usize>;
 pub struct Spec {
     /// The file's `import` lines, in source order.
     pub imports: Vec<Import>,
+    /// The file's ontology definitions, in source order.
+    pub definitions: Vec<Definition>,
     pub requirements: Vec<Requirement>,
 }
 
@@ -22,6 +24,77 @@ pub struct Spec {
 pub struct Import {
     /// The module name exactly as written.
     pub module: Text,
+    pub span: Span,
+}
+
+/// A top-level ontology definition. Classes, actions, events, features, and
+/// state groups share one namespace; state values are scoped by their owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Definition {
+    Class(Class),
+    Action(Action),
+    State(StateGroup),
+    Event(Term),
+    Feature(Term),
+}
+
+impl Definition {
+    /// The name the definition adds to the namespace.
+    pub fn name(&self) -> &Text {
+        match self {
+            Self::Class(class) => &class.name,
+            Self::Action(action) => &action.name,
+            Self::State(group) => &group.name,
+            Self::Event(term) | Self::Feature(term) => &term.name,
+        }
+    }
+
+    /// What the definition defines, as an author would say it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Class(_) => "class",
+            Self::Action(_) => "action",
+            Self::State(_) => "state group",
+            Self::Event(_) => "event",
+            Self::Feature(_) => "feature",
+        }
+    }
+}
+
+/// `class A`, or `class A : B "doc"` with an optional superclass and note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Class {
+    pub name: Text,
+    pub superclass: Option<Text>,
+    /// The note, without its quotes.
+    pub doc: Option<Text>,
+    pub span: Span,
+}
+
+/// `action name`, or `action name(Object)` for an action that takes an
+/// object of a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    pub name: Text,
+    pub object: Option<Text>,
+    pub span: Span,
+}
+
+/// `state Mode of Owner = A | B`: one dimension of the owner class, whose
+/// values exclude each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateGroup {
+    pub name: Text,
+    pub owner: Text,
+    /// At least one value, in source order.
+    pub values: Vec<Text>,
+    pub span: Span,
+}
+
+/// A definition that is only a name: `event E` or `feature F`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Term {
+    pub name: Text,
     pub span: Span,
 }
 

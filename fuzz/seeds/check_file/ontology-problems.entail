@@ -1,0 +1,16 @@
+class Device
+class Device : Device
+event Device
+class A : C
+class B : A
+class C : B
+class D : A
+class Self : Self
+class Orphan : Ghost
+class Odd : Spark
+event Spark
+state Mode of Device = Idle | Heating | Idle
+state Power of Device = On | Heating
+state Mode of Nobody = X
+action log(Spark)
+action show(Nothing)

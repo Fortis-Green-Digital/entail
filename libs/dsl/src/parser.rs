@@ -11,7 +11,8 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Diagnostic, Import, Related, Requirement, Span, Spec, StateCondition, Text, Trigger,
+    Action, Class, Definition, Diagnostic, Import, Related, Requirement, Span, Spec,
+    StateCondition, StateGroup, Term, Text, Trigger,
 };
 use crate::lexer::{Keyword, Token};
 
@@ -26,7 +27,15 @@ const EVENT_NAME: &str = "event name";
 const SYSTEM_NAME: &str = "system name";
 const ACTION_NAME: &str = "action name";
 const OBJECT_NAME: &str = "object name";
-const NAMES: [&str; 9] = [
+// Names in definitions. An action's own label differs from the one in a
+// requirement, so a note there is not taken for a missing action.
+const NEW_ACTION_NAME: &str = "new action name";
+const SUPERCLASS_NAME: &str = "superclass name";
+const OBJECT_CLASS_NAME: &str = "object class name";
+const GROUP_NAME: &str = "state group name";
+const OWNER_NAME: &str = "owner class name";
+const VALUE_NAME: &str = "state value name";
+const NAMES: [&str; 15] = [
     REQUIREMENT_ID,
     MODULE_NAME,
     FEATURE_NAME,
@@ -36,12 +45,21 @@ const NAMES: [&str; 9] = [
     SYSTEM_NAME,
     ACTION_NAME,
     OBJECT_NAME,
+    NEW_ACTION_NAME,
+    SUPERCLASS_NAME,
+    OBJECT_CLASS_NAME,
+    GROUP_NAME,
+    OWNER_NAME,
+    VALUE_NAME,
 ];
 /// Stands for the four clause keywords, so a broken body does not list each.
 const CONDITION: &str = "a `where`, `while`, `when`, or `if` clause";
 /// Time qualifiers parse only to be reported, so no list of what was
 /// expected mentions them.
 const TIME_QUALIFIER: &str = "time qualifier";
+/// The label of tokens that parse only so a diagnostic can name a mistake,
+/// which a label must not suggest.
+const UNLISTED: &str = "unlisted";
 
 /// Parses a spec. Parsing continues after a malformed item, so the returned
 /// spec holds every item that parsed, alongside a diagnostic for each one
@@ -62,10 +80,12 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
     let mut diagnostics: Vec<Diagnostic> = errors.into_iter().map(to_diagnostic).collect();
     let mut spec = Spec {
         imports: Vec::new(),
+        definitions: Vec::new(),
         requirements: Vec::new(),
     };
-    // Set by any `req`, even a broken one, so a later import is flagged.
-    let mut seen_req = false;
+    // What the first item after the imports is, even a broken one, so a
+    // later import is flagged.
+    let mut first_item: Option<&str> = None;
     for item in items.unwrap_or_default() {
         match item {
             Item::Import(import) => {
@@ -80,10 +100,10 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                     });
                     continue;
                 }
-                if seen_req {
+                if let Some(first) = first_item {
                     diagnostics.push(Diagnostic {
                         message: "imports must come first in a file".to_string(),
-                        label: "move this above the first requirement".to_string(),
+                        label: format!("move this above the first {first}"),
                         span: import.span.clone(),
                         related: Vec::new(),
                     });
@@ -91,11 +111,18 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                 spec.imports.push(import);
             }
             Item::Requirement(draft) => {
-                seen_req = true;
+                first_item.get_or_insert("requirement");
                 spec.requirements
                     .extend(requirement(*draft, &mut diagnostics));
             }
-            Item::BrokenRequirement => seen_req = true,
+            Item::Definition(definition, problems) => {
+                first_item.get_or_insert("definition");
+                diagnostics.extend(problems);
+                spec.definitions.push(definition);
+            }
+            Item::Broken(kind) => {
+                first_item.get_or_insert(kind);
+            }
         }
     }
     diagnostics.sort_by_key(|d| d.span.start);
@@ -112,8 +139,12 @@ enum Item {
     Import(Import),
     /// Boxed, because a draft is much larger than an import.
     Requirement(Box<Draft>),
-    /// A `req` that did not parse; its diagnostic is already reported.
-    BrokenRequirement,
+    /// A definition, with problems that did not stop it parsing, such as a
+    /// second object for an action.
+    Definition(Definition, Vec<Diagnostic>),
+    /// A requirement or definition that did not parse, named by what it
+    /// is; its diagnostic is already reported.
+    Broken(&'static str),
 }
 
 /// A requirement as written, before [`requirement`] checks the order and
@@ -410,7 +441,7 @@ where
         .then(body)
         .map_with(|(id, body), e| {
             let Some((conditions, ((((system, action), object), time), note))) = body else {
-                return Some(Item::BrokenRequirement);
+                return Some(Item::Broken("requirement"));
             };
             Some(Item::Requirement(Box::new(Draft {
                 id,
@@ -424,19 +455,163 @@ where
             })))
         });
 
-    choice((import, requirement))
-        // Anything else skips ahead to the next item.
-        .recover_with(via_parser(
-            any()
-                .then(none_of(item_starts()).repeated())
-                .map(|(first, ())| {
-                    let req = first == keyword(Keyword::Req);
-                    req.then_some(Item::BrokenRequirement)
+    // `, Name` or `: Name` after the one name a slot allows, such as a
+    // second object. It parses so that the definition can name the mistake
+    // and still count.
+    let extra_names = |what| {
+        one_of([Token::Comma, Token::Colon])
+            .labelled(UNLISTED)
+            .then(name.labelled(what))
+            .map_with(|_, e| SimpleSpan::into_range(e.span()))
+            .repeated()
+            .collect::<Vec<Span>>()
+    };
+
+    let class = just(keyword(Keyword::Class))
+        .ignore_then(name.labelled(CLASS_NAME))
+        .then(
+            just(Token::Colon)
+                .ignore_then(name.labelled(SUPERCLASS_NAME))
+                .then(extra_names(SUPERCLASS_NAME))
+                .or_not(),
+        )
+        .then(note.labelled("quoted note").or_not())
+        .map_with(|((name, superclass), doc), e| {
+            let (superclass, extra) = superclass.unzip();
+            let problems = extra_problem(
+                extra.unwrap_or_default(),
+                "a class has at most one superclass",
+            );
+            Some(Item::Definition(
+                Definition::Class(Class {
+                    name,
+                    superclass,
+                    doc,
+                    span: SimpleSpan::into_range(e.span()),
                 }),
-        ))
-        .repeated()
-        .collect::<Vec<_>>()
-        .map(|items| items.into_iter().flatten().collect())
+                problems,
+            ))
+        });
+
+    let action = just(keyword(Keyword::Action))
+        .ignore_then(name.labelled(NEW_ACTION_NAME))
+        .then(
+            name.labelled(OBJECT_CLASS_NAME)
+                .then(extra_names(OBJECT_CLASS_NAME))
+                .delimited_by(just(Token::LParen), just(Token::RParen))
+                .or_not(),
+        )
+        .map_with(|(name, object), e| {
+            let (object, extra) = object.unzip();
+            let problems = extra_problem(
+                extra.unwrap_or_default(),
+                "an action takes at most one object",
+            );
+            Some(Item::Definition(
+                Definition::Action(Action {
+                    name,
+                    object,
+                    span: SimpleSpan::into_range(e.span()),
+                }),
+                problems,
+            ))
+        });
+
+    // `|` separates values; `,` parses too, so its diagnostic can say so.
+    let separator = just(Token::Bar)
+        .to(None)
+        .or(just(Token::Comma).map_with(|_, e| Some(SimpleSpan::into_range(e.span()))))
+        .labelled("`|`");
+    let state_group = just(keyword(Keyword::State))
+        .ignore_then(name.labelled(GROUP_NAME))
+        .then_ignore(just(keyword(Keyword::Of)))
+        .then(name.labelled(OWNER_NAME))
+        .then_ignore(just(Token::Equals))
+        .then(name.labelled(VALUE_NAME))
+        .then(
+            separator
+                .then(name.labelled(VALUE_NAME))
+                .repeated()
+                .collect::<Vec<_>>(),
+        )
+        .map_with(|(((name, owner), first), rest), e| {
+            let mut values = Vec::from([first]);
+            let mut problems = Vec::new();
+            for (comma, value) in rest {
+                if let Some(span) = comma {
+                    problems.push(Diagnostic {
+                        message: "state values are separated by `|`".to_string(),
+                        label: "write `|`".to_string(),
+                        span,
+                        related: Vec::new(),
+                    });
+                }
+                values.push(value);
+            }
+            Some(Item::Definition(
+                Definition::State(StateGroup {
+                    name,
+                    owner,
+                    values,
+                    span: SimpleSpan::into_range(e.span()),
+                }),
+                problems,
+            ))
+        });
+
+    let term = |word, what, wrap: fn(Term) -> Definition| {
+        just(keyword(word))
+            .ignore_then(name.labelled(what))
+            .map_with(move |name, e| {
+                let span = SimpleSpan::into_range(e.span());
+                Some(Item::Definition(wrap(Term { name, span }), Vec::new()))
+            })
+    };
+    let event = term(Keyword::Event, EVENT_NAME, Definition::Event);
+    let feature = term(Keyword::Feature, FEATURE_NAME, Definition::Feature);
+
+    choice((
+        import,
+        requirement,
+        class,
+        action,
+        state_group,
+        event,
+        feature,
+    ))
+    // Anything else skips ahead to the next item.
+    .recover_with(via_parser(
+        any()
+            .then(none_of(item_starts()).repeated())
+            .map(|(first, ())| match first {
+                Token::Keyword(Keyword::Req) => Some(Item::Broken("requirement")),
+                Token::Keyword(
+                    Keyword::Class
+                    | Keyword::Action
+                    | Keyword::State
+                    | Keyword::Event
+                    | Keyword::Feature,
+                ) => Some(Item::Broken("definition")),
+                _ => None,
+            }),
+    ))
+    .repeated()
+    .collect::<Vec<_>>()
+    .map(|items| items.into_iter().flatten().collect())
+}
+
+/// The diagnostic for names after the one a slot allows, given the spans of
+/// each `, Name`, or nothing when there are none.
+fn extra_problem(extra: Vec<Span>, message: &str) -> Vec<Diagnostic> {
+    let (Some(first), Some(last)) = (extra.first(), extra.last()) else {
+        return Vec::new();
+    };
+    Vec::from([Diagnostic {
+        message: message.to_string(),
+        label: "remove this".to_string(),
+        span: first.start..last.end,
+        related: Vec::new(),
+    }])
 }
 
 fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
@@ -473,19 +648,26 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
         Some(token) => format!("unexpected {token}"),
         None => "unexpected end of file".to_string(),
     };
-    let expected: Vec<String> = error
-        .expected()
-        // `none_of` in recovery adds "something else", which tells an
-        // author nothing.
-        .filter(|&pattern| *pattern != RichPattern::SomethingElse)
-        .filter(|&pattern| *pattern != RichPattern::Label(TIME_QUALIFIER.into()))
-        .map(|pattern| match pattern {
+    let mut item_start = false;
+    let mut expected: Vec<String> = Vec::new();
+    for pattern in error.expected() {
+        match pattern {
+            // `none_of` in recovery adds "something else", which tells an
+            // author nothing.
+            RichPattern::SomethingElse => {}
+            RichPattern::Label(label) if label == TIME_QUALIFIER || label == UNLISTED => {}
+            // Every item keyword can follow an item, and listing all seven
+            // would bury the rest.
+            RichPattern::Token(token) if item_starts().contains(token) => item_start = true,
             // chumsky would wrap our token names in its own quotes.
-            RichPattern::Token(token) => token.to_string(),
-            RichPattern::EndOfInput => "end of file".to_string(),
-            other => other.to_string(),
-        })
-        .collect();
+            RichPattern::Token(token) => expected.push(token.to_string()),
+            RichPattern::EndOfInput => expected.push("end of file".to_string()),
+            other => expected.push(other.to_string()),
+        }
+    }
+    if item_start {
+        expected.push("an item keyword such as `req`".to_string());
+    }
     let label = if expected.is_empty() {
         "not expected here".to_string()
     } else {
@@ -805,7 +987,10 @@ mod tests {
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-1", "A-2"]);
         assert_eq!(flagged(src, &diagnostics), ["stray"]);
-        assert_eq!(diagnostics[0].label, "expected `import` or `req`");
+        assert_eq!(
+            diagnostics[0].label,
+            "expected an item keyword such as `req`"
+        );
     }
 
     #[test]
@@ -885,10 +1070,18 @@ mod tests {
 
     #[test]
     fn every_item_keyword_stops_recovery() {
-        // Definitions do not parse yet, but a broken requirement must not
-        // swallow one: recovery stops at its keyword and reports it alone.
-        for word in ["import", "class", "action", "state", "event", "feature"] {
-            let src = format!("req A-1 {{ the Heater shall\n{word} X\nreq A-2 {{ the H shall y }}");
+        // A broken requirement must not swallow the item after it: recovery
+        // stops at its keyword, which then parses.
+        for item in [
+            "import m",
+            "class X",
+            "action x",
+            "state S of X = A",
+            "event X",
+            "feature X",
+        ] {
+            let word = item.split(' ').next().unwrap();
+            let src = format!("req A-1 {{ the Heater shall\n{item}\nreq A-2 {{ the H shall y }}");
             let (spec, diagnostics) = parse(&src);
             assert_eq!(ids(&spec), ["A-2"], "{word}");
             let at = src.find(&format!("\n{word}")).unwrap() + 1;
@@ -897,17 +1090,21 @@ mod tests {
             // the same token, but the author sees one diagnostic.
             assert_eq!(starts, [at], "{word}: {diagnostics:?}");
             assert_eq!(diagnostics[0].label, "expected action name", "{word}");
+            assert_eq!(spec.imports.len() + spec.definitions.len(), 1, "{word}");
         }
     }
 
     #[test]
     fn stray_prose_reports_only_what_could_start_an_item() {
-        let src = "the state of the event";
+        // `is`, `when`, and the second `the` are keywords, but none starts
+        // an item, so recovery skips them with the rest.
+        let src = "the heater is on when the fan runs";
         let (_, diagnostics) = parse(src);
-        assert_eq!(flagged(src, &diagnostics), ["the", "state", "event"]);
-        for d in &diagnostics {
-            assert_eq!(d.label, "expected `import` or `req`", "{d:?}");
-        }
+        assert_eq!(flagged(src, &diagnostics), ["the"]);
+        assert_eq!(
+            diagnostics[0].label,
+            "expected an item keyword such as `req`"
+        );
     }
 
     #[test]
@@ -946,8 +1143,8 @@ mod tests {
                 "expected requirement ID",
             ),
             (
-                "req A { where state the T shall x }",
-                "state",
+                "req A { where or the T shall x }",
+                "or",
                 "expected feature name",
             ),
             (
@@ -956,8 +1153,8 @@ mod tests {
                 "expected `the` or class name",
             ),
             (
-                "req A { while T is event the T shall x }",
-                "event",
+                "req A { while T is not the T shall x }",
+                "not",
                 "expected state name",
             ),
             (
@@ -1091,5 +1288,274 @@ mod tests {
         let src = "req A-1 { the H shall on }\nimport a\nreq A-2 { oops }";
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["import a", "oops"]);
+    }
+
+    /// The plan's ontology example, which uses every definition kind.
+    const ONTOLOGY: &str = r#"import devices
+class Thermostat : Device "Wall-mounted controller"
+class Reading
+state Mode of Thermostat = Idle | Heating
+state Power of Thermostat = On | Off
+event ReadingArrives
+feature Display
+action log(Reading)
+action shut-down
+req T-1 { the Thermostat shall log Reading }
+"#;
+
+    fn names(spec: &Spec) -> Vec<(&'static str, &str)> {
+        spec.definitions
+            .iter()
+            .map(|d| (d.kind(), d.name().text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn parses_every_definition_kind() {
+        let src = ONTOLOGY;
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(diagnostics, []);
+        assert_eq!(
+            names(&spec),
+            [
+                ("class", "Thermostat"),
+                ("class", "Reading"),
+                ("state group", "Mode"),
+                ("state group", "Power"),
+                ("event", "ReadingArrives"),
+                ("feature", "Display"),
+                ("action", "log"),
+                ("action", "shut-down"),
+            ]
+        );
+        assert_eq!(modules(&spec), ["devices"]);
+        assert_eq!(ids(&spec), ["T-1"]);
+        let at = |span: &Span| &src[span.clone()];
+        let Definition::Class(thermostat) = &spec.definitions[0] else {
+            panic!("{:?}", spec.definitions[0]);
+        };
+        assert_eq!(at(&thermostat.name.span), "Thermostat");
+        let superclass = thermostat.superclass.as_ref().unwrap();
+        assert_eq!(
+            (superclass.text.as_str(), at(&superclass.span)),
+            ("Device", "Device")
+        );
+        let doc = thermostat.doc.as_ref().unwrap();
+        assert_eq!(doc.text, "Wall-mounted controller");
+        assert_eq!(at(&doc.span), "\"Wall-mounted controller\"");
+        assert_eq!(
+            at(&thermostat.span),
+            "class Thermostat : Device \"Wall-mounted controller\""
+        );
+        let Definition::Class(reading) = &spec.definitions[1] else {
+            panic!("{:?}", spec.definitions[1]);
+        };
+        assert_eq!((&reading.superclass, &reading.doc), (&None, &None));
+        assert_eq!(at(&reading.span), "class Reading");
+        let Definition::State(mode) = &spec.definitions[2] else {
+            panic!("{:?}", spec.definitions[2]);
+        };
+        assert_eq!(
+            (mode.owner.text.as_str(), at(&mode.owner.span)),
+            ("Thermostat", "Thermostat")
+        );
+        let values: Vec<_> = mode
+            .values
+            .iter()
+            .map(|v| (v.text.as_str(), at(&v.span)))
+            .collect();
+        assert_eq!(values, [("Idle", "Idle"), ("Heating", "Heating")]);
+        assert_eq!(at(&mode.span), "state Mode of Thermostat = Idle | Heating");
+        let Definition::Event(event) = &spec.definitions[4] else {
+            panic!("{:?}", spec.definitions[4]);
+        };
+        assert_eq!(at(&event.span), "event ReadingArrives");
+        assert_eq!(at(&event.name.span), "ReadingArrives");
+        let Definition::Feature(feature) = &spec.definitions[5] else {
+            panic!("{:?}", spec.definitions[5]);
+        };
+        assert_eq!(at(&feature.span), "feature Display");
+        let Definition::Action(log) = &spec.definitions[6] else {
+            panic!("{:?}", spec.definitions[6]);
+        };
+        let object = log.object.as_ref().unwrap();
+        assert_eq!(
+            (object.text.as_str(), at(&object.span)),
+            ("Reading", "Reading")
+        );
+        assert_eq!(at(&log.span), "action log(Reading)");
+        let Definition::Action(shut_down) = &spec.definitions[7] else {
+            panic!("{:?}", spec.definitions[7]);
+        };
+        assert_eq!(
+            (at(&shut_down.span), &shut_down.object),
+            ("action shut-down", &None)
+        );
+    }
+
+    #[test]
+    fn a_class_has_at_most_one_superclass_and_an_action_one_object() {
+        // The definition is kept with its first name, so later checks
+        // still see it.
+        let class = "a class has at most one superclass";
+        let action = "an action takes at most one object";
+        for (src, kept, extra, message) in [
+            ("class A : B, C : D", "B", ", C : D", class),
+            ("class A : B: C \"n\"", "B", ": C", class),
+            ("action log(A, B)", "A", ", B", action),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            let [definition] = spec.definitions.as_slice() else {
+                panic!("{src:?}: {:?}", spec.definitions);
+            };
+            let first = match definition {
+                Definition::Class(class) => class.superclass.as_ref(),
+                Definition::Action(action) => action.object.as_ref(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(first.map(|t| t.text.as_str()), Some(kept), "{src:?}");
+            assert_eq!(flagged(src, &diagnostics), [extra], "{src:?}");
+            assert_eq!(diagnostics[0].message, message, "{src:?}");
+            assert_eq!(diagnostics[0].label, "remove this", "{src:?}");
+        }
+    }
+
+    #[test]
+    fn state_values_separated_by_commas_are_kept_and_flagged() {
+        let src = "state M of T = A, B | C, D";
+        let (spec, diagnostics) = parse(src);
+        let Some(Definition::State(group)) = spec.definitions.first() else {
+            panic!("{:?}", spec.definitions);
+        };
+        let values: Vec<_> = group.values.iter().map(|v| v.text.as_str()).collect();
+        assert_eq!(values, ["A", "B", "C", "D"]);
+        assert_eq!(flagged(src, &diagnostics), [",", ","]);
+        let commas: Vec<usize> = src.match_indices(',').map(|(i, _)| i).collect();
+        let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
+        assert_eq!(starts, commas);
+        assert_eq!(diagnostics[0].message, "state values are separated by `|`");
+        assert_eq!(diagnostics[0].label, "write `|`");
+    }
+
+    #[test]
+    fn a_reserved_word_cannot_name_a_definition() {
+        for (src, at, label) in [
+            ("event when", "when", "expected event name"),
+            ("feature is", "is", "expected feature name"),
+            ("state M of the = A", "the", "expected owner class name"),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(spec.definitions, [], "{src:?}");
+            assert_eq!(flagged(src, &diagnostics), [at], "{src:?}");
+            let message = format!("expected a name, found the reserved word `{at}`");
+            assert_eq!(diagnostics[0].message, message, "{src:?}");
+            assert_eq!(diagnostics[0].label, label, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_optional_part_keeps_the_definition_before_it() {
+        // The name defines the term even when what follows it is wrong.
+        for (src, at, label) in [
+            ("class A : of", "of", "expected superclass name"),
+            ("action A(for)", "for", "expected object class name"),
+            ("action A(", "", "expected object class name"),
+            (
+                "state A of T = V | then",
+                "then",
+                "expected state value name",
+            ),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(spec.definitions.len(), 1, "{src:?}");
+            assert_eq!(spec.definitions[0].name().text, "A", "{src:?}");
+            assert_eq!(flagged(src, &diagnostics), [at], "{src:?}");
+            assert_eq!(diagnostics[0].label, label, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn an_item_keyword_after_a_definition_keyword_means_a_missing_name() {
+        // The author left out the name, so the next item still parses.
+        let src = "event\nclass X";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(names(&spec), [("class", "X")]);
+        assert_eq!(flagged(src, &diagnostics), ["class"]);
+        assert_eq!(
+            diagnostics[0].message,
+            "expected a name, found the reserved word `class`"
+        );
+        assert_eq!(diagnostics[0].label, "expected event name");
+    }
+
+    #[test]
+    fn labels_list_what_could_come_next_without_every_item_keyword() {
+        let item = "an item keyword such as `req`";
+        for (src, at, label) in [
+            (
+                "class A B",
+                "B",
+                format!("expected `:` or quoted note or {item}"),
+            ),
+            (
+                "class A : B X",
+                "X",
+                format!("expected quoted note or {item}"),
+            ),
+            ("state M of T = A B", "B", format!("expected `|` or {item}")),
+            ("action log(A B)", "B", "expected `)`".to_string()),
+            ("state M T = A", "T", "expected `of`".to_string()),
+            ("state M of T A", "A", "expected `=`".to_string()),
+            (
+                "action log()",
+                ")",
+                "expected object class name".to_string(),
+            ),
+        ] {
+            let (_, diagnostics) = parse(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src:?}");
+            assert_eq!(
+                diagnostics[0].message,
+                format!("unexpected `{at}`"),
+                "{src:?}"
+            );
+            assert_eq!(diagnostics[0].label, label, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_definition_does_not_swallow_the_next_item() {
+        let src = "state M of T =\nclass X\naction a(\nevent E\nreq A-1 { the H shall y }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(
+            names(&spec),
+            [("class", "X"), ("action", "a"), ("event", "E")]
+        );
+        assert_eq!(ids(&spec), ["A-1"]);
+        assert_eq!(flagged(src, &diagnostics), ["class", "event"]);
+    }
+
+    #[test]
+    fn an_import_after_a_definition_is_flagged() {
+        for (src, label) in [
+            (
+                "class A\nreq R { the A shall x }\nimport b",
+                "move this above the first definition",
+            ),
+            (
+                "event when\nimport b",
+                "move this above the first definition",
+            ),
+            (
+                "req R { the A }\nclass A\nimport b",
+                "move this above the first requirement",
+            ),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(modules(&spec), ["b"], "{src:?}");
+            let last = diagnostics.last().unwrap();
+            assert_eq!(&src[last.span.clone()], "import b", "{src:?}");
+            assert_eq!(last.label, label, "{src:?}");
+        }
     }
 }

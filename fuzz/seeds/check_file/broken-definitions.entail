@@ -1,0 +1,15 @@
+class
+class A B
+class A : B, C : D "note" "again"
+class when
+action log(A, B)
+action show()
+action stop(
+state Mode Thermostat = Idle
+state Mode of Thermostat
+state Mode of Thermostat = Idle, Heating |
+state Power of the = On
+event
+feature is
+req A-1 { the Heater shall "on" }
+import late

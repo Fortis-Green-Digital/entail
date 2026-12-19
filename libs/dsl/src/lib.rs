@@ -1,16 +1,23 @@
 //! The entail DSL: lexer, parser, and spanned AST.
 //!
-//! A file starts with `import` lines, then holds requirements. A requirement
-//! follows the EARS patterns: optional `where`, `while`, and `when` or
-//! `if … then` clauses, in that order, before `the System shall action
-//! Object?` and an optional quoted note:
+//! A file starts with `import` lines, then holds ontology definitions and
+//! requirements. A requirement follows the EARS patterns: optional
+//! `where`, `while`, and `when` or `if … then` clauses, in that order,
+//! before `the System shall action Object?` and an optional quoted note:
 //!
 //! ```text
-//! import thermostat
+//! import devices
+//!
+//! class Thermostat : Device "Wall-mounted controller"
+//! class Error
+//! state Mode of Thermostat = Idle | Heating
+//! event SensorFault
+//! feature Display
+//! action show(Error)
 //!
 //! req THERM-006 {
 //!   where Display
-//!   while the Thermostat is Heating and Power is On
+//!   while the Thermostat is Heating
 //!   when SensorFault
 //!   the Thermostat shall show Error "within 1 s"
 //! }
@@ -30,6 +37,7 @@ mod lexer;
 mod parser;
 
 pub use ast::{
-    Diagnostic, Import, Related, Requirement, Span, Spec, StateCondition, Text, Trigger,
+    Action, Class, Definition, Diagnostic, Import, Related, Requirement, Span, Spec,
+    StateCondition, StateGroup, Term, Text, Trigger,
 };
 pub use parser::parse;

@@ -98,14 +98,24 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   "not supported yet" until the Z3 stage decides their syntax.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
-  A file is a flat list of items (`import`, `req`, and later the ontology
-  definitions), each starting with its own keyword. A malformed item yields
+  A file is a flat list of items (`import`, `req`, and the ontology
+  definitions `class`, `action`, `state`, `event`, `feature`), each
+  starting with its own keyword. A malformed item yields
   a diagnostic and parsing continues with the next one. Recovery skips flat
   to the next `}` or item keyword (`req`, `import`, `class`, `action`,
   `state`, `event`, `feature`), never by balancing braces, so a broken
   block cannot swallow later ones. Keep items flat and recovery iterative;
   recursive recovery made memory grow with each `{`. No lossless tree
   (rowan) until an LSP or formatter is a goal.
+- **The ontology is a forest of single superclasses.** `class A : B` takes
+  one superclass and `action a(B)` one object; a second parses so the
+  diagnostic can say so. Classes, actions, events, features, and state
+  groups share one namespace, and a state value must be unique among its
+  owner's groups. `libs/check/src/ontology.rs` walks superclasses
+  iteratively with one path and a visit mark per class, and keeps every
+  table linear, because deep chains are the fuzzer's easiest way past the
+  1024 bytes per input byte bound. Later walks, such as state ownership
+  through superclasses, must keep to the same rule.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including the time words
   (`within`, `every`, `after`, `before`, `for`) and `not` and `or`, so a
