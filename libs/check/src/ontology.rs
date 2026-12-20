@@ -1,8 +1,9 @@
 //! Checks on a project's ontology definitions, across every file: duplicate
 //! names, names that do not resolve to a class, duplicate state values, and
 //! subclass cycles. Names are unique across the project, so a definition in
-//! one module clashes with one in another. Which names a file may use, given
-//! its imports, is not checked here.
+//! one module clashes with one in another. State group names are scoped by
+//! owner instead, like their values, so `Door` and `Valve` may both have a
+//! `Mode`. Which names a file may use, given its imports, is not checked here.
 //!
 //! Every walk is iterative and every table is linear in the number of
 //! definitions, because a long subclass chain is the easiest way for an
@@ -27,10 +28,30 @@ pub(crate) fn check(files: &[(usize, &[Definition])]) -> Vec<(usize, Diagnostic)
     // The first definition of each name. Later ones are duplicates, and the
     // checks below skip them so one mistake gives one diagnostic.
     let mut defined: BTreeMap<&str, Placed> = BTreeMap::new();
+    // State groups, by owner and name, apart from every other name.
+    let mut groups: BTreeMap<(&str, &str), Placed> = BTreeMap::new();
     let mut firsts = Vec::new();
     for &(source, definitions) in files {
         for definition in definitions {
             let name = definition.name();
+            if let Definition::State(group) = definition {
+                let key = (group.owner.text.as_str(), name.text.as_str());
+                if let Some(&(at, first)) = groups.get(&key) {
+                    // Names only the group, never its owner, so many repeats
+                    // under a long owner name keep memory linear.
+                    let diagnostic = Diagnostic {
+                        message: format!("`{}` is already a state group of this owner", name.text),
+                        label: "rename or remove this definition".to_string(),
+                        span: name.span.clone(),
+                        related: vec![related(at, first.name(), "first defined here".to_string())],
+                    };
+                    diagnostics.push((source, diagnostic));
+                    continue;
+                }
+                groups.insert(key, (source, definition));
+                firsts.push((source, definition));
+                continue;
+            }
             if let Some(&(at, first)) = defined.get(name.text.as_str()) {
                 let message = format!(
                     "`{}` is already defined as {}",
@@ -303,22 +324,20 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_shares_one_namespace() {
+    fn every_kind_but_state_groups_shares_one_namespace() {
         let src = "class X\naction X\nstate X of X = A\nevent X\nfeature X\nevent Y\nclass Y";
         let at: Vec<usize> = src.match_indices('X').map(|(i, _)| i).collect();
         let diagnostics = checked(src);
         let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
-        // The owner `X` of the state group is a class, so it is fine.
-        assert_eq!(
-            starts,
-            [at[1], at[2], at[4], at[5], src.rfind('Y').unwrap()]
-        );
-        for d in &diagnostics[..4] {
+        // The state group `X` is scoped by its owner, so it clashes with
+        // nothing, and its owner `X` is a class.
+        assert_eq!(starts, [at[1], at[4], at[5], src.rfind('Y').unwrap()]);
+        for d in &diagnostics[..3] {
             assert_eq!(d.message, "`X` is already defined as a class");
             assert_eq!(d.related[0].span.start, at[0]);
         }
         assert_eq!(
-            shown(src, &diagnostics[4..]),
+            shown(src, &diagnostics[3..]),
             [
                 line(
                     "`Y` is already defined as an event",
@@ -334,7 +353,6 @@ mod tests {
     fn names_the_kind_of_the_first_definition() {
         for (src, kind) in [
             ("action a\nclass a", "an action"),
-            ("state a of C = V\nclass C\nclass a", "a state group"),
             ("feature a\nclass a", "a feature"),
         ] {
             let diagnostics = checked(src);
@@ -459,8 +477,23 @@ mod tests {
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert_eq!(
             diagnostics[0].message,
-            "`M` is already defined as a state group"
+            "`M` is already a state group of this owner"
         );
+        assert_eq!(diagnostics[0].span.start, src.rfind('M').unwrap());
+        assert_eq!(diagnostics[0].related[0].span.start, src.find('M').unwrap());
+    }
+
+    #[test]
+    fn state_group_names_are_scoped_by_owner() {
+        // Two owners may each have a `Mode`, and a group may share a name
+        // with a class, because group names live under their owner.
+        let src = "class Door\nclass Valve\nclass Mode\n\
+                   state Mode of Door = Open | Shut\nstate Mode of Valve = Open | Shut";
+        assert_eq!(checked(src), []);
+        // A group's name is not a class, so nothing can resolve to it.
+        let src = "class Door\nstate Mode of Door = Open\naction set(Mode)";
+        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
+        assert_eq!(messages, ["`Mode` is not defined"]);
     }
 
     #[test]

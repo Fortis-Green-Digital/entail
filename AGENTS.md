@@ -111,10 +111,12 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   (rowan) until an LSP or formatter is a goal.
 - **The ontology is a forest of single superclasses.** `class A : B` takes
   one superclass and `action a(B)` one object; a second parses so the
-  diagnostic can say so. Classes, actions, events, features, and state
-  groups share one namespace, and a state value must be unique among its
-  owner's groups. `libs/check/src/ontology.rs` walks superclasses
-  iteratively with one path and a visit mark per class, and keeps every
+  diagnostic can say so. Classes, actions, events, and features share one
+  namespace. State group names are scoped by owner, like their values, so
+  `Door` and `Valve` may both have a `Mode`, matching the `Owner.Group`
+  IRIs; a state value must be unique among its owner's groups.
+  `libs/check/src/ontology.rs` walks superclasses iteratively with one
+  path and a visit mark per class, and keeps every
   table linear, because deep chains are the fuzzer's easiest way past the
   1024 bytes per input byte bound. Later walks, such as state ownership
   through superclasses, must keep to the same rule.
