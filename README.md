@@ -56,7 +56,7 @@ The pre-push hook runs the first five checks below and the mutation run on chang
 | Commit guard | `cargo xtask guard` | Requires a `Ratchet-Exemption:` trailer on commits that loosen the mutation gate |
 | Architecture | `cargo xtask arch` | Keeps the core crates `no_std` and their dependencies inside the allowlist |
 | Mutations (changed code) | `cargo xtask mutants --in-diff origin/main` | Fails if a test misses a new mutant |
-| Mutations (all) | `cargo xtask mutants` | The full run, about 3½ minutes; also catches stale lines in `mutants-baseline.txt` |
+| Mutations (all) | `cargo xtask mutants` | The full run, about 8 minutes; also catches stale lines in `mutants-baseline.txt` |
 | Coverage | `cargo xtask coverage` | Prints a per-file table and writes HTML to `target/llvm-cov/`; reports only |
 
 `cargo xtask guard` and the in-diff mutation run compare against `origin/main`, so run `git fetch origin` first.

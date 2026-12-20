@@ -173,7 +173,7 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   listed and on a listed line that no longer survives, so delete the line
   when your test kills it. It also fails unless cargo-mutants is exactly the
   pinned version and every tracked package is a workspace member, because
-  either change alters which mutants exist. The full run passed 3
+  either change alters which mutants exist. The full run takes about 8
   minutes, so the pre-push hook runs `cargo xtask mutants --in-diff
   origin/main`: only mutants in code changed since the merge base, which
   still fails on a new survivor but cannot see a stale baseline line or an
@@ -233,7 +233,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --check                       # cargo fmt to fix
 cargo clippy --all-targets -- -Dwarnings
-cargo xtask mutants                     # full mutation run + baseline check (~210 s)
+cargo xtask mutants                     # full mutation run + baseline check (~8 min)
 cargo xtask mutants --in-diff origin/main  # only changed code; what pre-push runs
 cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask arch                        # hexagonal layers: crate graph + compiled core source
