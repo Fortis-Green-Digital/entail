@@ -27,8 +27,8 @@ pub struct Import {
     pub span: Span,
 }
 
-/// A top-level ontology definition. Classes, actions, events, features, and
-/// state groups share one namespace; state values are scoped by their owner.
+/// A top-level ontology definition. Classes, actions, events, and features
+/// share one namespace; state group names and values are scoped by owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Definition {
     Class(Class),

@@ -30,6 +30,9 @@ pub(crate) fn check(files: &[(usize, &[Definition])]) -> Vec<(usize, Diagnostic)
     let mut defined: BTreeMap<&str, Placed> = BTreeMap::new();
     // State groups, by owner and name, apart from every other name.
     let mut groups: BTreeMap<(&str, &str), Placed> = BTreeMap::new();
+    // The first group of each name, only so a reference to it as a class
+    // can say what it is.
+    let mut group_names: BTreeMap<&str, Placed> = BTreeMap::new();
     let mut firsts = Vec::new();
     for &(source, definitions) in files {
         for definition in definitions {
@@ -49,6 +52,9 @@ pub(crate) fn check(files: &[(usize, &[Definition])]) -> Vec<(usize, Diagnostic)
                     continue;
                 }
                 groups.insert(key, (source, definition));
+                group_names
+                    .entry(&name.text)
+                    .or_insert((source, definition));
                 firsts.push((source, definition));
                 continue;
             }
@@ -86,7 +92,7 @@ pub(crate) fn check(files: &[(usize, &[Definition])]) -> Vec<(usize, Diagnostic)
             Definition::State(group) => (&group.owner, "a state group's owner"),
             _ => continue,
         };
-        let found = not_a_class(&defined, reference, role);
+        let found = not_a_class(&defined, &group_names, reference, role);
         diagnostics.extend(found.map(|d| (source, d)));
     }
     diagnostics.extend(duplicate_values(&firsts));
@@ -117,11 +123,15 @@ fn related(source: usize, at: &Text, label: String) -> Related {
 /// unless it does.
 fn not_a_class(
     defined: &BTreeMap<&str, Placed>,
+    group_names: &BTreeMap<&str, Placed>,
     reference: &Text,
     role: &str,
 ) -> Option<Diagnostic> {
     let name = &reference.text;
-    let (message, related) = match defined.get(name.as_str()) {
+    let found = defined
+        .get(name.as_str())
+        .or_else(|| group_names.get(name.as_str()));
+    let (message, related) = match found {
         Some((_, Definition::Class(_))) => return None,
         Some(&(source, other)) => (
             format!("`{name}` is {}, not a class", with_article(other.kind())),
@@ -490,10 +500,17 @@ mod tests {
         let src = "class Door\nclass Valve\nclass Mode\n\
                    state Mode of Door = Open | Shut\nstate Mode of Valve = Open | Shut";
         assert_eq!(checked(src), []);
-        // A group's name is not a class, so nothing can resolve to it.
-        let src = "class Door\nstate Mode of Door = Open\naction set(Mode)";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-        assert_eq!(messages, ["`Mode` is not defined"]);
+        // A group's name is not a class, and the message says what it is,
+        // pointing at the first group of that name.
+        let src = "class Door\nclass Valve\nstate Mode of Door = Open\n\
+                   state Mode of Valve = Shut\naction set(Mode)";
+        let diagnostics = checked(src);
+        let [d] = diagnostics.as_slice() else {
+            panic!("{diagnostics:?}");
+        };
+        assert_eq!(d.message, "`Mode` is a state group, not a class");
+        assert_eq!(d.span.start, src.rfind("Mode").unwrap());
+        assert_eq!(d.related[0].span.start, src.find("Mode").unwrap());
     }
 
     #[test]
