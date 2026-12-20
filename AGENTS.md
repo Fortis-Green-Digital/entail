@@ -146,7 +146,8 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   reads those modules, and repeats, then passes every file to the core
   sorted by real path, so which of two clashing items is flagged never
   depends on which files were named. The core resolves names among the
-  sources it is given, flags missing modules and cycles at the `import`, and
+  sources it is given, flags missing modules at the `import`, flags each
+  import cycle once at its first file's `import` with labels leading back, and
   checks requirement IDs and the ontology across all of them, so a name is
   defined once per project and a superclass may come from another module.
   `check_source` checks one file alone with no role rules; the fuzz target

@@ -676,10 +676,8 @@ pub(crate) mod tests {
                 "ontology/devices.onto.entail",
                 &[&cycle("hvac.sensors", "devices")],
             ),
-            entry(
-                "ontology/hvac/sensors.onto.entail",
-                &[&cycle("devices", "hvac.sensors")],
-            ),
+            // The cycle is reported once, at its first file.
+            entry("ontology/hvac/sensors.onto.entail", &[]),
             entry("specs/a.spec.entail", &[]),
             entry("specs/b/b.spec.entail", &["duplicate requirement ID `A-1`"]),
             entry(
@@ -836,9 +834,6 @@ pub(crate) mod tests {
                 "Error: import cycle: `b` already depends on `a`",
                 "╭─[ ontology/a.onto.entail:1:1 ]",
                 "├─[ ontology/b.onto.entail:1:1 ]",
-                "Error: import cycle: `a` already depends on `b`",
-                "╭─[ ontology/b.onto.entail:1:1 ]",
-                "├─[ ontology/a.onto.entail:1:1 ]",
                 "Error: duplicate requirement ID `A`",
                 "╭─[ specs/t.spec.entail:1:5 ]",
                 "├─[ specs/s.spec.entail:1:5 ]",

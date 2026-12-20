@@ -10,7 +10,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -162,8 +162,9 @@ fn resolve_imports(
     targets
 }
 
-/// Flags every import that is part of a cycle, at its `import` line, with a
-/// related label at the import in the imported file that leads back.
+/// Flags each import cycle once, at the first file in it that imports
+/// another file in it, with related labels at each import that leads back
+/// around. A file that imports itself is flagged at each such import.
 fn import_cycles(
     sources: &[Source],
     specs: &[Spec],
@@ -176,46 +177,77 @@ fn import_cycles(
         .collect();
     let component = components(&edges);
     let name = |i: usize| sources[i].module.unwrap_or_default();
+    // The first file of each cycle, by component, with its first import of
+    // another file in the cycle: (file, import, imported file). Built with
+    // `or_insert`, so no mutant can make every file in a long cycle report
+    // it, which with a label per step would grow memory with the square.
+    let mut firsts: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
     for (u, spec) in specs.iter().enumerate() {
-        for (import, &target) in spec.imports.iter().zip(&targets[u]) {
+        for (k, (import, &target)) in spec.imports.iter().zip(&targets[u]).enumerate() {
             let Some(v) = target.filter(|&v| component[v] == component[u]) else {
                 continue;
             };
-            let span = import.span.clone();
             if u == v {
                 diagnostics[u].push(Diagnostic {
                     message: format!("`{}` imports itself", name(u)),
                     label: "remove this import".to_string(),
-                    span,
+                    span: import.span.clone(),
                     related: Vec::new(),
                 });
                 continue;
             }
-            // Show where the cycle goes on from v: its import of u if it has
-            // one, or else its first import of another module in the cycle,
-            // which leads back to u. A self-import of v never leads back.
-            let imports = || specs[v].imports.iter().zip(&targets[v]);
-            let step = |pick: &dyn Fn(usize) -> bool| {
-                imports().find_map(|(i, &t)| t.filter(|&w| pick(w)).map(|w| (i, w)))
-            };
-            let next =
-                step(&|w| w == u).or_else(|| step(&|w| w != v && component[w] == component[v]));
-            let related = next.map(|(import, w)| Related {
-                source: v,
-                span: import.span.clone(),
-                label: format!("`{}` imports `{}` here", name(v), name(w)),
-            });
-            diagnostics[u].push(Diagnostic {
-                message: format!(
-                    "import cycle: `{}` already depends on `{}`",
-                    name(v),
-                    name(u)
-                ),
-                label: "this import closes the cycle".to_string(),
-                span,
-                related: related.into_iter().collect(),
-            });
+            firsts.entry(component[u]).or_insert((u, k, v));
         }
+    }
+    // Shared by every walk below: each walk stays inside one component,
+    // and each component is walked once, so these never need resetting.
+    // Both loops stop after one step per file whatever a mutant does to
+    // their conditions, so none can grow memory until the machine dies.
+    let mut seen = vec![false; specs.len()];
+    let mut parent: Vec<(usize, usize)> = vec![(0, 0); specs.len()];
+    for (u, k, v) in firsts.into_values() {
+        // Walk breadth first from v to u inside the cycle, so the labels
+        // show the shortest way back, then read the steps from u.
+        let mut queue = VecDeque::from([v]);
+        seen[v] = true;
+        while let Some(w) = queue.pop_front() {
+            for (j, &t) in targets[w].iter().enumerate() {
+                let Some(x) = t.filter(|&x| component[x] == component[u]) else {
+                    continue;
+                };
+                if seen[x] {
+                    continue;
+                }
+                seen[x] = true;
+                parent[x] = (w, j);
+                queue.push_back(x);
+            }
+        }
+        let mut steps = Vec::new();
+        let mut at = u;
+        for _ in 0..specs.len() {
+            if at == v {
+                break;
+            }
+            let (w, j) = parent[at];
+            steps.push(Related {
+                source: w,
+                span: specs[w].imports[j].span.clone(),
+                label: format!("`{}` imports `{}` here", name(w), name(at)),
+            });
+            at = w;
+        }
+        steps.reverse();
+        diagnostics[u].push(Diagnostic {
+            message: format!(
+                "import cycle: `{}` already depends on `{}`",
+                name(v),
+                name(u)
+            ),
+            label: "this import closes the cycle".to_string(),
+            span: specs[u].imports[k].span.clone(),
+            related: steps,
+        });
     }
 }
 
@@ -343,7 +375,7 @@ fn duplicate_ids(specs: &[Spec], diagnostics: &mut [Vec<Diagnostic>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use alloc::collections::BTreeSet;
 
     fn ontology<'a>(module: &'a str, text: &'a str) -> Source<'a> {
         Source {
@@ -465,10 +497,7 @@ mod tests {
             ontology("b", ""),
         ];
         let found = check_project(&sources);
-        assert_eq!(
-            flagged(&sources, &found),
-            [(0, "import b"), (1, "import a"), (2, "")]
-        );
+        assert_eq!(flagged(&sources, &found), [(0, "import b"), (2, "")]);
         let d = &found[2][0];
         assert_eq!(d.message, "two files are module `b`");
         let [related] = d.related.as_slice() else {
@@ -478,42 +507,45 @@ mod tests {
         assert_eq!(related.label, "imports of `b` find this file");
     }
 
+    /// Each related label of `d` as the import's text and its label.
+    fn steps<'a>(sources: &'a [Source], d: &'a Diagnostic) -> Vec<(usize, &'a str, &'a str)> {
+        d.related
+            .iter()
+            .map(|r| {
+                (
+                    r.source,
+                    &sources[r.source].text[r.span.clone()],
+                    r.label.as_str(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn explains_each_import_in_a_cycle_and_where_it_leads_back() {
+    fn reports_a_cycle_once_with_the_shortest_way_back() {
         let sources = [
+            spec("import a"),
             ontology("a", "import b"),
             ontology("b", "import c\nimport a"),
             ontology("c", "import d\nimport b\nimport c"),
             ontology("d", ""),
-            spec("import a"),
         ];
         let found = check_project(&sources);
+        // One cycle diagnostic, at its first file, and `c`'s self-import.
         // `c` imports `d`, outside the cycle, and the spec only uses it.
         assert_eq!(
             flagged(&sources, &found),
-            [
-                (0, "import b"),
-                (1, "import c"),
-                (1, "import a"),
-                (2, "import b"),
-                (2, "import c")
-            ]
+            [(1, "import b"), (3, "import c")]
         );
-        let a = &found[0][0];
+        let a = &found[1][0];
         assert_eq!(a.message, "import cycle: `b` already depends on `a`");
         assert_eq!(a.label, "this import closes the cycle");
-        let [related] = a.related.as_slice() else {
-            panic!("{a:?}");
-        };
-        // `b` imports `a` itself, which beats its earlier import of `c`.
-        assert_eq!(related.source, 1);
-        assert_eq!(&sources[1].text[related.span.clone()], "import a");
-        assert_eq!(related.label, "`b` imports `a` here");
-        // From `b` to `c`, the cycle goes on past `c`'s import of `d`.
-        let b = &found[1][0];
-        assert_eq!(b.message, "import cycle: `c` already depends on `b`");
-        assert_eq!(&sources[2].text[b.related[0].span.clone()], "import b");
-        let itself = &found[2][1];
+        // `b` imports `a` itself, which beats the way round through `c`.
+        assert_eq!(
+            steps(&sources, a),
+            [(2, "import a", "`b` imports `a` here")]
+        );
+        let itself = &found[3][0];
         assert_eq!(itself.message, "`c` imports itself");
         assert_eq!(itself.label, "remove this import");
         assert_eq!(itself.related, []);
@@ -529,12 +561,33 @@ mod tests {
         let found = check_project(&sources);
         let x = &found[0][0];
         assert_eq!(x.message, "import cycle: `y` already depends on `x`");
-        let related: Vec<(&str, &str)> = x
-            .related
-            .iter()
-            .map(|r| (&sources[r.source].text[r.span.clone()], r.label.as_str()))
-            .collect();
-        assert_eq!(related, [("import z", "`y` imports `z` here")]);
+        assert_eq!(
+            steps(&sources, x),
+            [
+                (1, "import z", "`y` imports `z` here"),
+                (2, "import x", "`z` imports `x` here")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_reported_at_its_first_file_whichever_imports_first() {
+        // The diagnostic belongs to `a`, the first file, not to `c`, which
+        // starts the cycle in no particular sense.
+        let sources = [
+            ontology("a", "import b"),
+            ontology("c", "import a"),
+            ontology("b", "import c"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(0, "import b")]);
+        assert_eq!(
+            steps(&sources, &found[0][0]),
+            [
+                (2, "import c", "`b` imports `c` here"),
+                (1, "import a", "`c` imports `a` here")
+            ]
+        );
     }
 
     /// A small deterministic random number generator.
@@ -546,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_exactly_the_imports_whose_module_leads_back() {
+    fn flags_each_cycle_once_and_each_self_import() {
         let mut seed = 7;
         for round in 0..300 {
             let n = 1 + (next(&mut seed) % 7) as usize;
@@ -574,19 +627,36 @@ mod tests {
                     reach[u].extend(more);
                 }
             }
+            // Expected: each self-import, and for each group of two or
+            // more modules that reach each other, its first module's first
+            // import of another member.
+            let together = |u: usize, v: usize| reach[u].contains(&v) && reach[v].contains(&u);
             let mut expected = Vec::new();
+            let mut done: Vec<usize> = Vec::new();
             for (u, targets) in edges.iter().enumerate() {
-                for &v in targets {
-                    expected.push((u, reach[v].contains(&u)));
+                for (k, &v) in targets.iter().enumerate() {
+                    if u == v {
+                        expected.push((u, k));
+                    } else if together(u, v) && !done.iter().any(|&w| together(w, u)) {
+                        done.push(u);
+                        expected.push((u, k));
+                    }
                 }
             }
             let found = check_project(&sources);
             let mut actual = Vec::new();
-            for (u, targets) in edges.iter().enumerate() {
+            for (u, d) in found.iter().enumerate() {
                 let lines: Vec<usize> = texts[u].match_indices("import").map(|(i, _)| i).collect();
-                for (k, _) in targets.iter().enumerate() {
-                    let cyclic = found[u].iter().any(|d| d.span.start == lines[k]);
-                    actual.push((u, cyclic));
+                for d in d {
+                    actual.push((u, lines.iter().position(|&l| l == d.span.start).unwrap()));
+                    // The labels lead from the imported module back to `u`.
+                    let mut at = edges[u][actual.last().unwrap().1];
+                    for r in &d.related {
+                        assert_eq!(r.source, at, "round {round}: {d:?}");
+                        let k = texts[at][..r.span.start].matches("import").count();
+                        at = edges[at][k];
+                    }
+                    assert_eq!(at, u, "round {round}: {d:?}");
                 }
             }
             assert_eq!(actual, expected, "round {round}: {edges:?}");
@@ -600,11 +670,12 @@ mod tests {
         let texts: Vec<String> = (0..n).map(|i| format!("import m{}", (i + 1) % n)).collect();
         let sources: Vec<Source> = (0..n).map(|i| ontology(&names[i], &texts[i])).collect();
         let found = check_project(&sources);
-        assert!(found.iter().all(|d| d.len() == 1));
-        assert_eq!(
-            found[n - 1][0].message,
-            "import cycle: `m0` already depends on `m19999`"
-        );
+        assert!(found[1..].iter().all(|d| d.is_empty()));
+        let [d] = found[0].as_slice() else {
+            panic!("expected one diagnostic");
+        };
+        assert_eq!(d.message, "import cycle: `m1` already depends on `m0`");
+        assert_eq!(d.related.len(), n - 1);
     }
 
     #[test]
