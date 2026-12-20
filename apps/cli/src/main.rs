@@ -353,7 +353,7 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
         let outcome = Outcome::Checked { file, diagnostics };
         found.entries.push(Entry { path, outcome });
     }
-    let sources: Vec<Source> = loaded
+    let mut sources: Vec<Source> = loaded
         .members
         .iter()
         .map(|&i| {
@@ -362,9 +362,13 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
                 module: file.module.as_deref(),
                 text: &file.text,
                 role: file.role.unwrap_or(Role::Spec),
+                reported: false,
             }
         })
         .collect();
+    for &member in &loaded.reported {
+        sources[member].reported = true;
+    }
     let mut checked = entail_check::check_project(&sources);
     for member in loaded.reported {
         let mut diagnostics = std::mem::take(&mut checked[member]);
@@ -747,6 +751,37 @@ pub(crate) mod tests {
             summary(&report),
             [entry("ontology/devices.onto.entail", &[missing])]
         );
+    }
+
+    #[test]
+    fn naming_any_file_in_an_import_cycle_reports_the_cycle() {
+        let dir = tree(
+            "cycle",
+            &[
+                TOML,
+                ("ontology/a.onto.entail", "import b"),
+                ("ontology/b.onto.entail", "import a"),
+            ],
+        );
+        // `a` comes first, so the whole project reports the cycle there.
+        let (code, report) = json(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        let at_a = entry(
+            "ontology/a.onto.entail",
+            &["import cycle: `b` already depends on `a`"],
+        );
+        assert_eq!(
+            summary(&report),
+            [at_a, entry("ontology/b.onto.entail", &[])]
+        );
+        // Named alone, `b` is told, though `a` is loaded and comes first.
+        let (code, report) = json(&dir, &["ontology/b.onto.entail"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        let at_b = entry(
+            "ontology/b.onto.entail",
+            &["import cycle: `a` already depends on `b`"],
+        );
+        assert_eq!(summary(&report), [at_b]);
     }
 
     #[test]

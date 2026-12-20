@@ -38,6 +38,10 @@ pub struct Source<'a> {
     pub module: Option<&'a str>,
     pub text: &'a str,
     pub role: Role,
+    /// Whether the caller shows this file's diagnostics. A problem that
+    /// spans several files, such as an import cycle, is reported at one of
+    /// them, so the core picks one the caller shows.
+    pub reported: bool,
 }
 
 /// The modules `text` imports, in source order, so the caller can load them.
@@ -54,6 +58,7 @@ pub fn check_source(src: &str) -> Vec<Diagnostic> {
         module: None,
         text: src,
         role: Role::Spec,
+        reported: true,
     };
     check_sources(&[source], false).pop().unwrap_or_default()
 }
@@ -196,7 +201,12 @@ fn import_cycles(
                 });
                 continue;
             }
-            firsts.entry(component[u]).or_insert((u, k, v));
+            // The first file the caller reports on, so checking any one
+            // file in a cycle tells its author; failing that, the first.
+            let first = firsts.entry(component[u]).or_insert((u, k, v));
+            if sources[u].reported && !sources[first.0].reported {
+                *first = (u, k, v);
+            }
         }
     }
     // Shared by every walk below: each walk stays inside one component,
@@ -382,6 +392,7 @@ mod tests {
             module: Some(module),
             text,
             role: Role::Ontology,
+            reported: true,
         }
     }
 
@@ -390,6 +401,7 @@ mod tests {
             module: None,
             text,
             role: Role::Spec,
+            reported: true,
         }
     }
 
@@ -469,6 +481,7 @@ mod tests {
                 module: Some("thermostat"),
                 text: "",
                 role: Role::Spec,
+                reported: true,
             },
         ];
         let found = check_project(&sources);
@@ -566,6 +579,66 @@ mod tests {
             [
                 (1, "import z", "`y` imports `z` here"),
                 (2, "import x", "`z` imports `x` here")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_reported_at_its_first_file_the_caller_shows() {
+        // `a` comes first but is only loaded, as when `entail check` names
+        // `c` alone, so the cycle must reach `c` or nobody hears of it.
+        let mut sources = [
+            ontology("a", "import b"),
+            ontology("b", "import c"),
+            ontology("c", "import a"),
+        ];
+        sources[0].reported = false;
+        sources[1].reported = false;
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(2, "import a")]);
+        let d = &found[2][0];
+        assert_eq!(d.message, "import cycle: `a` already depends on `c`");
+        assert_eq!(
+            steps(&sources, d),
+            [
+                (0, "import b", "`a` imports `b` here"),
+                (1, "import c", "`b` imports `c` here")
+            ]
+        );
+        // Shown or not, a file before the one reported keeps its place.
+        sources[1].reported = true;
+        assert_eq!(
+            flagged(&sources, &check_project(&sources)),
+            [(1, "import c")]
+        );
+        // With no member shown, the first one still holds the diagnostic.
+        sources[1].reported = false;
+        sources[2].reported = false;
+        assert_eq!(
+            flagged(&sources, &check_project(&sources)),
+            [(0, "import b")]
+        );
+    }
+
+    #[test]
+    fn the_labels_take_the_shortest_way_back() {
+        // From `v` there are two ways back to `u`: through `x`, one step,
+        // and through `y` and `z`, two. A depth-first walk would take the
+        // longer one, because it follows `v`'s last import first.
+        let sources = [
+            ontology("u", "import v"),
+            ontology("v", "import x\nimport y"),
+            ontology("x", "import u"),
+            ontology("y", "import z"),
+            ontology("z", "import u"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(0, "import v")]);
+        assert_eq!(
+            steps(&sources, &found[0][0]),
+            [
+                (1, "import x", "`v` imports `x` here"),
+                (2, "import u", "`x` imports `u` here")
             ]
         );
     }
