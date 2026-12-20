@@ -91,15 +91,31 @@ fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
     if roles {
         misplaced_items(sources, &specs, &mut diagnostics);
     }
-    // A definition in a spec file is flagged above and checked no further,
-    // so one mistake gives one diagnostic.
-    let definitions: Vec<(usize, &[Definition])> = specs
+    // A definition in a spec file, or a requirement in an ontology file, is
+    // flagged above and checked no further, so one mistake gives one
+    // diagnostic.
+    let files: Vec<ontology::File> = specs
         .iter()
-        .enumerate()
-        .filter(|&(i, _)| !roles || sources[i].role == Role::Ontology)
-        .map(|(i, spec)| (i, spec.definitions.as_slice()))
+        .zip(sources)
+        .zip(&targets)
+        .map(|((spec, source), targets)| {
+            let ontology = !roles || source.role == Role::Ontology;
+            let spec_file = !roles || source.role == Role::Spec;
+            let mut imports: Vec<usize> = targets.iter().flatten().copied().collect();
+            imports.sort_unstable();
+            ontology::File {
+                module: source.module,
+                definitions: if ontology { &spec.definitions } else { &[] },
+                requirements: if spec_file { &spec.requirements } else { &[] },
+                imports,
+                // Names it uses may be defined where these checks cannot
+                // see: in a module no source is, or in definitions it may
+                // not hold.
+                incomplete: targets.contains(&None) || (!ontology && !spec.definitions.is_empty()),
+            }
+        })
         .collect();
-    for (i, diagnostic) in ontology::check(&definitions) {
+    for (i, diagnostic) in ontology::check(&files) {
         diagnostics[i].push(diagnostic);
     }
     duplicate_ids(&specs, &mut diagnostics);
@@ -419,6 +435,11 @@ mod tests {
     #[test]
     fn flags_each_repeat_of_an_id_after_the_first() {
         let src = r#"
+            class Heater
+            action turn-on
+            action turn-off
+            action stay-on
+            action stay-off
             req A-1 { the Heater shall turn-on }
             req A-2 { the Heater shall turn-off }
             req A-1 { the Heater shall stay-on }
@@ -443,6 +464,9 @@ mod tests {
     #[test]
     fn reports_parse_and_check_diagnostics_in_source_order() {
         let src = r#"
+            class Heater
+            action turn-on
+            action turn-off
             req A-1 { the Heater shall turn-on }
             req A-1 { the Heater shall turn-off }
             req A-2 { the Heater "broken" }
@@ -457,9 +481,10 @@ mod tests {
     #[test]
     fn requirement_ids_are_unique_across_the_project() {
         let sources = [
-            spec("req A-1 { the H shall x }"),
-            spec("req B-1 { the H shall x }\nreq A-1 { the H shall y }"),
-            spec("req B-1 { the H shall z }"),
+            spec("import h\nreq A-1 { the H shall x }"),
+            spec("import h\nreq B-1 { the H shall x }\nreq A-1 { the H shall y }"),
+            spec("import h\nreq B-1 { the H shall z }"),
+            ontology("h", "class H\naction x\naction y\naction z"),
         ];
         let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(1, "A-1"), (2, "B-1")]);
@@ -468,7 +493,7 @@ mod tests {
             .flatten()
             .flat_map(|d| d.related.iter().map(|r| (r.source, r.span.start)))
             .collect();
-        assert_eq!(related, [(0, 4), (1, 4)]);
+        assert_eq!(related, [(0, 13), (1, 13)]);
     }
 
     #[test]
@@ -754,9 +779,18 @@ mod tests {
     #[test]
     fn a_requirement_in_an_ontology_file_is_flagged_at_its_req() {
         let text = "import b\nreq A { the H shall x }";
-        let sources = [ontology("a", text), ontology("b", ""), spec(text)];
+        let sources = [
+            ontology("a", text),
+            ontology("b", "class H\naction x"),
+            spec(text),
+            // Its terms are not checked, so it gets one diagnostic.
+            ontology("c", "req C { the Ghost shall x }"),
+        ];
         let found = check_project(&sources);
-        assert_eq!(flagged(&sources, &found), [(0, "req"), (2, "A")]);
+        assert_eq!(
+            flagged(&sources, &found),
+            [(0, "req"), (2, "A"), (3, "req")]
+        );
         assert_eq!(
             found[0][0].message,
             "an ontology file cannot hold requirements"
@@ -770,7 +804,7 @@ mod tests {
     #[test]
     fn a_definition_in_a_spec_file_is_flagged_at_its_keyword_and_nothing_else() {
         let text = "class A : Missing\naction go(Missing)\nstate Mode of Missing = On\n\
-                    event E\nfeature F\nreq R { the A shall go }";
+                    event E\nfeature F\nreq R { the A shall go A }";
         let sources = [spec(text)];
         let found = check_project(&sources);
         assert_eq!(
@@ -818,8 +852,13 @@ mod tests {
         ];
         let found = check_project(&sources);
         // The cycle runs through both modules and is reported once, in the
-        // file of the class that comes first.
-        assert_eq!(flagged(&sources, &found), [(0, "Gadget"), (1, "E")]);
+        // file of the class that comes first. `devices` names `Thermostat`,
+        // and the spec `Device`, without importing the module that defines
+        // it.
+        assert_eq!(
+            flagged(&sources, &found),
+            [(0, "Gadget"), (0, "Thermostat"), (1, "E"), (2, "Device")]
+        );
         let cycle = &found[0][0];
         assert_eq!(cycle.message, "`Device` is a subclass of itself");
         let related: Vec<(usize, &str)> = cycle
@@ -837,5 +876,131 @@ mod tests {
             (first.source, &sources[0].text[first.span.clone()]),
             (0, "E")
         );
+    }
+
+    #[test]
+    fn a_file_names_only_terms_from_itself_and_its_direct_imports() {
+        let sources = [
+            ontology("devices", "class Device\nevent Fault"),
+            ontology(
+                "thermostat",
+                "import devices\nclass Thermostat : Device\naction log",
+            ),
+            ontology(
+                "modes",
+                "import thermostat\nstate Mode of Thermostat = Idle | Heating",
+            ),
+            // Imports out of order, so a lookup must not assume they are.
+            spec(
+                "import thermostat\nimport devices\nimport modes\n\
+                 req A { while Thermostat is Heating when Fault the Device shall log }",
+            ),
+            spec(
+                "import thermostat\n\
+                 req C { while Thermostat is Idle when Fault the Device shall log }\n\
+                 req D { the Device shall log }",
+            ),
+        ];
+        let found = check_project(&sources);
+        // `devices` is told once, at its first term, though the file names
+        // two of its terms, three times; `modes` is told at its value.
+        assert_eq!(flagged(&sources, &found), [(4, "Idle"), (4, "Fault")]);
+        let shown: Vec<(&str, &str, usize, &str)> = found[4]
+            .iter()
+            .map(|d| {
+                let r = &d.related[0];
+                let at = &sources[r.source].text[r.span.clone()];
+                (d.message.as_str(), d.label.as_str(), r.source, at)
+            })
+            .collect();
+        let label = "this file does not import that module";
+        assert_eq!(
+            shown,
+            [
+                (
+                    "`Idle` is defined in `modes`; add `import modes`",
+                    label,
+                    2,
+                    "Idle"
+                ),
+                (
+                    "`Fault` is defined in `devices`; add `import devices`",
+                    label,
+                    0,
+                    "Fault"
+                ),
+            ]
+        );
+        assert_eq!(found[4][0].related[0].label, "defined here");
+    }
+
+    #[test]
+    fn each_file_is_told_of_each_module_it_misses() {
+        let sources = [
+            ontology("a", "class A\naction go"),
+            ontology("b", "class B"),
+            spec("req X { the A shall go }\nreq Y { the B shall go }"),
+            spec("req X2 { the B shall go }"),
+            // Unnamed, as a file outside the ontology roots is.
+            Source {
+                module: None,
+                text: "class C",
+                role: Role::Ontology,
+                reported: true,
+            },
+            spec("import a\nreq Z { the C shall go }"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(
+            flagged(&sources, &found),
+            [(2, "A"), (2, "B"), (3, "B"), (3, "go"), (5, "C")]
+        );
+        let messages: Vec<&str> = found.iter().flatten().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "`A` is defined in `a`; add `import a`",
+                "`B` is defined in `b`; add `import b`",
+                "`B` is defined in `b`; add `import b`",
+                "`go` is defined in `a`; add `import a`",
+                "`C` is defined in a file no import can name",
+            ]
+        );
+        assert_eq!(found[5][0].label, "this file cannot use it");
+        assert_eq!(found[5][0].related[0].source, 4);
+    }
+
+    #[test]
+    fn an_ontology_file_names_only_classes_it_can_see() {
+        let sources = [
+            ontology("base", "class Base"),
+            ontology("mid", "import base\nclass Mid : Base"),
+            ontology(
+                "top",
+                "import mid\nclass Top : Base\nstate S of Base = On\naction a(Mid)",
+            ),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(2, "Base")]);
+        assert_eq!(
+            found[2][0].message,
+            "`Base` is defined in `base`; add `import base`"
+        );
+        assert_eq!(
+            found[2][0].span.start,
+            sources[2].text.find("Base").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_long_module_name_is_named_once_per_file() {
+        let n = 2000;
+        let module = "m".repeat(n);
+        let text: String = (0..n)
+            .map(|i| format!("req R{i} {{ the X shall go }}\n"))
+            .collect();
+        let sources = [ontology(&module, "class X\naction go"), spec(&text)];
+        let found = check_project(&sources);
+        assert_eq!(found[1].len(), 1);
     }
 }

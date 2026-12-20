@@ -1,5 +1,8 @@
 // A valid spec: `entail check` in examples/ exits 0. Each requirement shows
-// one EARS pattern, using terms from the `thermostat` module.
+// one EARS pattern. A file names only terms from the modules it imports
+// itself, so it imports `devices` for the `Healthy` state that every
+// `Device`, a `Thermostat` included, has.
+import devices
 import thermostat
 
 // Ubiquitous
@@ -20,7 +23,7 @@ req THERM-005 { where Display the Thermostat shall show Error }
 // Complex: conditions go in the order `where`, `while`, then `when` or `if`
 req THERM-006 {
   where Display
-  while Thermostat is Heating and Power is On
+  while Thermostat is Heating and Thermostat is Healthy
   when SensorFault
   the Thermostat shall show Error
 }

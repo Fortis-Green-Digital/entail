@@ -573,7 +573,8 @@ pub(crate) mod tests {
         let dir = tree(
             "fails",
             &[
-                ("good.spec.entail", r#"req A { the H shall x }"#),
+                ("h.onto.entail", "class H\naction x"),
+                ("good.spec.entail", "import h\nreq A { the H shall x }"),
                 ("bad.spec.entail", r#"req B { the H "x" }"#),
             ],
         );
@@ -597,12 +598,13 @@ pub(crate) mod tests {
 
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
-        // The error is on line 2, after a multi-byte `é` in the same span.
-        let bad_src = "req A { the H shall x }\nreq B { the H \"é\" }";
+        // The error is on line 3, after a multi-byte `é` in the same span.
+        let bad_src = "import h\nreq A { the H shall x }\nreq B { the H \"é\" }";
         let dir = tree(
             "json",
             &[
-                ("good.spec.entail", r#"req C { the H shall x }"#),
+                ("h.onto.entail", "class H\naction x"),
+                ("good.spec.entail", "import h\nreq C { the H shall x }"),
                 ("bad.spec.entail", bad_src),
             ],
         );
@@ -630,7 +632,7 @@ pub(crate) mod tests {
         assert_eq!(d["span"]["end"], bad_src.len() - 2);
         // `"é"` is 3 characters but 4 bytes, so a byte column would end at 19.
         let lines_columns = [&d["line"], &d["column"], &d["end_line"], &d["end_column"]];
-        assert_eq!(lines_columns, [2, 15, 2, 18]);
+        assert_eq!(lines_columns, [3, 15, 3, 18]);
         assert_eq!(d["related"], serde_json::json!([]));
         assert!(entries[2]["error"].is_string(), "{json}");
         assert!(entries[2].get("diagnostics").is_none(), "{json}");
@@ -660,7 +662,10 @@ pub(crate) mod tests {
             "project",
             &[
                 TOML,
-                ("ontology/devices.onto.entail", "import hvac.sensors"),
+                (
+                    "ontology/devices.onto.entail",
+                    "import hvac.sensors\nclass H\naction x\naction y",
+                ),
                 (
                     "ontology/hvac/sensors.onto.entail",
                     "// sensors\nimport devices",
@@ -669,7 +674,10 @@ pub(crate) mod tests {
                     "specs/a.spec.entail",
                     "import devices\nreq A-1 { the H shall x }",
                 ),
-                ("specs/b/b.spec.entail", "\nreq A-1 { the H shall y }"),
+                (
+                    "specs/b/b.spec.entail",
+                    "import devices\nreq A-1 { the H shall y }",
+                ),
                 ("specs/old.entail", ""),
                 ("other/c.spec.entail", "req A-1 { the H shall z }"),
             ],
@@ -722,12 +730,18 @@ pub(crate) mod tests {
             &[
                 TOML,
                 ("ontology/devices.onto.entail", "import missing"),
-                ("ontology/hvac/sensors.onto.entail", "import devices"),
+                (
+                    "ontology/hvac/sensors.onto.entail",
+                    "import devices\nclass H\naction x\naction y",
+                ),
                 (
                     "specs/a.spec.entail",
                     "import hvac.sensors\nreq A-1 { the H shall x }",
                 ),
-                ("specs/b.spec.entail", "req A-1 { the H shall y }"),
+                (
+                    "specs/b.spec.entail",
+                    "import hvac.sensors\nreq A-1 { the H shall y }",
+                ),
             ],
         );
         let (code, report) = json(&dir, &["specs/a.spec.entail"]);
@@ -790,7 +804,10 @@ pub(crate) mod tests {
             "outside",
             &[
                 ("one/devices.onto.entail", ""),
-                ("one/hvac/sensors.onto.entail", "import devices"),
+                (
+                    "one/hvac/sensors.onto.entail",
+                    "import devices\nclass H\naction x",
+                ),
                 (
                     "one/s.spec.entail",
                     "import hvac.sensors\nreq A { the H shall x }",
@@ -846,10 +863,11 @@ pub(crate) mod tests {
                 TOML,
                 ("ontology/a.onto.entail", "import b"),
                 ("ontology/b.onto.entail", "import a"),
-                ("specs/s.spec.entail", "req A { the H shall x }"),
+                ("ontology/h.onto.entail", "class H\naction x"),
+                ("specs/s.spec.entail", "import h\nreq A { the H shall x }"),
                 (
                     "specs/t.spec.entail",
-                    "req A { the H shall x }\nreq A { the H shall x }",
+                    "import h\nreq A { the H shall x }\nreq A { the H shall x }",
                 ),
                 ("specs/x.entail", ""),
             ],
@@ -870,11 +888,11 @@ pub(crate) mod tests {
                 "╭─[ ontology/a.onto.entail:1:1 ]",
                 "├─[ ontology/b.onto.entail:1:1 ]",
                 "Error: duplicate requirement ID `A`",
-                "╭─[ specs/t.spec.entail:1:5 ]",
-                "├─[ specs/s.spec.entail:1:5 ]",
-                "Error: duplicate requirement ID `A`",
                 "╭─[ specs/t.spec.entail:2:5 ]",
-                "├─[ specs/s.spec.entail:1:5 ]",
+                "├─[ specs/s.spec.entail:2:5 ]",
+                "Error: duplicate requirement ID `A`",
+                "╭─[ specs/t.spec.entail:3:5 ]",
+                "├─[ specs/s.spec.entail:2:5 ]",
                 "Error: `x.entail` does not say whether it holds definitions or requirements",
                 "╭─[ specs/x.entail:1:1 ]",
             ],
@@ -901,10 +919,10 @@ pub(crate) mod tests {
             "clash",
             &[
                 TOML,
-                ("ontology/a.onto.entail", "class X"),
+                ("ontology/a.onto.entail", "class X\naction go"),
                 ("ontology/b.onto.entail", "import a\nclass X"),
-                ("specs/a.spec.entail", "req A { the X shall go }"),
-                ("specs/b.spec.entail", "req A { the X shall go }"),
+                ("specs/a.spec.entail", "import a\nreq A { the X shall go }"),
+                ("specs/b.spec.entail", "import a\nreq A { the X shall go }"),
             ],
         );
         let clash = "`X` is already defined as a class";
@@ -941,7 +959,7 @@ pub(crate) mod tests {
             "file-project",
             &[
                 ("p/entail.toml", TOML.1),
-                ("p/ontology/devices.onto.entail", "class Device"),
+                ("p/ontology/devices.onto.entail", "class Device\naction go"),
                 (
                     "p/specs/s.spec.entail",
                     "import devices\nreq A { the Device shall go }",

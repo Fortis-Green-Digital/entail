@@ -114,12 +114,21 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   diagnostic can say so. Classes, actions, events, and features share one
   namespace. State group names are scoped by owner, like their values, so
   `Door` and `Valve` may both have a `Mode`, matching the `Owner.Group`
-  IRIs; a state value must be unique among its owner's groups.
-  `libs/check/src/ontology.rs` walks superclasses iteratively with one
-  path and a visit mark per class, and keeps every
-  table linear, because deep chains are the fuzzer's easiest way past the
-  1024 bytes per input byte bound. Later walks, such as state ownership
-  through superclasses, must keep to the same rule.
+  IRIs; a state value must be unique among its owner's groups. A class
+  inherits its superclasses' groups, so a subclass may not reuse a group
+  name or value of a class above it. `while S is X` needs X to be a value
+  of a group of S or of a class above S; an action's object is given
+  exactly when the action takes one, and is that class or a subclass.
+  `libs/check/src/ontology.rs` finds cycles by walking up with one path and
+  a visit mark per class, then walks down once from each class with no
+  superclass, keeping the names of the classes above in scope and
+  numbering classes as it enters and leaves them, so "is a subclass of" is
+  two comparisons. A class in or below a cycle is never entered, and its
+  states and objects go unchecked, because the cycle is flagged. Every
+  table stays linear, because deep chains are the fuzzer's easiest way
+  past the 1024 bytes per input byte bound, and a diagnostic that can
+  repeat per reference names only text at that reference, never an owner
+  or class named elsewhere. Later walks must keep to the same rules.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including the time words
   (`within`, `every`, `after`, `before`, `for`) and `not` and `or`, so a
@@ -150,6 +159,14 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   import cycle once at its first file's `import` with labels leading back, and
   checks requirement IDs and the ontology across all of them, so a name is
   defined once per project and a superclass may come from another module.
+  **Imports are not transitive for names:** a file, spec or ontology, may
+  name only terms defined in it or in a module it imports directly. A term
+  from elsewhere is flagged with the module that defines it ("`Device` is
+  defined in `devices`; add `import devices`"), once per file and module,
+  and still resolves, so the checks after it run. Each term must be the
+  kind its place needs. A name defined nowhere is not flagged in a file
+  with an import no source answers, or with definitions its role forbids,
+  because those may be where it was meant to be.
   `check_source` checks one file alone with no role rules; the fuzz target
   uses it. Graph walks in the core are iterative with memory linear in the
   graph, and written so that no mutant can loop while allocating, because

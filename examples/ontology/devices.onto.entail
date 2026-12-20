@@ -1,2 +1,3 @@
 // The module `devices`.
 class Device
+state Health of Device = Healthy | Faulted
