@@ -1,0 +1,65 @@
+# entail
+
+entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous). Later stages will turn the DSL into an RDF/OWL ontology, verify it with Z3, and generate types. Today the `entail check` command parses spec files and reports every problem it finds.
+
+```text
+// examples/thermostat.entail
+req THERM-002 { when ReadingArrives the Thermostat shall log Reading "within 1 s" }
+```
+
+For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
+
+## Prerequisites
+
+- **Git.**
+- **rustup.** Install it from [rustup.rs](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1 with clippy, rustfmt, and llvm-tools, and cargo installs that toolchain the first time you run it in this repository.
+- **A C and C++ compiler.** `cargo test --workspace` builds the fuzz crate, which compiles libFuzzer from C++. On macOS, install the Xcode Command Line Tools (`xcode-select --install`). On Debian or Ubuntu, install `build-essential`.
+- **Cargo tools at the pinned versions.** `cargo xtask mutants` refuses any cargo-mutants version other than 27.1.0, because another version produces a different set of mutants.
+
+```sh
+cargo install --locked cargo-mutants --version 27.1.0   # mutation ratchet (required for push)
+cargo install --locked cargo-llvm-cov --version 0.9.4   # coverage report
+cargo install --locked cargo-fuzz --version 0.13.2      # fuzzing
+```
+
+Amp orbs run `.agents/setup` instead, which installs the same versions.
+
+## Quickstart
+
+```sh
+git clone <repository-url> entail && cd entail
+git config core.hooksPath .githooks   # run the checks before every push
+cargo build --workspace
+cargo run -p entail -- check examples/thermostat.entail
+```
+
+`entail check` prints nothing and exits 0 when a file is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.
+
+## Running the checks
+
+The pre-push hook runs the first five checks below and the mutation run on changed code. Run them yourself to find problems before you push.
+
+| Check | Command | What it does |
+| --- | --- | --- |
+| Format | `cargo fmt --check` | Fails on unformatted code; `cargo fmt` fixes it |
+| Lint | `cargo clippy --all-targets -- -Dwarnings` | Fails on any clippy warning |
+| Tests | `cargo test --workspace` | Unit tests, plus a replay of the committed fuzz seeds |
+| Commit guard | `cargo xtask guard` | Requires a `Ratchet-Exemption:` trailer on commits that loosen the mutation gate |
+| Architecture | `cargo xtask arch` | Keeps the core crates `no_std` and their dependencies inside the allowlist |
+| Mutations (changed code) | `cargo xtask mutants --in-diff origin/main` | Fails if a test misses a new mutant |
+| Mutations (all) | `cargo xtask mutants` | The full run, about 3½ minutes; also catches stale lines in `mutants-baseline.txt` |
+| Coverage | `cargo xtask coverage` | Prints a per-file table and writes HTML to `target/llvm-cov/`; reports only |
+
+`cargo xtask guard` and the in-diff mutation run compare against `origin/main`, so run `git fetch origin` first.
+
+## Fuzzing
+
+The `check_file` target runs every check on random spec files. This 60-second run keeps its corpus in a scratch folder, which libFuzzer will not create, and reads the committed seeds without changing them:
+
+```sh
+mkdir -p /tmp/entail-fuzz
+cargo fuzz run -s none check_file /tmp/entail-fuzz fuzz/seeds/check_file -- \
+  -dict=fuzz/check_file.dict -timeout=10 -rss_limit_mb=256 -max_total_time=60
+```
+
+`-s none` builds without a sanitizer, so the pinned stable toolchain is enough. libFuzzer prints three `__sanitizer_*` warnings at startup; they are harmless. A finding lands in `fuzz/artifacts/check_file/`. AGENTS.md describes how to minimise it, fix it, and add it to the seeds.
