@@ -170,7 +170,7 @@ pub enum TimingKind {
     Always,
     /// At least once within the duration.
     Within(Duration),
-    /// Not before the duration has passed, then once it has.
+    /// Not until the duration has passed, then at the next tick.
     After(Duration),
     /// Throughout the duration. A state response only.
     For(Duration),

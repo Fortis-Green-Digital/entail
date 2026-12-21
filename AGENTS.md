@@ -17,6 +17,8 @@ libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
                 durations
 libs/check/     check_project(): parse + checks across files; the CLI calls
                 it, and imports() to learn which modules to load
+libs/verify/    formalize() a checked requirement into FRET's form in ticks;
+                evaluate() it on a finite trace, FRET's proven semantics
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
@@ -25,8 +27,8 @@ examples/       a small project: entail.toml, ontology/, specs/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
-the DSL), `libs/ontology` (AST → RDF/OWL), `libs/verify` (AST → SMT-LIB and
-a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
+the DSL), `libs/ontology` (AST → RDF/OWL), SMT-LIB encoding and a `Solver`
+port in `libs/verify`, tested against its trace evaluator, `adapters/z3` (runs z3 as a pinned binary for that port),
 `libs/codegen` (type emitters that return text; the CLI writes the files).
 `.agents/setup` must install the pinned z3, with its sha256, before
 `adapters/z3` lands, because the adapter's own tests must kill its mutants.
@@ -113,7 +115,13 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   `entail.toml` makes every duration a whole number of ticks. Time is
   discrete ticks, and the verifier will assume an event never fires on
   two adjacent ticks, so every occurrence is its own rising edge and
-  FRET's proven templates apply unchanged. FRET's other scopes (`before`,
+  FRET's proven templates apply unchanged. `libs/verify`'s `evaluate`
+  follows the denotational semantics of Conrad et al., CPP 2022
+  (Definitions 4.5 to 4.9), and reports a trace that breaks that
+  assumption instead of judging it. Where FRET's generated formula and that
+  definition disagree, as for a `before` stop on the trigger's own tick,
+  the definition wins. A scope that never opens holds vacuously, and
+  `persisted` looks back only to tick 0, as FRET's `H[0, d]` does. FRET's other scopes (`before`,
   `after`, `only`) wait until a spec needs them.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.

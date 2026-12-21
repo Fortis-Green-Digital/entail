@@ -1,0 +1,31 @@
+//! Verification of requirements against FRET's semantics.
+//!
+//! [`formalize`] turns a checked requirement into FRET's tuple of scope,
+//! condition, timing, and response, with durations counted in ticks.
+//! [`evaluate`] decides whether a recorded [`Trace`] satisfies it, following
+//! the denotational semantics that Conrad et al. proved in PVS ("A
+//! Compositional Proof Framework for FRETish Requirements", CPP 2022,
+//! Definitions 4.5 to 4.9). It is the reference that later encodings, such
+//! as one for an SMT solver, are tested against, so it favours plain loops
+//! that read like the definitions over speed.
+//!
+//! The FRET mapping: a `while` clause is FRET's `in` scope over the
+//! conjunction of its states, and `while S is X for d` is FRET's
+//! `persisted(d, S is X)`; `when E` and `if E then` are FRET's regular
+//! condition; `shall not` is FRET's `never`; and `where` features, which
+//! FRET lacks, are constant for the whole trace. `every d` is entail's own.
+//!
+//! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+mod eval;
+mod formal;
+
+pub use eval::{Trace, Verdict, evaluate};
+pub use formal::{Fact, Formal, Mode, Timing, formalize};

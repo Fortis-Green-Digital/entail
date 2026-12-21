@@ -5,6 +5,7 @@ members = [
     "fuzz",
     "libs/check",
     "libs/dsl",
+    "libs/verify",
     "xtask",
 ]
 
@@ -30,3 +31,4 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "parse"
 
 entail-check = { path = "libs/check" }
 entail-dsl = { path = "libs/dsl" }
+entail-verify = { path = "libs/verify" }
