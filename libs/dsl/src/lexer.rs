@@ -38,6 +38,11 @@ pub(crate) enum Token<'src> {
     #[token("after", |_| Keyword::After)]
     #[token("before", |_| Keyword::Before)]
     #[token("for", |_| Keyword::For)]
+    #[token("until", |_| Keyword::Until)]
+    #[token("immediately", |_| Keyword::Immediately)]
+    #[token("eventually", |_| Keyword::Eventually)]
+    #[token("always", |_| Keyword::Always)]
+    #[token("be", |_| Keyword::Be)]
     Keyword(Keyword),
     #[token("{")]
     LBrace,
@@ -59,6 +64,11 @@ pub(crate) enum Token<'src> {
     Dot,
     #[regex(r"[A-Za-z][A-Za-z0-9_-]*")]
     Name(&'src str),
+    /// Digits, with an optional fraction, such as `30` or `1.5`. A duration
+    /// takes only whole numbers, but a fraction lexes as one number so its
+    /// diagnostic can say so.
+    #[regex(r"[0-9]+(\.[0-9]+)?")]
+    Number(&'src str),
     #[regex(r#""[^"\n]*""#)]
     Str(&'src str),
     /// A string with no closing quote on its line. Logos prefers the longest
@@ -94,6 +104,11 @@ pub(crate) enum Keyword {
     After,
     Before,
     For,
+    Until,
+    Immediately,
+    Eventually,
+    Always,
+    Be,
 }
 
 impl Keyword {
@@ -109,7 +124,7 @@ impl Keyword {
         Keyword::Feature,
     ];
 
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Req => "req",
             Self::Import => "import",
@@ -135,6 +150,11 @@ impl Keyword {
             Self::After => "after",
             Self::Before => "before",
             Self::For => "for",
+            Self::Until => "until",
+            Self::Immediately => "immediately",
+            Self::Eventually => "eventually",
+            Self::Always => "always",
+            Self::Be => "be",
         }
     }
 }
@@ -153,7 +173,7 @@ impl fmt::Display for Token<'_> {
             Self::Equals => "=",
             Self::Bar => "|",
             Self::Dot => ".",
-            Self::Name(text) => text,
+            Self::Name(text) | Self::Number(text) => text,
             Self::Str(text) | Self::UnclosedStr(text) => return write!(f, "{text}"),
         };
         write!(f, "`{symbol}`")
@@ -173,7 +193,8 @@ mod tests {
     #[test]
     fn every_keyword_lexes_as_itself_and_prints_its_text() {
         let src = "req import class action state event feature the shall when while \
-                   if then where and or not is of within every after before for";
+                   if then where and or not is of within every after before for \
+                   until immediately eventually always be";
         let words: Vec<&str> = src.split_whitespace().collect();
         let tokens = lex(src);
         assert_eq!(tokens.len(), words.len());
@@ -197,6 +218,25 @@ mod tests {
                 Token::Name("s"),
             ]
         );
+    }
+
+    #[test]
+    fn a_number_is_digits_with_an_optional_fraction() {
+        assert_eq!(
+            lex("30 1.5 007 1. .5 1s"),
+            [
+                Token::Number("30"),
+                Token::Number("1.5"),
+                Token::Number("007"),
+                Token::Number("1"),
+                Token::Dot,
+                Token::Dot,
+                Token::Number("5"),
+                Token::Number("1"),
+                Token::Name("s"),
+            ]
+        );
+        assert_eq!(Token::Number("1.5").to_string(), "`1.5`");
     }
 
     #[test]

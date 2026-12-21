@@ -13,7 +13,8 @@ The tree is organised by product area, not by language.
 ```text
 apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 reads `entail.toml`, finds files, loads imported modules
-libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
+libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
+                durations
 libs/check/     check_project(): parse + checks across files; the CLI calls
                 it, and imports() to learn which modules to load
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
@@ -93,11 +94,27 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   `shall "log every reading"` is an error that asks for an action. The
   importer never guesses meaning: it emits prose, and the checker tells the
   author which terms to formalise. Conditions go in the order `where`,
-  `while`, then one `when` or `if … then`, before `the S shall action
-  Object? "note"?`; the parser accepts any order and reports what is wrong
-  afterwards, so authors get a targeted message instead of a token list.
-  Time qualifiers have slots (before the note, after a state) that report
-  "not supported yet" until the Z3 stage decides their syntax.
+  `while`, then one `when` or `if … then`, before `the S shall not?
+  (action Object? | be State) timing? "note"?`; the parser accepts any
+  order and reports what is wrong afterwards, so authors get a targeted
+  message instead of a token list.
+- **Timings come from NASA's FRET, with FRET's semantics.** The timing
+  after a response is `immediately`, `eventually`, `always`, `within d`,
+  `after d`, `for d`, `every d`, `before Event`, or `until Event`; each
+  means what FRETish's timing of that name means, except `every`, which
+  FRET lacks. An action happens at a moment, so `always`, `for`, and
+  `until` need a state response (`shall be Off`), and `every` needs an
+  action. `shall not` is FRET's `never` and takes no timing. An action
+  with no trigger and no timing is an error; with a trigger and no timing
+  it happens eventually, and a state response holds always. A `while`
+  state takes only `for d`, FRET's `persisted`. A duration is a whole
+  number and `ms`, `s`, `min`, or `h`, held in nanoseconds, so the
+  shortest is 1 ms; `[time] tick` in
+  `entail.toml` makes every duration a whole number of ticks. Time is
+  discrete ticks, and the verifier will assume an event never fires on
+  two adjacent ticks, so every occurrence is its own rising edge and
+  FRET's proven templates apply unchanged. FRET's other scopes (`before`,
+  `after`, `only`) wait until a spec needs them.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `req`, and the ontology
@@ -131,7 +148,8 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   or class named elsewhere. Later walks must keep to the same rules.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including the time words
-  (`within`, `every`, `after`, `before`, `for`) and `not` and `or`, so a
+  (`within`, `every`, `after`, `before`, `for`, `until`, `immediately`,
+  `eventually`, `always`), `be`, and `not` and `or`, so a
   later feature never turns a name some spec already uses into a keyword.
   Reserve a new keyword as early as you know you need it.
 - **A project is `entail.toml` plus files whose extension gives their
@@ -142,8 +160,9 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   `req` in an ontology file, a definition in a spec file, or an ontology
   file no import could name (outside the ontology roots, or with a `.` in a
   folder or file name). `entail.toml` has `[project] base_iri` (absolute,
-  ending in `#` or `/`, only IRI characters) and `[paths] specs` and
-  `ontology`, defaulting to `["specs"]` and `["ontology"]`; ontology roots
+  ending in `#` or `/`, only IRI characters), `[paths] specs` and
+  `ontology`, defaulting to `["specs"]` and `["ontology"]`, and an optional
+  `[time] tick`, a duration such as `"100 ms"`; ontology roots
   may not overlap, so each file has one module name. With no files, `entail
   check` finds `entail.toml` in the current directory or a parent and checks
   every `.entail` file under the roots, sorted, without following symlinks

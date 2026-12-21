@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use entail_check::Role;
@@ -38,6 +39,8 @@ pub struct Group {
     pub roots: Vec<PathBuf>,
     /// The files to report on, as `(shown path, path)`, sorted.
     pub given: Vec<(String, PathBuf)>,
+    /// The project's tick in nanoseconds, if it sets one.
+    pub tick: Option<NonZeroU64>,
 }
 
 /// What [`load`] read for one group.
@@ -513,6 +516,7 @@ mod tests {
         let given = |path: &str| (path.to_string(), dir.join(path));
         let group = Group {
             roots: Vec::from([dir.join("ontology")]),
+            tick: None,
             given: Vec::from([
                 given("ontology/hvac/c.onto.entail"),
                 given("specs/s.spec.entail"),
@@ -573,6 +577,7 @@ mod tests {
         symlink(dir.join("shared"), dir.join("ontology")).unwrap();
         let group = Group {
             roots: Vec::from([dir.join("ontology")]),
+            tick: None,
             given: Vec::from([(
                 "ontology/e.onto.entail".into(),
                 dir.join("ontology/e.onto.entail"),

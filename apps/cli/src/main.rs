@@ -274,6 +274,7 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
             Home::Folder(folder) => Group {
                 roots: Vec::from([folder]),
                 given: named.unwrap_or_default(),
+                tick: None,
             },
             Home::Project(toml) => {
                 let path = shown(&toml);
@@ -321,6 +322,7 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                 Group {
                     roots: project.ontology,
                     given,
+                    tick: project.tick,
                 }
             }
         };
@@ -369,7 +371,7 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
     for &member in &loaded.reported {
         sources[member].reported = true;
     }
-    let mut checked = entail_check::check_project(&sources);
+    let mut checked = entail_check::check_project(&sources, group.tick);
     for member in loaded.reported {
         let mut diagnostics = std::mem::take(&mut checked[member]);
         let file = loaded.members[member];
@@ -574,7 +576,10 @@ pub(crate) mod tests {
             "fails",
             &[
                 ("h.onto.entail", "class H\naction x"),
-                ("good.spec.entail", "import h\nreq A { the H shall x }"),
+                (
+                    "good.spec.entail",
+                    "import h\nreq A { the H shall x every 1 s }",
+                ),
                 ("bad.spec.entail", r#"req B { the H "x" }"#),
             ],
         );
@@ -599,12 +604,15 @@ pub(crate) mod tests {
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
         // The error is on line 3, after a multi-byte `é` in the same span.
-        let bad_src = "import h\nreq A { the H shall x }\nreq B { the H \"é\" }";
+        let bad_src = "import h\nreq A { the H shall x every 1 s }\nreq B { the H \"é\" }";
         let dir = tree(
             "json",
             &[
                 ("h.onto.entail", "class H\naction x"),
-                ("good.spec.entail", "import h\nreq C { the H shall x }"),
+                (
+                    "good.spec.entail",
+                    "import h\nreq C { the H shall x every 1 s }",
+                ),
                 ("bad.spec.entail", bad_src),
             ],
         );
@@ -672,14 +680,14 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import devices\nreq A-1 { the H shall x }",
+                    "import devices\nreq A-1 { the H shall x every 1 s }",
                 ),
                 (
                     "specs/b/b.spec.entail",
-                    "import devices\nreq A-1 { the H shall y }",
+                    "import devices\nreq A-1 { the H shall y every 1 s }",
                 ),
                 ("specs/old.entail", ""),
-                ("other/c.spec.entail", "req A-1 { the H shall z }"),
+                ("other/c.spec.entail", "req A-1 { the H shall z every 1 s }"),
             ],
         );
         let cycle = |a: &str, b: &str| format!("import cycle: `{a}` already depends on `{b}`");
@@ -736,11 +744,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import hvac.sensors\nreq A-1 { the H shall x }",
+                    "import hvac.sensors\nreq A-1 { the H shall x every 1 s }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import hvac.sensors\nreq A-1 { the H shall y }",
+                    "import hvac.sensors\nreq A-1 { the H shall y every 1 s }",
                 ),
             ],
         );
@@ -810,11 +818,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "one/s.spec.entail",
-                    "import hvac.sensors\nreq A { the H shall x }",
+                    "import hvac.sensors\nreq A { the H shall x every 1 s }",
                 ),
                 (
                     "two/t.spec.entail",
-                    "import devices\nreq A { the H shall x }",
+                    "import devices\nreq A { the H shall x every 1 s }",
                 ),
             ],
         );
@@ -828,6 +836,40 @@ pub(crate) mod tests {
                 entry("two/t.spec.entail", &["cannot find module `devices`"]),
             ]
         );
+    }
+
+    #[test]
+    fn the_projects_tick_applies_to_its_files_but_not_to_others() {
+        let files = [
+            ("t.onto.entail", "class T\nevent E\naction x"),
+            (
+                "a.spec.entail",
+                "import t\nreq A { when E the T shall x within 150 ms }",
+            ),
+        ];
+        let dir = tree(
+            "tick",
+            &[
+                (
+                    "entail.toml",
+                    "[project]\nbase_iri = \"https://example.com/t#\"\n\
+                     [paths]\nspecs = [\".\"]\nontology = [\".\"]\n\
+                     [time]\ntick = \"100 ms\"\n",
+                ),
+                files[0],
+                files[1],
+            ],
+        );
+        let off = "this duration is not a whole number of ticks";
+        let (code, report) = json(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            summary(&report),
+            [entry("a.spec.entail", &[off]), entry("t.onto.entail", &[])]
+        );
+        // A file in no project has no tick.
+        let loose = tree("tick-loose", &files);
+        assert_eq!(json(&loose, &["a.spec.entail"]).0, ExitCode::SUCCESS);
     }
 
     #[test]
@@ -864,10 +906,13 @@ pub(crate) mod tests {
                 ("ontology/a.onto.entail", "import b"),
                 ("ontology/b.onto.entail", "import a"),
                 ("ontology/h.onto.entail", "class H\naction x"),
-                ("specs/s.spec.entail", "import h\nreq A { the H shall x }"),
+                (
+                    "specs/s.spec.entail",
+                    "import h\nreq A { the H shall x every 1 s }",
+                ),
                 (
                     "specs/t.spec.entail",
-                    "import h\nreq A { the H shall x }\nreq A { the H shall x }",
+                    "import h\nreq A { the H shall x every 1 s }\nreq A { the H shall x every 1 s }",
                 ),
                 ("specs/x.entail", ""),
             ],
@@ -921,8 +966,14 @@ pub(crate) mod tests {
                 TOML,
                 ("ontology/a.onto.entail", "class X\naction go"),
                 ("ontology/b.onto.entail", "import a\nclass X"),
-                ("specs/a.spec.entail", "import a\nreq A { the X shall go }"),
-                ("specs/b.spec.entail", "import a\nreq A { the X shall go }"),
+                (
+                    "specs/a.spec.entail",
+                    "import a\nreq A { the X shall go every 1 s }",
+                ),
+                (
+                    "specs/b.spec.entail",
+                    "import a\nreq A { the X shall go every 1 s }",
+                ),
             ],
         );
         let clash = "`X` is already defined as a class";
@@ -962,7 +1013,7 @@ pub(crate) mod tests {
                 ("p/ontology/devices.onto.entail", "class Device\naction go"),
                 (
                     "p/specs/s.spec.entail",
-                    "import devices\nreq A { the Device shall go }",
+                    "import devices\nreq A { the Device shall go every 1 s }",
                 ),
                 ("p/specs/x.onto.entail", ""),
                 ("p/ontology/hvac.fan.onto.entail", ""),

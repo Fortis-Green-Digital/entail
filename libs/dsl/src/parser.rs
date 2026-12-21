@@ -11,10 +11,11 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Action, Class, Definition, Diagnostic, Import, Related, Requirement, Span, Spec,
-    StateCondition, StateGroup, Term, Text, Trigger,
+    Action, Class, Definition, Diagnostic, Duration, Import, Related, Requirement, Response, Span,
+    Spec, StateCondition, StateGroup, Term, Text, Timing, TimingKind, Trigger,
 };
 use crate::lexer::{Keyword, Token};
+use crate::time::{self, UNITS};
 
 // What the parser expects at each name. A keyword found where one of these
 // is expected gets its own message, because a reserved word is a likely name.
@@ -54,9 +55,10 @@ const NAMES: [&str; 15] = [
 ];
 /// Stands for the four clause keywords, so a broken body does not list each.
 const CONDITION: &str = "a `where`, `while`, `when`, or `if` clause";
-/// Time qualifiers parse only to be reported, so no list of what was
-/// expected mentions them.
-const TIME_QUALIFIER: &str = "time qualifier";
+/// What may follow a response, such as `within 1 s`.
+const TIMING: &str = "timing";
+/// The number after a timing keyword, such as the `1` in `within 1 s`.
+const DURATION: &str = "duration";
 /// The label of tokens that parse only so a diagnostic can name a mistake,
 /// which a label must not suggest.
 const UNLISTED: &str = "unlisted";
@@ -154,11 +156,22 @@ struct Draft {
     id: Text,
     conditions: Vec<Condition>,
     system: Text,
-    action: Text,
-    object: Option<Text>,
-    /// The span of a time qualifier before the note.
-    time: Option<Span>,
+    /// The span of `not` after `shall`.
+    not: Option<Span>,
+    response: Response,
+    /// The timing before the note.
+    time: Option<RawTiming>,
     note: Option<Text>,
+    span: Span,
+}
+
+/// A timing as written: its keyword, then a number and a name if any,
+/// before [`timing`] checks which of them the keyword takes.
+#[derive(Clone)]
+struct RawTiming {
+    word: Keyword,
+    number: Option<Text>,
+    name: Option<Text>,
     span: Span,
 }
 
@@ -172,8 +185,8 @@ struct Condition {
 #[derive(Clone)]
 enum Clause {
     Where(Vec<Text>),
-    /// Each state, with the span of a time qualifier after it.
-    While(Vec<(StateCondition, Option<Span>)>),
+    /// Each state, with the timing after it.
+    While(Vec<(StateCondition, Option<RawTiming>)>),
     When(Text),
     /// The event, and whether `then` follows it.
     If(Text, bool),
@@ -199,7 +212,6 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
     let mut features = Vec::new();
     let mut states = Vec::new();
     let mut trigger = None;
-    let mut times: Vec<Span> = draft.time.into_iter().collect();
     // The clause furthest along the order so far: its keyword, place, and span.
     let mut latest: Option<(&str, u8, Span)> = None;
     for Condition { keyword, clause } in draft.conditions {
@@ -242,9 +254,11 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
         match clause {
             Clause::Where(names) => features = names,
             Clause::While(timed) => {
-                for (state, time) in timed {
+                for (mut state, time) in timed {
+                    if let Some(time) = time {
+                        state.held = held(time, diagnostics);
+                    }
                     states.push(state);
-                    times.extend(time);
                 }
             }
             Clause::When(event) => trigger = Some(Trigger::When(event)),
@@ -261,13 +275,9 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
             }
         }
     }
-    for span in times {
-        diagnostics.push(Diagnostic {
-            message: "time qualifiers are not supported yet".to_string(),
-            label: "put the timing in the quoted note for now".to_string(),
-            span,
-            related: Vec::new(),
-        });
+    let timing = draft.time.and_then(|time| timing(time, diagnostics));
+    if let Some(timing) = &timing {
+        fits(timing, draft.not.as_ref(), &draft.response, diagnostics);
     }
     if diagnostics.len() > reported {
         return None;
@@ -278,11 +288,185 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
         states,
         trigger,
         system: draft.system,
-        action: draft.action,
-        object: draft.object,
+        negated: draft.not.is_some(),
+        response: draft.response,
+        timing,
         note: draft.note,
         span: draft.span,
     })
+}
+
+/// A diagnostic at `span` with no related labels.
+fn problem(span: Span, message: String, label: String) -> Diagnostic {
+    Diagnostic {
+        message,
+        label,
+        span,
+        related: Vec::new(),
+    }
+}
+
+/// The duration a `while` state has held for, from `time`, which may only
+/// be `for` and a duration.
+fn held(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duration> {
+    if time.word != Keyword::For {
+        diagnostics.push(problem(
+            time.span,
+            "a state condition takes only `for` and a duration".to_string(),
+            "write `for` and a duration, such as `for 30 s`".to_string(),
+        ));
+        return None;
+    }
+    length(&time, diagnostics)
+}
+
+/// Checks that `time` has what its keyword takes, and nothing else.
+fn timing(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Timing> {
+    let kind = match time.word {
+        Keyword::Within => TimingKind::Within(length(&time, diagnostics)?),
+        Keyword::After => TimingKind::After(length(&time, diagnostics)?),
+        Keyword::For => TimingKind::For(length(&time, diagnostics)?),
+        Keyword::Every => TimingKind::Every(length(&time, diagnostics)?),
+        Keyword::Before => TimingKind::Before(event(&time, diagnostics)?),
+        Keyword::Until => TimingKind::Until(event(&time, diagnostics)?),
+        Keyword::Immediately => bare(&time, TimingKind::Immediately, diagnostics)?,
+        Keyword::Eventually => bare(&time, TimingKind::Eventually, diagnostics)?,
+        // The parser takes no other keyword here.
+        _ => bare(&time, TimingKind::Always, diagnostics)?,
+    };
+    Some(Timing {
+        kind,
+        span: time.span,
+    })
+}
+
+/// The duration after `time`'s keyword.
+fn length(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duration> {
+    let word = time.word.text();
+    let Some(number) = &time.number else {
+        diagnostics.push(problem(
+            time.span.clone(),
+            format!("`{word}` needs a duration, such as `{word} 1 s`"),
+            format!("write a whole number and then {UNITS}"),
+        ));
+        return None;
+    };
+    let Some(unit) = &time.name else {
+        diagnostics.push(problem(
+            number.span.clone(),
+            format!("`{word}` needs a unit after its number"),
+            format!("add {UNITS}"),
+        ));
+        return None;
+    };
+    let span = number.span.start..unit.span.end;
+    match time::nanos(&number.text, &unit.text) {
+        Ok(nanos) => Some(Duration { nanos, span }),
+        Err(found) => {
+            let at = if found == time::Problem::Unit {
+                unit.span.clone()
+            } else {
+                span
+            };
+            let (message, label) = found.describe(&unit.text);
+            diagnostics.push(problem(at, message, label));
+            None
+        }
+    }
+}
+
+/// The event after `time`'s keyword.
+fn event(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Text> {
+    let word = time.word.text();
+    match (&time.number, &time.name) {
+        (None, Some(event)) => Some(event.clone()),
+        (Some(_), _) => {
+            diagnostics.push(problem(
+                time.span.clone(),
+                format!("`{word}` takes an event, not a duration"),
+                format!("write an event, such as `{word} Reset`"),
+            ));
+            None
+        }
+        (None, None) => {
+            diagnostics.push(problem(
+                time.span.clone(),
+                format!("`{word}` needs an event"),
+                "add the event after it".to_string(),
+            ));
+            None
+        }
+    }
+}
+
+/// `kind`, if nothing follows `time`'s keyword.
+fn bare(
+    time: &RawTiming,
+    kind: TimingKind,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<TimingKind> {
+    let extra = time.number.as_ref().or(time.name.as_ref());
+    let Some(extra) = extra else {
+        return Some(kind);
+    };
+    diagnostics.push(problem(
+        extra.span.start..time.span.end,
+        format!("`{}` takes no duration or event", time.word.text()),
+        "remove this".to_string(),
+    ));
+    None
+}
+
+/// Flags `timing` if it does not fit the response: `shall not` already
+/// says when, an action happens at a moment, and a state holds.
+fn fits(
+    timing: &Timing,
+    not: Option<&Span>,
+    response: &Response,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let span = timing.span.clone();
+    if let Some(not) = not {
+        diagnostics.push(Diagnostic {
+            message: "`shall not` already says when: never".to_string(),
+            label: "remove this timing".to_string(),
+            span,
+            related: Vec::from([Related {
+                source: 0,
+                span: not.clone(),
+                label: "never happens".to_string(),
+            }]),
+        });
+        return;
+    }
+    let state_only = match timing.kind {
+        TimingKind::Always => Some("always"),
+        TimingKind::For(_) => Some("for"),
+        TimingKind::Until(_) => Some("until"),
+        _ => None,
+    };
+    match response {
+        Response::Action { .. } => {
+            if let Some(word) = state_only {
+                diagnostics.push(problem(
+                    span,
+                    format!("an action happens at a moment, so `{word}` does not fit it"),
+                    "use `within`, `after`, `before`, `every`, `immediately`, or `eventually`, \
+                     or `shall be` a state"
+                        .to_string(),
+                ));
+            }
+        }
+        Response::State(_) => {
+            if let TimingKind::Every(_) = timing.kind {
+                diagnostics.push(problem(
+                    span,
+                    "a state holds rather than repeats, so `every` does not fit it".to_string(),
+                    "use `always`, `for`, or `until`".to_string(),
+                ));
+            }
+        }
+    }
 }
 
 fn keyword<'src>(keyword: Keyword) -> Token<'src> {
@@ -335,36 +519,55 @@ where
     // The span of a keyword, for diagnostics that point at a clause.
     let at = |word| just(keyword(word)).map_with(|_, e| SimpleSpan::into_range(e.span()));
 
-    // A time qualifier, such as `within 1 s`. Time clauses wait for the Z3
-    // stage, which decides their syntax, so for now this only marks the
-    // slots where they will go: a time keyword, an optional number, and an
-    // optional unit, such as `within 1.5 s`. The lexer has no numbers yet,
-    // so digits arrive as invalid characters. Anything else, such as an
-    // object written after the qualifier, is reported where it is.
-    // `requirement` reports each qualifier.
-    let digits = any()
-        .filter(|token: &Token| match token {
-            Token::Invalid(text) => text.bytes().all(|b| b.is_ascii_digit()),
-            Token::Dot => true,
-            _ => false,
-        })
-        .labelled(TIME_QUALIFIER);
+    let number = select! { Token::Number(text) => text }.map_with(|text: &str, e| Text {
+        text: text.to_string(),
+        span: SimpleSpan::into_range(e.span()),
+    });
+    // A timing, such as `within 500 ms` or `until Reset`: a timing keyword,
+    // then an optional number and an optional name. `timing` checks which
+    // of them the keyword takes, so a mistake gets a message about the
+    // keyword rather than a list of tokens.
     let time = select! {
-        Token::Keyword(Keyword::Within | Keyword::Every | Keyword::After | Keyword::Before | Keyword::For) => ()
+        Token::Keyword(
+            word @ (Keyword::Within
+            | Keyword::Every
+            | Keyword::After
+            | Keyword::Before
+            | Keyword::For
+            | Keyword::Until
+            | Keyword::Immediately
+            | Keyword::Eventually
+            | Keyword::Always),
+        ) => word
     }
-    .then(digits.repeated())
-    .then(name.labelled(TIME_QUALIFIER).or_not())
-    .map_with(|_, e| SimpleSpan::into_range(e.span()))
-    .labelled(TIME_QUALIFIER);
+    .then(number.labelled(DURATION).or_not())
+    .then(name.labelled(UNLISTED).or_not())
+    .map_with(|((word, number), name), e| RawTiming {
+        word,
+        number,
+        name,
+        span: SimpleSpan::into_range(e.span()),
+    });
 
-    // `[the] Subject is Value`, with a slot for a time qualifier after it.
+    // `[the] Subject is Value`, with a slot for `for d` after it. No list
+    // of what was expected suggests it, because it rarely belongs.
     let state = just(keyword(Keyword::The))
         .or_not()
         .ignore_then(name.labelled(CLASS_NAME))
         .then_ignore(just(keyword(Keyword::Is)))
         .then(name.labelled(STATE_NAME))
-        .then(time.or_not())
-        .map(|((subject, value), time)| (StateCondition { subject, value }, time));
+        .then(time.labelled(UNLISTED).or_not())
+        .map(|((subject, value), time)| {
+            let held = None;
+            (
+                StateCondition {
+                    subject,
+                    value,
+                    held,
+                },
+                time,
+            )
+        });
     let and = just(keyword(Keyword::And));
     // Clauses parse in any order and number, so `requirement` can say what
     // is wrong with them rather than what token was expected.
@@ -401,14 +604,23 @@ where
             }),
     ))
     .labelled(CONDITION);
-    // `the System shall action Object?`, then slots for a time qualifier
-    // and a note.
+    // `the System shall not? action Object?`, or `be State` for the
+    // action, then a timing and a note. Labels list only the action name
+    // after `shall`, the form most requirements take.
     let response = just(keyword(Keyword::The))
         .ignore_then(name.labelled(SYSTEM_NAME))
         .then_ignore(just(keyword(Keyword::Shall)))
-        .then(name.labelled(ACTION_NAME))
-        .then(name.labelled(OBJECT_NAME).or_not())
-        .then(time.or_not())
+        .then(at(Keyword::Not).labelled(UNLISTED).or_not())
+        .then(choice((
+            just(keyword(Keyword::Be))
+                .labelled(UNLISTED)
+                .ignore_then(name.labelled(STATE_NAME))
+                .map(Response::State),
+            name.labelled(ACTION_NAME)
+                .then(name.labelled(OBJECT_NAME).or_not())
+                .map(|(action, object)| Response::Action { action, object }),
+        )))
+        .then(time.labelled(TIMING).or_not())
         .then(note.labelled("quoted note").or_not());
 
     let import = just(keyword(Keyword::Import))
@@ -440,15 +652,15 @@ where
         .ignore_then(name.labelled(REQUIREMENT_ID))
         .then(body)
         .map_with(|(id, body), e| {
-            let Some((conditions, ((((system, action), object), time), note))) = body else {
+            let Some((conditions, ((((system, not), response), time), note))) = body else {
                 return Some(Item::Broken("requirement"));
             };
             Some(Item::Requirement(Box::new(Draft {
                 id,
                 conditions,
                 system,
-                action,
-                object,
+                not,
+                response,
                 time,
                 note,
                 span: SimpleSpan::into_range(e.span()),
@@ -655,7 +867,7 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
             // `none_of` in recovery adds "something else", which tells an
             // author nothing.
             RichPattern::SomethingElse => {}
-            RichPattern::Label(label) if label == TIME_QUALIFIER || label == UNLISTED => {}
+            RichPattern::Label(label) if label == UNLISTED => {}
             // Every item keyword can follow an item, and listing all seven
             // would bury the rest.
             RichPattern::Token(token) if item_starts().contains(token) => item_start = true,
@@ -693,6 +905,14 @@ mod tests {
         req
     }
 
+    /// The action and object of `req`, which must respond with an action.
+    fn action(req: &Requirement) -> (&Text, Option<&Text>) {
+        let Response::Action { action, object } = &req.response else {
+            panic!("{:?}", req.response);
+        };
+        (action, object.as_ref())
+    }
+
     /// The text of `t`, after checking that its span holds that text.
     fn at<'a>(src: &str, t: &'a Text) -> &'a str {
         assert_eq!(&src[t.span.clone()], t.text, "{t:?}");
@@ -710,8 +930,10 @@ mod tests {
         let req = one(src);
         assert_eq!(at(src, &req.id), "THERM-001");
         assert_eq!(at(src, &req.system), "Thermostat");
-        assert_eq!(at(src, &req.action), "log");
-        assert_eq!(at(src, req.object.as_ref().unwrap()), "Reading");
+        let (name, object) = action(&req);
+        assert_eq!(at(src, name), "log");
+        assert_eq!(at(src, object.unwrap()), "Reading");
+        assert_eq!((req.negated, &req.timing), (false, &None));
         let note = req.note.unwrap();
         assert_eq!(note.text, "every second");
         assert_eq!(&src[note.span], "\"every second\"");
@@ -726,13 +948,14 @@ mod tests {
     #[test]
     fn the_object_and_the_note_are_optional() {
         let req = one("req A { the T shall shut-down }");
+        let (name, object) = action(&req);
         assert_eq!(
-            (req.action.text.as_str(), req.object, req.note),
-            ("shut-down", None, None)
+            (name.text.as_str(), object, &req.note),
+            ("shut-down", None, &None)
         );
         let src = "req A { the T shall shut-down \"now\" }";
         let req = one(src);
-        assert_eq!(req.object, None);
+        assert_eq!(action(&req).1, None);
         assert_eq!(req.note.unwrap().text, "now");
     }
 
@@ -865,8 +1088,8 @@ mod tests {
     #[test]
     fn a_misplaced_clause_still_gets_its_own_checks() {
         // Moving the clause must not reveal errors it already had.
-        let src = "req A { when E while Door is Open for 30 s the T shall x }";
-        assert_eq!(flagged(src, &broken(src)), ["while", "for 30 s"]);
+        let src = "req A { when E while Door is Open within 30 s the T shall x }";
+        assert_eq!(flagged(src, &broken(src)), ["while", "within 30 s"]);
         let src = "req A { when E if F the T shall x }";
         let diagnostics = broken(src);
         assert_eq!(flagged(src, &diagnostics), ["if", "F"]);
@@ -887,44 +1110,323 @@ mod tests {
         assert_eq!(diagnostics[0].label, "add `then` after this");
     }
 
-    #[test]
-    fn a_time_qualifier_is_reported_in_either_slot() {
-        let src = "req A { while Door is Open for 30 s and Light is On \
-                   the T shall log Reading within 1 s \"x\" }";
-        let diagnostics = broken(src);
-        assert_eq!(flagged(src, &diagnostics), ["for 30 s", "within 1 s"]);
-        for d in &diagnostics {
-            assert_eq!(d.message, "time qualifiers are not supported yet");
-            assert_eq!(d.label, "put the timing in the quoted note for now");
+    /// The timing of `src`'s one requirement, with the text at its span.
+    fn timed(src: &str) -> (TimingKind, &str) {
+        let timing = one(src).timing.unwrap();
+        (timing.kind, &src[timing.span])
+    }
+
+    /// A duration of `nanos` at the first `text` in `src`.
+    fn lasting(src: &str, text: &str, nanos: u64) -> Duration {
+        let start = src.find(text).unwrap();
+        Duration {
+            nanos,
+            span: start..start + text.len(),
         }
-        for word in ["every", "after", "before"] {
-            let src = format!("req A {{ the T shall shut-down {word} s }}");
-            assert_eq!(flagged(&src, &broken(&src)), [format!("{word} s")]);
-        }
-        // A time qualifier is not something to suggest.
-        let src = "req A { the T shall log Reading oops }";
-        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
-        let src = "req A { the T shall x within 1 s oops }";
-        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
     }
 
     #[test]
-    fn a_time_qualifier_takes_a_number_and_a_unit_and_nothing_else() {
-        for (src, at) in [
-            ("req A { the T shall x within 1.5 ms }", "within 1.5 ms"),
-            ("req A { the T shall x within 30 }", "within 30"),
-            ("req A { the T shall x within s \"y\" }", "within s"),
+    fn parses_each_timing_after_the_response() {
+        let src = "req A { when E the T shall log Reading within 1500 ms \"x\" }";
+        let within = TimingKind::Within(lasting(src, "1500 ms", 1_500_000_000));
+        assert_eq!(timed(src), (within, "within 1500 ms"));
+        let src = "req A { the T shall shut-down after 2 min }";
+        let after = TimingKind::After(lasting(src, "2 min", 120_000_000_000));
+        assert_eq!(timed(src), (after, "after 2 min"));
+        let src = "req A { the T shall log Reading every 10 ms }";
+        let every = TimingKind::Every(lasting(src, "10 ms", 10_000_000));
+        assert_eq!(timed(src), (every, "every 10 ms"));
+        let src = "req A { when E the T shall be Off for 1 h }";
+        let held = TimingKind::For(lasting(src, "1 h", 3_600_000_000_000));
+        assert_eq!(timed(src), (held, "for 1 h"));
+        for (src, word) in [
+            ("req A { the T shall shut-down before Reset }", "before"),
+            ("req A { when E the T shall be Off until Reset }", "until"),
         ] {
-            assert_eq!(flagged(src, &broken(src)), [at], "{src}");
+            let start = src.find("Reset").unwrap();
+            let reset = Text {
+                text: "Reset".into(),
+                span: start..start + 5,
+            };
+            let kind = match word {
+                "before" => TimingKind::Before(reset),
+                _ => TimingKind::Until(reset),
+            };
+            assert_eq!(timed(src), (kind, &*format!("{word} Reset")), "{src}");
         }
-        // What follows the qualifier is reported, not swallowed. The
-        // requirement is broken, so the qualifier itself is not reported.
+        for (src, kind, word) in [
+            (
+                "req A { when E the T shall x immediately }",
+                TimingKind::Immediately,
+                "immediately",
+            ),
+            (
+                "req A { when E the T shall x eventually }",
+                TimingKind::Eventually,
+                "eventually",
+            ),
+            (
+                "req A { the T shall be On always }",
+                TimingKind::Always,
+                "always",
+            ),
+        ] {
+            assert_eq!(timed(src), (kind, word), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_response_may_be_a_state_and_either_may_be_negated() {
+        let src = "req A { when E the T shall be Off }";
+        let req = one(src);
+        let Response::State(value) = &req.response else {
+            panic!("{:?}", req.response);
+        };
+        assert_eq!((at(src, value), req.negated), ("Off", false));
+        let src = "req A { the T shall not be Open \"ever\" }";
+        let req = one(src);
+        assert!(req.negated);
+        assert!(matches!(&req.response, Response::State(v) if v.text == "Open"));
+        let src = "req A { while T is Off the T shall not heat }";
+        let req = one(src);
+        assert!(req.negated);
+        assert_eq!(at(src, action(&req).0), "heat");
+    }
+
+    #[test]
+    fn a_while_state_may_say_how_long_it_has_held() {
+        let src =
+            "req A { while Door is Open for 30 min and Light is On the T shall x within 1 s }";
+        let req = one(src);
+        let held: Vec<_> = req.states.iter().map(|s| s.held.clone()).collect();
+        assert_eq!(
+            held,
+            [Some(lasting(src, "30 min", 1_800_000_000_000)), None]
+        );
+    }
+
+    #[test]
+    fn a_timing_takes_what_its_keyword_needs_and_nothing_else() {
+        let units = "`ms`, `s`, `min`, or `h`";
+        for (src, at, message, label) in [
+            (
+                "req A { the T shall x within Reset }",
+                "within Reset",
+                "`within` needs a duration, such as `within 1 s`",
+                format!("write a whole number and then {units}"),
+            ),
+            (
+                "req A { the T shall x every }",
+                "every",
+                "`every` needs a duration, such as `every 1 s`",
+                format!("write a whole number and then {units}"),
+            ),
+            (
+                "req A { the T shall x after 30 \"y\" }",
+                "30",
+                "`after` needs a unit after its number",
+                format!("add {units}"),
+            ),
+            (
+                "req A { the T shall x within 1 sec }",
+                "sec",
+                "`sec` is not a unit of time",
+                format!("expected {units}"),
+            ),
+            (
+                "req A { the T shall x within 0 s }",
+                "0 s",
+                "a duration must be longer than zero",
+                "write a length above zero".to_string(),
+            ),
+            (
+                "req A { the T shall x within 1.5 s }",
+                "1.5 s",
+                "a duration is a whole number",
+                "use a smaller unit, such as `500 ms` for half a second".to_string(),
+            ),
+            (
+                "req A { the T shall x before 3 s }",
+                "before 3 s",
+                "`before` takes an event, not a duration",
+                "write an event, such as `before Reset`".to_string(),
+            ),
+            (
+                "req A { the T shall be On until 3 }",
+                "until 3",
+                "`until` takes an event, not a duration",
+                "write an event, such as `until Reset`".to_string(),
+            ),
+            (
+                "req A { the T shall x before }",
+                "before",
+                "`before` needs an event",
+                "add the event after it".to_string(),
+            ),
+            (
+                "req A { the T shall log immediately Reading }",
+                "Reading",
+                "`immediately` takes no duration or event",
+                "remove this".to_string(),
+            ),
+            (
+                "req A { the T shall x eventually 5 s }",
+                "5 s",
+                "`eventually` takes no duration or event",
+                "remove this".to_string(),
+            ),
+            (
+                "req A { the T shall be On always E }",
+                "E",
+                "`always` takes no duration or event",
+                "remove this".to_string(),
+            ),
+        ] {
+            let diagnostics = broken(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            assert_eq!(diagnostics[0].message, message, "{src}");
+            assert_eq!(diagnostics[0].label, label, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_timing_must_fit_its_response() {
+        let moment = "use `within`, `after`, `before`, `every`, `immediately`, or `eventually`, \
+                      or `shall be` a state";
+        for (src, at, message, label) in [
+            (
+                "req A { when E the T shall log Reading always }",
+                "always",
+                "an action happens at a moment, so `always` does not fit it",
+                moment,
+            ),
+            (
+                "req A { when E the T shall x for 2 s }",
+                "for 2 s",
+                "an action happens at a moment, so `for` does not fit it",
+                moment,
+            ),
+            (
+                "req A { when E the T shall x until F }",
+                "until F",
+                "an action happens at a moment, so `until` does not fit it",
+                moment,
+            ),
+            (
+                "req A { the T shall be On every 1 s }",
+                "every 1 s",
+                "a state holds rather than repeats, so `every` does not fit it",
+                "use `always`, `for`, or `until`",
+            ),
+            (
+                "req A { when E the T shall not x within 1 s }",
+                "within 1 s",
+                "`shall not` already says when: never",
+                "remove this timing",
+            ),
+            (
+                "req A { the T shall not be On always }",
+                "always",
+                "`shall not` already says when: never",
+                "remove this timing",
+            ),
+        ] {
+            let diagnostics = broken(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            assert_eq!(diagnostics[0].message, message, "{src}");
+            assert_eq!(diagnostics[0].label, label, "{src}");
+        }
+        let src = "req A { the T shall not x within 1 s }";
+        let related = &broken(src)[0].related;
+        assert_eq!(related[0].span.start, src.find("not").unwrap());
+        assert_eq!(related[0].label, "never happens");
+        // Every other pairing fits.
+        for timing in [
+            "within 1 s",
+            "after 1 s",
+            "before E",
+            "immediately",
+            "eventually",
+        ] {
+            for response in ["x", "be On"] {
+                one(&format!("req A {{ the T shall {response} {timing} }}"));
+            }
+        }
+        for timing in ["for 1 s", "until E", "always"] {
+            one(&format!("req A {{ the T shall be On {timing} }}"));
+        }
+        one("req A { the T shall x every 1 s }");
+    }
+
+    #[test]
+    fn a_while_state_takes_only_for_and_a_duration() {
+        for (src, at) in [
+            (
+                "req A { while D is O within 1 s the T shall x }",
+                "within 1 s",
+            ),
+            ("req A { while D is O until E the T shall x }", "until E"),
+            (
+                "req A { while D is O always and D is P the T shall x }",
+                "always",
+            ),
+        ] {
+            let diagnostics = broken(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            let d = &diagnostics[0];
+            assert_eq!(
+                d.message,
+                "a state condition takes only `for` and a duration"
+            );
+            assert_eq!(d.label, "write `for` and a duration, such as `for 30 s`");
+        }
+        let src = "req A { while D is O for 0 ms the T shall x }";
+        let diagnostics = broken(src);
+        assert_eq!(flagged(src, &diagnostics), ["0 ms"]);
+        assert_eq!(
+            diagnostics[0].message,
+            "a duration must be longer than zero"
+        );
+    }
+
+    #[test]
+    fn what_follows_a_timing_is_reported_where_it_is() {
+        // A timing is something to suggest after a response, but not after
+        // a state, where only `for` belongs.
+        let src = "req A { the T shall log Reading oops }";
+        assert_eq!(
+            broken(src)[0].label,
+            "expected timing or quoted note or `}`"
+        );
+        let src = "req A { while D is O oops the T shall x }";
+        assert_eq!(
+            broken(src)[0].label,
+            "expected `and` or a `where`, `while`, `when`, or `if` clause or `the`"
+        );
+        let src = "req A { the T shall x within 1 s oops }";
+        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
+        // A malformed number after a timing keyword asks for a duration.
+        for (src, at) in [
+            ("req A { the T shall x within -1 s }", "-"),
+            ("req A { the T shall x within .5 s }", "."),
+        ] {
+            let d = &broken(src)[0];
+            assert_eq!(&src[d.span.clone()], at, "{src}");
+            assert_eq!(d.label, "expected duration or quoted note or `}`", "{src}");
+        }
+        let src = "req A { while D is O for -3 s the T shall x }";
+        assert!(
+            broken(src)[0]
+                .label
+                .starts_with("expected duration or `and`")
+        );
         for (src, at) in [
             ("req A { the T shall log within 1 s Reading }", "Reading"),
             ("req A { the T shall x within 1 s % }", "%"),
             ("req A { the T shall x within 1 s -2 }", "-"),
             ("req A { the T shall x within 1 s \"y }", "\"y }"),
             ("req A { the T shall x within 1 s { }", "{"),
+            ("req A { the T shall x within 1 s 2 s }", "2"),
         ] {
             assert_eq!(flagged(src, &broken(src)), [at], "{src}");
         }
@@ -1169,10 +1671,11 @@ mod tests {
             ),
             ("req A { the when shall x }", "when", "expected system name"),
             ("req A { the T shall or }", "or", "expected action name"),
+            ("req A { the T shall be or }", "or", "expected state name"),
             (
                 "req A { the T shall log the }",
                 "the",
-                "expected object name or quoted note or `}`",
+                "expected object name or timing or quoted note or `}`",
             ),
             ("import of", "of", "expected module name"),
         ] {

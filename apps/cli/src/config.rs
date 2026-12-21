@@ -1,5 +1,6 @@
 //! A project's `entail.toml`: finding it and reading it.
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use entail_dsl::{Diagnostic, Related};
@@ -15,6 +16,8 @@ pub struct Project {
     pub specs: Vec<PathBuf>,
     /// Folders that hold ontology files. Module names are paths under them.
     pub ontology: Vec<PathBuf>,
+    /// The length of one tick in nanoseconds, if the project sets one.
+    pub tick: Option<NonZeroU64>,
 }
 
 /// The `entail.toml` in `dir` or the nearest of its parents, as cargo finds
@@ -35,6 +38,9 @@ struct Config {
     /// `[paths]`, which may be left out.
     #[serde(default)]
     paths: Paths,
+    /// `[time]`, which may be left out.
+    #[serde(default)]
+    time: Time,
 }
 
 /// The `[project]` table.
@@ -53,6 +59,15 @@ struct Paths {
     specs: Option<Vec<Spanned<String>>>,
     /// Ontology roots; `["ontology"]` by default.
     ontology: Option<Vec<Spanned<String>>>,
+}
+
+/// The `[time]` table.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Time {
+    /// The length of one tick, such as `"100 ms"`. Every duration in the
+    /// project must be a whole number of ticks.
+    tick: Option<Spanned<String>>,
 }
 
 /// Reads `text`, the `entail.toml` in `dir`, with roots relative to `dir`.
@@ -100,8 +115,23 @@ pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
     }
     let specs = roots(dir, config.paths.specs, "specs", false, &mut problems);
     let ontology = roots(dir, config.paths.ontology, "ontology", true, &mut problems);
+    // A duration is never zero, so every one read is a tick.
+    let tick = config
+        .time
+        .tick
+        .and_then(|tick| match entail_dsl::duration(tick.get_ref()) {
+            Ok(nanos) => NonZeroU64::new(nanos),
+            Err((message, label)) => {
+                problems.push(missing(&message, label, tick.span()));
+                None
+            }
+        });
     if problems.is_empty() {
-        Ok(Project { specs, ontology })
+        Ok(Project {
+            specs,
+            ontology,
+            tick,
+        })
     } else {
         Err(problems)
     }
@@ -380,7 +410,7 @@ mod tests {
             (
                 format!("{base}[path]\n"),
                 "entail has no setting `path`",
-                "expected `project` or `paths`",
+                "expected one of `project`, `paths`, `time`",
                 "path",
             ),
             (
@@ -445,6 +475,58 @@ mod tests {
             "{message:?}"
         );
         assert_eq!(label, "here");
+    }
+
+    #[test]
+    fn reads_the_tick_as_a_duration() {
+        let dir = tree("config-tick", &[]);
+        let base = "[project]\nbase_iri = \"x:#\"\n";
+        let tick = |text: &str| {
+            parse(&dir, text)
+                .map(|p| p.tick)
+                .map_err(|d| d[0].message.clone())
+        };
+        assert_eq!(tick(base), Ok(None));
+        let with = |value: &str| format!("{base}[time]\ntick = \"{value}\"\n");
+        assert_eq!(tick(&with("100 ms")), Ok(NonZeroU64::new(100_000_000)));
+        assert_eq!(tick(&with("15s")), Ok(NonZeroU64::new(15_000_000_000)));
+        for (value, message, label) in [
+            (
+                "fast",
+                "expected a duration, such as `100 ms`",
+                "write a whole number and then `ms`, `s`, `min`, or `h`",
+            ),
+            (
+                "0.5 s",
+                "a duration is a whole number",
+                "use a smaller unit, such as `500 ms` for half a second",
+            ),
+            (
+                "0 s",
+                "a duration must be longer than zero",
+                "write a length above zero",
+            ),
+            (
+                "1 sec",
+                "`sec` is not a unit of time",
+                "expected `ms`, `s`, `min`, or `h`",
+            ),
+        ] {
+            let text = with(value);
+            let quoted = format!("\"{value}\"");
+            assert_eq!(
+                problems(&dir, &text),
+                [(message.to_string(), label.to_string(), quoted.as_str())],
+                "{value}"
+            );
+        }
+        let text = format!("{base}[time]\ntick = 100\n");
+        assert_eq!(
+            problems(&dir, &text)[0].0,
+            "expected a string here, not an integer"
+        );
+        let text = format!("{base}[time]\nticks = \"1 s\"\n");
+        assert_eq!(problems(&dir, &text)[0].0, "entail has no setting `ticks`");
     }
 
     #[test]

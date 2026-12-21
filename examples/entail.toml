@@ -6,3 +6,7 @@ base_iri = "https://example.com/thermostat#"
 [paths]
 specs = ["specs"]
 ontology = ["ontology"]
+
+# Every duration in the specs must be a whole number of ticks.
+[time]
+tick = "100 ms"

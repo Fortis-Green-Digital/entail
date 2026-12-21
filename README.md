@@ -1,6 +1,6 @@
 # entail
 
-entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous). Later stages will turn the DSL into an RDF/OWL ontology, verify it with Z3, and generate types. Today the `entail check` command parses a project's spec and ontology files and reports every problem it finds.
+entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous) and adds timings from NASA's FRET, such as `within 1 s`, `every 10 s`, and `until Reset`. Later stages will turn the DSL into an RDF/OWL ontology, verify it with Z3, and generate types. Today the `entail check` command parses a project's spec and ontology files and reports every problem it finds.
 
 ```text
 // examples/ontology/thermostat.onto.entail
@@ -11,10 +11,12 @@ action log(Reading)
 
 // examples/specs/thermostat.spec.entail
 import thermostat
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "within 1 s" }
+req THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s }
 ```
 
-A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one.
+A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern and timing.
+
+A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. A timing after it says when: `immediately`, `eventually`, `within d`, `after d`, `before Event`, and, for actions, `every d`, or, for states, `always`, `for d`, and `until Event`. `shall not` means never. A `while` state can say how long it has held: `while Thermostat is Heating for 30 min`. A duration is a whole number and `ms`, `s`, `min`, or `h`, such as `500 ms`; set `[time] tick = "100 ms"` in `entail.toml` and every duration must be a whole number of ticks.
 
 For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
 

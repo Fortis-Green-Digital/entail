@@ -9,8 +9,9 @@
 //! References, in definitions and requirements: each name must be defined,
 //! be the kind of term its place needs, and be defined in the file itself
 //! or in a module it imports directly. A `while` value must be a state of
-//! its subject or of a class above it, and an action's object must be
-//! given exactly when the action takes one, and be that class or a subclass.
+//! its subject or of a class above it, as must a `shall be` value of its
+//! system, and an action's object must be given exactly when the action
+//! takes one, and be that class or a subclass.
 //!
 //! Every walk is iterative and every table is linear in the number of
 //! definitions and references, because a long subclass chain is the easiest
@@ -25,8 +26,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Action, Class, Definition, Diagnostic, Related, Requirement, StateCondition, StateGroup, Text,
-    Trigger,
+    Action, Class, Definition, Diagnostic, Related, Requirement, Response, StateGroup, Text,
+    TimingKind, Trigger,
 };
 
 /// One source as these checks see it, at the same index as the source.
@@ -209,11 +210,25 @@ struct Names<'a> {
 
 /// What [`Names::walk`] and [`Names::subclass`] check after the references.
 struct Queries<'a> {
-    /// Each `while` condition whose subject is a class: the class's index
-    /// in the forest, the file, and the condition.
-    states: Vec<(usize, usize, &'a StateCondition)>,
+    /// Each state named of a class, by a `while` condition or a `shall
+    /// be` response.
+    states: Vec<StateQuery<'a>>,
     /// Each object that must be a given class or a subclass.
     objects: Vec<ObjectQuery<'a>>,
+}
+
+/// A state value named of a class, which must be a state of that class or
+/// of one above it.
+#[derive(Clone, Copy)]
+struct StateQuery<'a> {
+    /// The class's index in the forest.
+    class: usize,
+    file: usize,
+    subject: &'a Text,
+    /// What the subject is to the requirement: "subject" in a `while`
+    /// condition, "system" in a `shall be` response.
+    role: &'static str,
+    value: &'a Text,
 }
 
 /// A requirement's object, which must be the class its action takes or a
@@ -352,25 +367,47 @@ impl<'a> Names<'a> {
         }
         for condition in &requirement.states {
             let label = "a state's subject must be a class";
-            if let Some(class) = self.class(file, &condition.subject, label, forest) {
-                queries.states.push((class, file, condition));
+            let subject = &condition.subject;
+            if let Some(class) = self.class(file, subject, label, forest) {
+                let value = &condition.value;
+                queries.states.push(StateQuery {
+                    class,
+                    file,
+                    subject,
+                    role: "subject",
+                    value,
+                });
             }
         }
         if let Some(Trigger::When(event) | Trigger::If(event)) = &requirement.trigger {
             self.resolve(file, event, "event", "expected an event");
         }
-        self.class(
-            file,
-            &requirement.system,
-            "the system must be a class",
-            forest,
-        );
-        let action = &requirement.action;
+        let system = &requirement.system;
+        let class = self.class(file, system, "the system must be a class", forest);
+        let timing = requirement.timing.as_ref().map(|t| &t.kind);
+        if let Some(TimingKind::Before(event) | TimingKind::Until(event)) = timing {
+            self.resolve(file, event, "event", "expected an event");
+        }
+        let (action, object) = match &requirement.response {
+            Response::Action { action, object } => (action, object),
+            Response::State(value) => {
+                if let Some(class) = class {
+                    queries.states.push(StateQuery {
+                        class,
+                        file,
+                        subject: system,
+                        role: "system",
+                        value,
+                    });
+                }
+                return;
+            }
+        };
         let takes = match self.resolve(file, action, "action", "expected an action") {
             Some((source, Definition::Action(definition))) => Some((source, definition)),
             _ => None,
         };
-        match (takes, &requirement.object) {
+        match (takes, object) {
             (
                 Some((
                     source,
@@ -464,7 +501,7 @@ impl<'a> Names<'a> {
         forest: &Forest,
         firsts: &[Placed<'a>],
         repeats: &[(usize, &'a StateGroup)],
-        states: &[(usize, usize, &'a StateCondition)],
+        states: &[StateQuery<'a>],
     ) -> (Vec<usize>, Vec<usize>) {
         let n = forest.classes.len();
         let mut children = vec![Vec::new(); n];
@@ -490,9 +527,9 @@ impl<'a> Names<'a> {
                 owned[owner].push((source, group, checked));
             }
         }
-        let mut asked: Vec<Vec<(usize, &StateCondition)>> = vec![Vec::new(); n];
-        for &(class, file, condition) in states {
-            asked[class].push((file, condition));
+        let mut asked: Vec<Vec<StateQuery>> = vec![Vec::new(); n];
+        for &query in states {
+            asked[query.class].push(query);
         }
         let mut scope = Scope {
             groups: BTreeMap::new(),
@@ -518,8 +555,8 @@ impl<'a> Names<'a> {
                     entered += 1;
                     let before = scope.added.len();
                     self.found.extend(scope.enter(&owned[class]));
-                    for &(file, condition) in &asked[class] {
-                        self.state(file, condition, &scope, forest, class);
+                    for query in &asked[class] {
+                        self.state(query, &scope, forest);
                     }
                     stack.push((class, children[class].iter(), before));
                 }
@@ -540,17 +577,16 @@ impl<'a> Names<'a> {
         (enter, leave)
     }
 
-    /// Flags `condition`, in `file`, unless its value is in `scope`, which
-    /// holds the states of its subject, `class`, and the classes above.
-    fn state(
-        &mut self,
-        file: usize,
-        condition: &StateCondition,
-        scope: &Scope,
-        forest: &Forest,
-        class: usize,
-    ) {
-        let value = &condition.value;
+    /// Flags `query`'s value unless it is in `scope`, which holds the
+    /// states of its class and the classes above.
+    fn state(&mut self, query: &StateQuery, scope: &Scope, forest: &Forest) {
+        let StateQuery {
+            class,
+            file,
+            subject,
+            role,
+            value,
+        } = *query;
         if let Some(&(source, defined)) = scope.values.get(value.text.as_str()) {
             self.imported(file, value, source, defined);
             return;
@@ -559,19 +595,13 @@ impl<'a> Names<'a> {
         if self.files[file].incomplete {
             return;
         }
-        let message = format!(
-            "`{}` is not a state of `{}`",
-            value.text, condition.subject.text
-        );
-        let label = "expected a state of the subject or of a class above it";
+        let message = format!("`{}` is not a state of `{}`", value.text, subject.text);
+        let label = format!("expected a state of the {role} or of a class above it");
         let (source, subject) = forest.classes[class];
-        let defined_here = vec![related(
-            source,
-            &subject.name,
-            "the subject is defined here",
-        )];
+        let here = format!("the {role} is defined here");
+        let defined_here = vec![related(source, &subject.name, &here)];
         self.found
-            .push((file, at(value, message, label, defined_here)));
+            .push((file, at(value, message, &label, defined_here)));
     }
 }
 
@@ -1168,10 +1198,10 @@ mod tests {
 
     #[test]
     fn every_ears_pattern_with_good_terms_has_no_problems() {
-        let reqs = "req A { the Thermostat shall log Reading }\n\
+        let reqs = "req A { the Thermostat shall log Reading every 1 s }\n\
                     req B { when Arrives the Probe shall log Fast \"note\" }\n\
                     req C { while the Probe is Hot and Probe is Heating and Probe is Faulted \
-                            the Device shall shut-down }\n\
+                            the Device shall shut-down every 1 s }\n\
                     req D { if Arrives then the Thermostat shall shut-down }\n\
                     req E { where Display while Device is Healthy when Arrives \
                             the Thermostat shall log Reading }";
@@ -1183,7 +1213,7 @@ mod tests {
         let reqs = "req A { where Device while Mode is Idle when Display \
                             the Arrives shall Reading Error }\n\
                     req B { if Thermostat then the Ghost shall log Display }\n\
-                    req C { the Thermostat shall Nothing Error }";
+                    req C { the Thermostat shall Nothing Error every 1 s }";
         assert_eq!(
             terms(reqs),
             [
@@ -1199,7 +1229,7 @@ mod tests {
             ]
         );
         // The action is wrong, so its object is only checked as a class.
-        let src = format!("{TERMS}req A {{ the Device shall Reading Error }}");
+        let src = format!("{TERMS}req A {{ the Device shall Reading Error every 1 s }}");
         let diagnostics = checked(&src);
         assert_eq!(diagnostics[0].label, "expected an action");
         assert_eq!(&src[diagnostics[0].related[0].span.clone()], "Reading");
@@ -1209,6 +1239,45 @@ mod tests {
             src.find("Reading").unwrap()
         );
         assert_eq!(diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn a_state_response_is_its_systems_and_a_timing_names_an_event() {
+        let reqs = "req A { when Arrives the Probe shall be Faulted within 1 s }\n\
+                    req B { the Probe shall be Hot until Arrives }\n\
+                    req C { the Device shall be Heating }\n\
+                    req D { when Arrives the Thermostat shall be Hot before Reading }\n\
+                    req E { the Thermostat shall log Reading before Ghost }\n\
+                    req F { the Thermostat shall not be Idle }\n\
+                    req G { the Thermostat shall be Idle until Display }\n\
+                    req H { the Arrives shall be Idle }";
+        assert_eq!(
+            terms(reqs),
+            [
+                pair("`Heating` is not a state of `Device`", "Heating"),
+                pair("`Hot` is not a state of `Thermostat`", "Hot"),
+                pair("`Reading` is a class, not an event", "Reading"),
+                pair("`Ghost` is not defined", "Ghost"),
+                pair("`Display` is a feature, not an event", "Display"),
+                pair("`Arrives` is an event, not a class", "Arrives"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shall_be_value_is_checked_against_the_system() {
+        let src = format!("{TERMS}req A {{ the Device shall be Heating }}");
+        assert_eq!(
+            shown(&src, &checked(&src)),
+            [
+                line(
+                    "`Heating` is not a state of `Device`",
+                    "Heating",
+                    "expected a state of the system or of a class above it"
+                ),
+                line("", "Device", "the system is defined here"),
+            ]
+        );
     }
 
     #[test]
@@ -1239,8 +1308,8 @@ mod tests {
     #[test]
     fn an_object_is_given_exactly_when_the_action_takes_one() {
         let src = format!(
-            "{TERMS}req A {{ the Device shall shut-down Reading }}\n\
-             req B {{ the Device shall log }}"
+            "{TERMS}req A {{ the Device shall shut-down Reading every 1 s }}\n\
+             req B {{ the Device shall log every 1 s }}"
         );
         assert_eq!(
             shown(&src, &checked(&src)),
@@ -1274,8 +1343,8 @@ mod tests {
     fn an_object_is_the_class_the_action_takes_or_below_it() {
         // `Reading` itself and `Fast` below it are fine. `Error` is entered
         // just after `Fast`'s walk ends, and `Device` just before.
-        let reqs = "req A { the Device shall log Reading }\nreq B { the Device shall log Fast }\n\
-                    req C { the Device shall log Error }\nreq D { the Device shall log Probe }";
+        let reqs = "req A { the Device shall log Reading every 1 s }\nreq B { the Device shall log Fast every 1 s }\n\
+                    req C { the Device shall log Error every 1 s }\nreq D { the Device shall log Probe every 1 s }";
         let src = format!("{TERMS}{reqs}");
         let diagnostics = checked(&src);
         assert_eq!(
@@ -1300,7 +1369,7 @@ mod tests {
             src.find("Reading)").unwrap()
         );
         // A superclass of the class taken is not one.
-        let src = "class R\nclass S : R\naction go(S)\nreq A { the R shall go R }";
+        let src = "class R\nclass S : R\naction go(S)\nreq A { the R shall go R every 1 s }";
         assert_eq!(
             checked(src)[0].message,
             "`R` is not the class `go` takes, or a subclass of it"
@@ -1312,8 +1381,8 @@ mod tests {
         // The cycle is flagged, and nothing about objects or states.
         let src = "class A : B\nclass B : A\nclass C : A\nclass R\nstate M of R = On\n\
                    action take-a(A)\naction take-r(R)\n\
-                   req X { the R shall take-a R }\nreq Y { the R shall take-r C }\n\
-                   req Z { while C is On the R shall take-r R }";
+                   req X { the R shall take-a R every 1 s }\nreq Y { the R shall take-r C every 1 s }\n\
+                   req Z { while C is On the R shall take-r R every 1 s }";
         let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
         assert_eq!(messages, ["`A` is a subclass of itself"]);
     }
@@ -1322,7 +1391,7 @@ mod tests {
     fn a_state_is_its_subjects_or_a_superclasss() {
         let src = format!(
             "{TERMS}req A {{ while Device is Idle and Thermostat is Hot and Reading is Idle \
-             the Device shall shut-down }}"
+             the Device shall shut-down every 1 s }}"
         );
         let diagnostics = checked(&src);
         let label = "expected a state of the subject or of a class above it";
@@ -1432,7 +1501,7 @@ mod tests {
         );
         for i in 0..n {
             src.push_str(&format!(
-                "req R{i} {{ while C is B the C shall go R }}\nreq Q{i} {{ the R shall go }}\n"
+                "req R{i} {{ while C is B the C shall go R every 1 s }}\nreq Q{i} {{ the R shall go every 1 s }}\n"
             ));
         }
         let diagnostics = checked(&src);
@@ -1470,8 +1539,8 @@ mod tests {
         // Each group is flagged once, and a `while` still finds its values.
         let src = "class Top\nstate Mode of Top = Idle\nclass Sub : Top\n\
                    state Mode of Sub = Fresh\nstate Lamp of Top = Lit\nstate Lamp of Top = Dim\n\
-                   action go\nreq A { while Sub is Fresh and Top is Dim the Sub shall go }\n\
-                   req B { while Top is Fresh the Top shall go }";
+                   action go\nreq A { while Sub is Fresh and Top is Dim the Sub shall go every 1 s }\n\
+                   req B { while Top is Fresh the Top shall go every 1 s }";
         let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
         assert_eq!(
             messages,
@@ -1530,8 +1599,7 @@ mod tests {
                 .all(|d| d.related[0].label == "defined here")
         );
         // A name that is a class as well as a value is the class.
-        let src =
-            "class Idle\nclass T\nstate M of T = Idle\naction go\nreq A { the Idle shall go }";
+        let src = "class Idle\nclass T\nstate M of T = Idle\naction go\nreq A { the Idle shall go every 1 s }";
         assert_eq!(checked(src), []);
     }
 }

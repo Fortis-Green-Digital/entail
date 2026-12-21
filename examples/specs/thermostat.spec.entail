@@ -1,29 +1,46 @@
 // A valid spec: `entail check` in examples/ exits 0. Each requirement shows
-// one EARS pattern. A file names only terms from the modules it imports
-// itself, so it imports `devices` for the `Healthy` state that every
-// `Device`, a `Thermostat` included, has.
+// one EARS pattern or one timing. A file names only terms from the modules
+// it imports itself, so it imports `devices` for the `Healthy` state that
+// every `Device`, a `Thermostat` included, has.
 import devices
 import thermostat
 
-// Ubiquitous
-req THERM-001 { the Thermostat shall log Reading }
+// Ubiquitous. An action that nothing triggers says how often it happens.
+req THERM-001 { the Thermostat shall log Reading every 10 s }
 
-// Event-driven, with an unchecked note
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "within 1 s" }
+// Event-driven, with a deadline and an unchecked note
+req THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s "to the audit log" }
 
 // State-driven
-req THERM-003 { while the Thermostat is Heating the Thermostat shall log Reading }
+req THERM-003 { while the Thermostat is Heating the Thermostat shall log Reading every 1 s }
 
-// Unwanted behaviour
+// Unwanted behaviour. With no timing, a triggered action happens eventually.
 req THERM-004 { if SensorFault then the Thermostat shall shut-down }
 
-// Optional feature
-req THERM-005 { where Display the Thermostat shall show Error }
+// Optional feature. `show` takes any `Message`, so a `Reading` fits.
+req THERM-005 { where Display the Thermostat shall show Reading every 1 s }
 
 // Complex: conditions go in the order `where`, `while`, then `when` or `if`
 req THERM-006 {
   where Display
   while Thermostat is Heating and Thermostat is Healthy
   when SensorFault
-  the Thermostat shall show Error
+  the Thermostat shall show Error within 500 ms
 }
+
+// A state response, which holds until an event
+req THERM-007 { when SensorFault the Thermostat shall be Off until Reset }
+
+// A state that has held for a while
+req THERM-008 { while Thermostat is Heating for 30 min the Thermostat shall show Error within 1 s }
+
+// Never
+req THERM-009 { while Thermostat is Off the Thermostat shall not heat }
+
+// The other timings
+req THERM-010 { when Reset the Thermostat shall show Reading immediately }
+req THERM-011 { when Reset the Thermostat shall log Reading eventually }
+req THERM-012 { when SensorFault the Thermostat shall shut-down after 2 s }
+req THERM-013 { when SensorFault the Thermostat shall show Error before Reset }
+req THERM-014 { when Reset the Thermostat shall be Idle for 5 s }
+req THERM-015 { while Thermostat is Off the Thermostat shall be Idle always }

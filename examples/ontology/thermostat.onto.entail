@@ -2,13 +2,16 @@
 import devices
 
 class Thermostat : Device "Wall-mounted controller"
-class Reading
-class Error
+class Message
+class Reading : Message
+class Error : Message
 state Mode of Thermostat = Idle | Heating
 state Power of Thermostat = On | Off
 event ReadingArrives
 event SensorFault
+event Reset
 feature Display
 action log(Reading)
-action show(Error)
+action show(Message)
+action heat
 action shut-down
