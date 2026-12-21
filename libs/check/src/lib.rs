@@ -80,8 +80,12 @@ pub fn check_project(sources: &[Source]) -> Vec<Vec<Diagnostic>> {
 fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
     let mut specs = Vec::new();
     let mut diagnostics = Vec::new();
-    for source in sources {
-        let (spec, found) = entail_dsl::parse(source.text);
+    for (i, source) in sources.iter().enumerate() {
+        let (spec, mut found) = entail_dsl::parse(source.text);
+        // The parser sees one file, so its related labels say source 0.
+        for related in found.iter_mut().flat_map(|d| &mut d.related) {
+            related.source = i;
+        }
         specs.push(spec);
         diagnostics.push(found);
     }
@@ -479,6 +483,18 @@ mod tests {
             messages,
             ["duplicate requirement ID `A-1`", "unexpected \"broken\""]
         );
+    }
+
+    #[test]
+    fn a_parse_diagnostics_related_label_points_into_its_own_file() {
+        let sources = [
+            ontology("m", "class T\nevent E\nevent F\naction x"),
+            spec("import m\nreq A { when E when F the T shall x }"),
+        ];
+        let found = check_project(&sources);
+        let related = &found[1][0].related[0];
+        assert_eq!(related.source, 1);
+        assert_eq!(&sources[1].text[related.span.clone()], "when");
     }
 
     #[test]
