@@ -14,6 +14,9 @@
 //! favours plain loops that read like the definitions over speed. [`Encoding`] unrolls requirements over a bounded number of ticks
 //! into Boolean formulas and prints them as SMT-LIB for a solver; its tests
 //! compute each formula on random traces and compare it with [`evaluate`].
+//! [`search`] asks a [`Solver`], the port an adapter implements, for a
+//! trace that breaks a requirement, and confirms any it gets with
+//! [`evaluate`].
 //!
 //! The FRET mapping: a `while` clause is FRET's `in` scope over the
 //! conjunction of its states, and `while S is X for d` is FRET's
@@ -33,7 +36,9 @@ extern crate std;
 mod eval;
 mod formal;
 mod smt;
+mod solve;
 
 pub use eval::{Trace, Verdict, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
 pub use smt::{Encoding, Term};
+pub use solve::{Answer, Search, Solver, search};

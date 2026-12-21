@@ -19,7 +19,9 @@ libs/check/     check_project(): parse + checks across files; the CLI calls
                 it, and imports() to learn which modules to load
 libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 evaluate() it on a finite trace, FRET's proven semantics;
-                Encoding unrolls it over N ticks and prints SMT-LIB
+                Encoding unrolls it over N ticks and prints SMT-LIB;
+                search() asks the Solver port for a breaking trace and
+                confirms it with evaluate()
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
@@ -28,8 +30,8 @@ examples/       a small project: entail.toml, ontology/, specs/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
-the DSL), `libs/ontology` (AST → RDF/OWL), `adapters/z3` (implements a
-`Solver` port in `libs/verify` by running the z3 binary), `libs/codegen` (type
+the DSL), `libs/ontology` (AST → RDF/OWL), `adapters/z3` (implements
+`libs/verify`'s `Solver` by running the z3 binary), `libs/codegen` (type
 emitters that return text; the CLI writes the files). `.agents/setup`
 installs z3 5.5.0 into `~/.local/bin`, pinned by sha256, so the adapter's
 own tests can run it and kill its mutants. It takes the binary from the

@@ -21,7 +21,7 @@
 //!
 //! [`evaluate`]: crate::evaluate
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -163,6 +163,37 @@ impl Encoding {
             .collect();
         let features = self.and(features);
         Term(self.implies(features, body))
+    }
+
+    /// The names of the encoding's constants, as [`Encoding::smt_lib`]
+    /// declares them, bars included.
+    pub(crate) fn constants(&self) -> Vec<String> {
+        let atoms = self.nodes.iter().filter_map(|node| match node {
+            Node::Atom(atom) => Some(symbol(atom)),
+            _ => None,
+        });
+        atoms.collect()
+    }
+
+    /// The trace that gives each of [`Encoding::constants`], in order, its
+    /// value in `values`. A constant without a value is false.
+    pub(crate) fn trace(&self, values: &[bool]) -> Trace {
+        let n = self.ticks;
+        let mut trace = Trace {
+            features: BTreeSet::new(),
+            ticks: vec![BTreeSet::new(); n],
+        };
+        let atoms = self.nodes.iter().filter_map(|node| match node {
+            Node::Atom(atom) => Some(atom),
+            _ => None,
+        });
+        for (atom, _) in atoms.zip(values).filter(|&(_, &value)| value) {
+            match atom {
+                Atom::At(fact, t) => trace.ticks[*t].insert(fact.clone()),
+                Atom::Feature(name) => trace.features.insert(name.clone()),
+            };
+        }
+        trace
     }
 
     /// `term`'s value on `trace`, whose ticks after the encoding's last
