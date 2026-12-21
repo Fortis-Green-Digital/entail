@@ -28,12 +28,12 @@ examples/       a small project: entail.toml, ontology/, specs/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
-the DSL), `libs/ontology` (AST → RDF/OWL), a `Solver` port in
-`libs/verify` that takes an `Encoding`'s script, `adapters/z3` (runs z3
-as a pinned binary for that port), `libs/codegen` (type emitters that
-return text; the CLI writes the files).
-`.agents/setup` must install the pinned z3, with its sha256, before
-`adapters/z3` lands, because the adapter's own tests must kill its mutants.
+the DSL), `libs/ontology` (AST → RDF/OWL), `adapters/z3` (implements a
+`Solver` port in `libs/verify` by running the z3 binary), `libs/codegen` (type
+emitters that return text; the CLI writes the files). `.agents/setup`
+installs z3 5.5.0 into `~/.local/bin`, pinned by sha256, so the adapter's
+own tests can run it and kill its mutants. It takes the binary from the
+release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 
 ## Decisions
 

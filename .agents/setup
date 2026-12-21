@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares a fresh Amp orb to build entail: the Rust toolchain pinned in
-# rust-toolchain.toml, pinned cargo-mutants and cargo-llvm-cov, the crates in
-# Cargo.lock, and the repository's git hooks.
+# rust-toolchain.toml, pinned cargo-mutants, cargo-llvm-cov, and z3, the
+# crates in Cargo.lock, and the repository's git hooks.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -46,6 +46,21 @@ install_tool cargo-llvm-cov 0.9.4 \
 install_tool cargo-fuzz 0.13.2 \
   https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz \
   b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
+
+step "z3"
+# The solver that adapters/z3 runs. Z3's own Linux release needs glibc 2.43,
+# newer than the orb's, so this takes the same release's binary from its
+# PyPI wheel, which is built for glibc 2.27; no Python is involved.
+Z3_VERSION=5.5.0
+if ! "$HOME/.local/bin/z3" --version 2>/dev/null | grep -q "^Z3 version $Z3_VERSION "; then
+  tmp=$(mktemp -d)
+  curl -fsSL -o "$tmp/z3.whl" \
+    https://files.pythonhosted.org/packages/7e/46/fae38234604627a175c91baa0a02bcb4c42786e33102a0f83cd3604e5965/z3_solver-5.5.0.0-py3-none-manylinux_2_27_x86_64.whl
+  echo "fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060  $tmp/z3.whl" | sha256sum --check --quiet
+  unzip -q -j -d "$tmp" "$tmp/z3.whl" "z3_solver-$Z3_VERSION.0.data/data/bin/z3"
+  install -m 755 "$tmp/z3" "$HOME/.local/bin/z3"
+  rm -rf "$tmp"
+fi
 
 step "cargo fetch"
 cargo fetch --locked
