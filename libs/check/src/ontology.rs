@@ -64,6 +64,9 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
     // kind of term can say what it is.
     let mut group_names: BTreeMap<&str, Placed> = BTreeMap::new();
     let mut firsts = Vec::new();
+    // Groups that repeat an owner's group name. They are flagged here, and
+    // the walk only lends their values to `while` conditions.
+    let mut repeats = Vec::new();
     for (source, file) in files.iter().enumerate() {
         for definition in file.definitions {
             let name = definition.name();
@@ -79,6 +82,7 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
                         related: vec![related(at, first.name(), "first defined here")],
                     };
                     diagnostics.push((source, diagnostic));
+                    repeats.push((source, group));
                     continue;
                 }
                 groups.insert(key, (source, definition));
@@ -113,7 +117,7 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
         files,
         defined,
         group_names,
-        told: BTreeSet::new(),
+        told: BTreeMap::new(),
         found: diagnostics,
     };
     for &(source, definition) in &firsts {
@@ -143,7 +147,7 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
             names.requirement(source, requirement, &forest, &mut queries);
         }
     }
-    let (enter, leave) = names.walk(&forest, &firsts, &queries.states);
+    let (enter, leave) = names.walk(&forest, &firsts, &repeats, &queries.states);
     for query in &queries.objects {
         names.subclass(query, &enter, &leave);
     }
@@ -184,9 +188,10 @@ struct Names<'a> {
     files: &'a [File<'a>],
     defined: BTreeMap<&'a str, Placed<'a>>,
     group_names: BTreeMap<&'a str, Placed<'a>>,
-    /// Each file and source a diagnostic has told to import, so a file
-    /// that uses many names from one module hears of it once.
-    told: BTreeSet<(usize, usize)>,
+    /// Each file and source a diagnostic has told to import, with that
+    /// diagnostic's index in `found`, so a file that uses many names from
+    /// one module hears of it once, at the first of them.
+    told: BTreeMap<(usize, usize), usize>,
     found: Vec<Found>,
 }
 
@@ -219,9 +224,17 @@ impl<'a> Names<'a> {
     }
 
     /// Flags `reference` in `file`, which names `definition` in `source`,
-    /// unless the file can see it or has already been told to import it.
+    /// unless the file can see it. A file is told once per source, at its
+    /// first reference to it, because references are not checked in the
+    /// order they are written.
     fn imported(&mut self, file: usize, reference: &Text, source: usize, definition: &Text) {
-        if self.sees(file, source) || !self.told.insert((file, source)) {
+        if self.sees(file, source) {
+            return;
+        }
+        let earlier = self.told.get(&(file, source)).copied();
+        if let Some(i) = earlier
+            && self.found[i].1.span.start <= reference.span.start
+        {
             return;
         }
         let name = &reference.text;
@@ -243,7 +256,14 @@ impl<'a> Names<'a> {
             label,
             vec![related(source, definition, "defined here")],
         );
-        self.found.push((file, found));
+        // Replaced, not added, so each file still hears of a source once.
+        match earlier {
+            Some(i) => self.found[i] = (file, found),
+            None => {
+                self.told.insert((file, source), self.found.len());
+                self.found.push((file, found));
+            }
+        }
     }
 
     /// The definition `reference` in `file` names, if it is a `kind`,
@@ -424,6 +444,7 @@ impl<'a> Names<'a> {
         &mut self,
         forest: &Forest,
         firsts: &[Placed<'a>],
+        repeats: &[(usize, &'a StateGroup)],
         states: &[(usize, usize, &'a StateCondition)],
     ) -> (Vec<usize>, Vec<usize>) {
         let n = forest.classes.len();
@@ -433,14 +454,21 @@ impl<'a> Names<'a> {
                 children[*parent].push(class);
             }
         }
-        // Each class's state groups.
-        let mut owned: Vec<Vec<(usize, &StateGroup)>> = vec![Vec::new(); n];
-        for &(source, definition) in firsts {
-            let Definition::State(group) = definition else {
-                continue;
-            };
+        // Each class's state groups, and whether each is checked: a
+        // repeated group is flagged already, and only lends its values.
+        let mut owned: Vec<Vec<Owned>> = vec![Vec::new(); n];
+        let groups = firsts
+            .iter()
+            .filter_map(|&(source, definition)| match definition {
+                Definition::State(group) => Some((source, group, true)),
+                _ => None,
+            });
+        let repeated = repeats
+            .iter()
+            .map(|&(source, group)| (source, group, false));
+        for (source, group, checked) in groups.chain(repeated) {
             if let Some(&owner) = forest.index.get(group.owner.text.as_str()) {
-                owned[owner].push((source, group));
+                owned[owner].push((source, group, checked));
             }
         }
         let mut asked: Vec<Vec<(usize, &StateCondition)>> = vec![Vec::new(); n];
@@ -508,6 +536,10 @@ impl<'a> Names<'a> {
             self.imported(file, value, source, defined);
             return;
         }
+        // The value may be in a module no import finds, which is flagged.
+        if self.files[file].incomplete {
+            return;
+        }
         let message = format!(
             "`{}` is not a state of `{}`",
             value.text, condition.subject.text
@@ -524,6 +556,9 @@ impl<'a> Names<'a> {
     }
 }
 
+/// A class's state group, its source, and whether it is checked.
+type Owned<'a> = (usize, &'a StateGroup, bool);
+
 /// Marks a class [`Names::walk`] has not entered.
 const UNSEEN: usize = usize::MAX;
 
@@ -539,23 +574,29 @@ struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     /// Flags each of `groups`, the groups of a class being entered, whose
-    /// name or value a class above already has, then adds the rest. A
-    /// group whose name is flagged is skipped, values and all, because
-    /// it is one mistake.
-    fn enter(&mut self, groups: &[(usize, &'a StateGroup)]) -> Vec<Found> {
+    /// name or value a class above already has, then adds them. A group
+    /// whose name is flagged, or that is not checked, has its values added
+    /// unchecked, so one mistake gives one diagnostic and a `while` can
+    /// still find them.
+    fn enter(&mut self, groups: &[Owned<'a>]) -> Vec<Found> {
         let mut diagnostics = Vec::new();
         let mut fresh = Vec::new();
         // This class's values so far. `duplicate_values` flags a repeat
         // among them, so it is not flagged again here.
         let mut own = BTreeSet::new();
-        for &(source, group) in groups {
+        for &(source, group, checked) in groups {
             let name = &group.name;
+            if !checked {
+                fresh.push((source, group));
+                continue;
+            }
             if let Some(&(at_source, first)) = self.groups.get(name.text.as_str()) {
                 let message = format!("`{}` is already a state group of a superclass", name.text);
                 let label = "rename this group, or use the superclass's";
                 let first_here = vec![related(at_source, first, "first defined here")];
                 diagnostics.push((source, at(name, message, label, first_here)));
                 own.extend(group.values.iter().map(|v| v.text.as_str()));
+                fresh.push((source, group));
                 continue;
             }
             for value in &group.values {
@@ -574,6 +615,8 @@ impl<'a> Scope<'a> {
         }
         // Added only now, so this class's values are checked only against
         // the classes above.
+        // A group added unchecked always finds its name here already: a
+        // class above has it, or this class's first group of that name.
         for (source, group) in fresh {
             if !self.groups.contains_key(group.name.text.as_str()) {
                 self.groups.insert(&group.name.text, (source, &group.name));
@@ -1401,5 +1444,23 @@ mod tests {
         let (spec, _) = entail_dsl::parse(&src);
         let messages: Vec<String> = one_file(&spec).into_iter().map(|d| d.message).collect();
         assert_eq!(messages, ["`On` is already a state of a superclass"]);
+    }
+
+    #[test]
+    fn a_flagged_groups_values_are_still_states_of_its_owner() {
+        // Each group is flagged once, and a `while` still finds its values.
+        let src = "class Top\nstate Mode of Top = Idle\nclass Sub : Top\n\
+                   state Mode of Sub = Fresh\nstate Lamp of Top = Lit\nstate Lamp of Top = Dim\n\
+                   action go\nreq A { while Sub is Fresh and Top is Dim the Sub shall go }\n\
+                   req B { while Top is Fresh the Top shall go }";
+        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
+        assert_eq!(
+            messages,
+            [
+                "`Mode` is already a state group of a superclass",
+                "`Lamp` is already a state group of this owner",
+                "`Fresh` is not a state of `Top`",
+            ]
+        );
     }
 }

@@ -98,13 +98,16 @@ fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
         .iter()
         .zip(sources)
         .zip(&targets)
-        .map(|((spec, source), targets)| {
+        .enumerate()
+        .map(|(i, ((spec, source), targets))| {
             let ontology = !roles || source.role == Role::Ontology;
             let spec_file = !roles || source.role == Role::Spec;
             let mut imports: Vec<usize> = targets.iter().flatten().copied().collect();
             imports.sort_unstable();
             ontology::File {
-                module: source.module,
+                // Only the file imports of its module find; another file
+                // with that name has none, so no diagnostic says to import it.
+                module: source.module.filter(|m| modules.get(m) == Some(&i)),
                 definitions: if ontology { &spec.definitions } else { &[] },
                 requirements: if spec_file { &spec.requirements } else { &[] },
                 imports,
@@ -1002,5 +1005,66 @@ mod tests {
         let sources = [ontology(&module, "class X\naction go"), spec(&text)];
         let found = check_project(&sources);
         assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_loses_a_module_clash_is_never_named_as_an_import() {
+        let sources = [
+            ontology("m", "class A\naction go"),
+            ontology("m", "class B"),
+            spec("import m\nreq R { the B shall go }"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(1, ""), (2, "B")]);
+        assert_eq!(
+            found[2][0].message,
+            "`B` is defined in a file no import can name"
+        );
+        assert_eq!(found[2][0].related[0].source, 1);
+    }
+
+    #[test]
+    fn a_missing_import_silences_a_state_it_may_define() {
+        let sources = [
+            ontology("m", "class T\nstate S of T = On\naction go"),
+            spec(
+                "import m\nimport modes\n\
+                 req A { while T is Heating the T shall go }\n\
+                 req B { while T is On and Ghost is On the T shall go }",
+            ),
+            // With every import found, the same value is flagged.
+            spec("import m\nreq C { while T is Heating the T shall go }"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(1, "modes"), (2, "Heating")]);
+    }
+
+    #[test]
+    fn the_import_hint_sits_at_the_files_first_reference_to_the_module() {
+        // The state value is checked last but written first.
+        let sources = [
+            ontology("m", "class T\nstate S of T = Idle\naction go"),
+            ontology("n", "import m\nclass X : T"),
+            spec("import n\nreq A { while X is Idle the X shall go }\nreq B { the X shall go }"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(2, "Idle")]);
+        let d = &found[2][0];
+        assert_eq!(d.message, "`Idle` is defined in `m`; add `import m`");
+        let [related] = d.related.as_slice() else {
+            panic!("{d:?}");
+        };
+        assert_eq!(
+            (related.source, &sources[0].text[related.span.clone()]),
+            (0, "Idle")
+        );
+        // Written in the other order, the action comes first.
+        let sources = [
+            sources[0],
+            sources[1],
+            spec("import n\nreq B { the X shall go }\nreq A { while X is Idle the X shall go }"),
+        ];
+        let found = check_project(&sources);
+        assert_eq!(flagged(&sources, &found), [(2, "go")]);
     }
 }

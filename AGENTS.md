@@ -163,7 +163,7 @@ a `Solver` port), `adapters/z3` (runs z3 as a pinned binary for that port),
   name only terms defined in it or in a module it imports directly. A term
   from elsewhere is flagged with the module that defines it ("`Device` is
   defined in `devices`; add `import devices`"), once per file and module,
-  and still resolves, so the checks after it run. Each term must be the
+  at the first reference written, and still resolves, so the checks after it run. Each term must be the
   kind its place needs. A name defined nowhere is not flagged in a file
   with an import no source answers, or with definitions its role forbids,
   because those may be where it was meant to be.
