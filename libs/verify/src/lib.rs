@@ -5,9 +5,15 @@
 //! [`evaluate`] decides whether a recorded [`Trace`] satisfies it, following
 //! the denotational semantics that Conrad et al. proved in PVS ("A
 //! Compositional Proof Framework for FRETish Requirements", CPP 2022,
-//! Definitions 4.5 to 4.9). It is the reference that later encodings, such
-//! as one for an SMT solver, are tested against, so it favours plain loops
-//! that read like the definitions over speed.
+//! Definitions 4.5 to 4.9). Two choices come from FRET's generated
+//! formulas instead: a scope that never opens holds vacuously, as the
+//! paper's proof also has it, although Definition 4.9 as printed needs the
+//! scope to open; and `persisted`, which the paper's scopes lack, looks
+//! back only to tick 0, although FRET's manual says it cannot hold that
+//! early. It is the reference that encodings are tested against, so it
+//! favours plain loops that read like the definitions over speed. [`Encoding`] unrolls requirements over a bounded number of ticks
+//! into Boolean formulas and prints them as SMT-LIB for a solver; its tests
+//! compute each formula on random traces and compare it with [`evaluate`].
 //!
 //! The FRET mapping: a `while` clause is FRET's `in` scope over the
 //! conjunction of its states, and `while S is X for d` is FRET's
@@ -26,6 +32,8 @@ extern crate std;
 
 mod eval;
 mod formal;
+mod smt;
 
 pub use eval::{Trace, Verdict, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
+pub use smt::{Encoding, Term};

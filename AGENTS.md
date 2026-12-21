@@ -18,7 +18,8 @@ libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
 libs/check/     check_project(): parse + checks across files; the CLI calls
                 it, and imports() to learn which modules to load
 libs/verify/    formalize() a checked requirement into FRET's form in ticks;
-                evaluate() it on a finite trace, FRET's proven semantics
+                evaluate() it on a finite trace, FRET's proven semantics;
+                Encoding unrolls it over N ticks and prints SMT-LIB
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
@@ -27,9 +28,10 @@ examples/       a small project: entail.toml, ontology/, specs/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
-the DSL), `libs/ontology` (AST → RDF/OWL), SMT-LIB encoding and a `Solver`
-port in `libs/verify`, tested against its trace evaluator, `adapters/z3` (runs z3 as a pinned binary for that port),
-`libs/codegen` (type emitters that return text; the CLI writes the files).
+the DSL), `libs/ontology` (AST → RDF/OWL), a `Solver` port in
+`libs/verify` that takes an `Encoding`'s script, `adapters/z3` (runs z3
+as a pinned binary for that port), `libs/codegen` (type emitters that
+return text; the CLI writes the files).
 `.agents/setup` must install the pinned z3, with its sha256, before
 `adapters/z3` lands, because the adapter's own tests must kill its mutants.
 
@@ -111,18 +113,29 @@ port in `libs/verify`, tested against its trace evaluator, `adapters/z3` (runs z
   it happens eventually, and a state response holds always. A `while`
   state takes only `for d`, FRET's `persisted`. A duration is a whole
   number and `ms`, `s`, `min`, or `h`, held in nanoseconds, so the
-  shortest is 1 ms; `[time] tick` in
-  `entail.toml` makes every duration a whole number of ticks. Time is
-  discrete ticks, and the verifier will assume an event never fires on
-  two adjacent ticks, so every occurrence is its own rising edge and
-  FRET's proven templates apply unchanged. `libs/verify`'s `evaluate`
-  follows the denotational semantics of Conrad et al., CPP 2022
-  (Definitions 4.5 to 4.9), and reports a trace that breaks that
-  assumption instead of judging it. Where FRET's generated formula and that
-  definition disagree, as for a `before` stop on the trigger's own tick,
-  the definition wins. A scope that never opens holds vacuously, and
-  `persisted` looks back only to tick 0, as FRET's `H[0, d]` does. FRET's other scopes (`before`,
-  `after`, `only`) wait until a spec needs them.
+  shortest is 1 ms; `[time] tick` in `entail.toml` makes every duration
+  a whole number of ticks. Time is discrete ticks, and the verifier will
+  assume an event never fires on two adjacent ticks, so every occurrence
+  is its own rising edge and FRET's proven templates apply unchanged.
+  `libs/verify`'s `evaluate` follows the denotational semantics of
+  Conrad et al., CPP 2022 (Definitions 4.5 to 4.9), and reports a trace
+  that breaks that assumption instead of judging it. Where FRET's
+  generated formula and that definition disagree, as for a `before` stop
+  on the trigger's own tick, the definition wins. Two choices come from
+  elsewhere. A scope that never opens holds vacuously, as FRET's formulas
+  and the paper's proof have it, although Definition 4.9 as printed
+  needs the scope to open. `persisted` looks back only to tick 0, as
+  FRET's generated `H[0, d]` does, although FRET's manual says it cannot
+  hold within `d` ticks of the start; the paper's scopes have no
+  `persisted`. `after d` is due at `t + d + 1`, as the paper defines it,
+  so its real time depends on the tick. FRET's other scopes (`before`,
+  `after`, `only`) wait until a spec needs them. The SMT encoding
+  (`Encoding`) is tested against `evaluate`, never ported from FRET's
+  formulas: its tests compute every timing's formula on random traces
+  and compare. `Encoding::holds` relies on the quiet-tick assumption to
+  treat every occurrence as an edge, so every solver query must also
+  assert `Encoding::quiet`. Its size grows with the ticks times the
+  longest duration, so long durations at a fine tick make large scripts.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `req`, and the ontology

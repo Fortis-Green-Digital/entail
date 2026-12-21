@@ -1,0 +1,787 @@
+//! A bounded SMT-LIB encoding of [`Formal`] requirements.
+//!
+//! An [`Encoding`] covers the first `ticks` ticks of a run. Each fact a
+//! requirement names becomes one Boolean constant per tick, and each
+//! feature one constant for the run. [`Encoding::holds`] builds the
+//! formula that the run satisfies a requirement, as [`evaluate`] judges
+//! it on traces where [`Encoding::quiet`] holds. [`Encoding::quiet`] is
+//! the formula that the requirement's trigger and stop events keep the
+//! quiet-tick assumption, so a solver searches only the traces
+//! [`evaluate`] judges, and the assumption makes every occurrence an edge,
+//! which keeps the formulas small. [`Encoding::smt_lib`] prints formulas
+//! for a solver, and [`Encoding::value`] computes one on a trace, which is
+//! how the tests compare the encoding with [`evaluate`].
+//!
+//! Formulas live in one arena of nodes, each referring only to nodes
+//! before it, so they share subformulas and are evaluated and printed by
+//! one loop each, with no recursion. Their size grows with the ticks times
+//! the longest duration, because `within`, `for`, `after`, `every`, and a
+//! held `while` state each build a window of `d` ticks at every tick: 1000
+//! ticks of `for 600` inside `while … for 600` take over a million nodes.
+//!
+//! [`evaluate`]: crate::evaluate
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use crate::eval::Trace;
+use crate::formal::{Fact, Formal, Timing};
+
+/// A formula in an [`Encoding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Term(usize);
+
+/// A Boolean constant of the encoding.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Atom {
+    /// The fact is true at the tick.
+    At(Fact, usize),
+    /// The product has the feature.
+    Feature(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Node {
+    Atom(Atom),
+    Not(usize),
+    /// True when it has no parts.
+    And(Vec<usize>),
+    /// False when it has no parts.
+    Or(Vec<usize>),
+}
+
+/// Formulas about the first `ticks` ticks of a run.
+#[derive(Debug, Clone)]
+pub struct Encoding {
+    ticks: usize,
+    nodes: Vec<Node>,
+    atoms: BTreeMap<Atom, usize>,
+}
+
+impl Encoding {
+    /// An encoding of runs `ticks` ticks long.
+    pub fn over(ticks: usize) -> Self {
+        Encoding {
+            ticks,
+            nodes: Vec::new(),
+            atoms: BTreeMap::new(),
+        }
+    }
+
+    fn push(&mut self, node: Node) -> usize {
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn atom(&mut self, atom: Atom) -> usize {
+        if let Some(&id) = self.atoms.get(&atom) {
+            return id;
+        }
+        let id = self.push(Node::Atom(atom.clone()));
+        self.atoms.insert(atom, id);
+        id
+    }
+
+    fn at(&mut self, fact: &Fact, t: usize) -> usize {
+        self.atom(Atom::At(fact.clone(), t))
+    }
+
+    /// The conjunction of `parts`, or the one part itself.
+    fn and(&mut self, parts: Vec<usize>) -> usize {
+        match parts[..] {
+            [part] => part,
+            _ => self.push(Node::And(parts)),
+        }
+    }
+
+    /// The disjunction of `parts`, or the one part itself.
+    fn or(&mut self, parts: Vec<usize>) -> usize {
+        match parts[..] {
+            [part] => part,
+            _ => self.push(Node::Or(parts)),
+        }
+    }
+
+    fn negate(&mut self, part: usize) -> usize {
+        self.push(Node::Not(part))
+    }
+
+    /// `if → then`.
+    fn implies(&mut self, condition: usize, then: usize) -> usize {
+        let not = self.negate(condition);
+        self.or(Vec::from([not, then]))
+    }
+
+    /// The negation of `term`.
+    pub fn not(&mut self, term: Term) -> Term {
+        Term(self.negate(term.0))
+    }
+
+    /// That `event` never occurs at two adjacent ticks.
+    fn apart(&mut self, event: &str) -> usize {
+        let fact = Fact::Event(String::from(event));
+        let mut parts = Vec::new();
+        for t in 1..self.ticks {
+            let pair = Vec::from([self.at(&fact, t - 1), self.at(&fact, t)]);
+            let both = self.and(pair);
+            parts.push(self.negate(both));
+        }
+        self.and(parts)
+    }
+
+    /// That `formal`'s trigger and stop events never occur at two
+    /// adjacent ticks: the traces [`crate::evaluate`] judges rather than
+    /// calling a burst.
+    pub fn quiet(&mut self, formal: &Formal) -> Term {
+        let stop = match &formal.timing {
+            Timing::Before(event) | Timing::Until(event) => Some(event),
+            _ => None,
+        };
+        let parts = formal
+            .trigger
+            .iter()
+            .chain(stop)
+            .map(|event| self.apart(event))
+            .collect();
+        Term(self.and(parts))
+    }
+
+    /// That the run satisfies `formal`, as [`crate::evaluate`] judges a
+    /// trace with no burst. It means nothing on a trace with one, since it
+    /// counts every occurrence of an event in the scope as an edge, so
+    /// assert [`Encoding::quiet`] with it.
+    pub fn holds(&mut self, formal: &Formal) -> Term {
+        let body = Unrolled::encode(self, formal);
+        let features = formal
+            .features
+            .iter()
+            .map(|f| self.atom(Atom::Feature(f.clone())))
+            .collect();
+        let features = self.and(features);
+        Term(self.implies(features, body))
+    }
+
+    /// `term`'s value on `trace`, whose ticks after the encoding's last
+    /// are ignored; a fact is false at a tick the trace lacks.
+    pub fn value(&self, term: Term, trace: &Trace) -> bool {
+        let mut values: Vec<bool> = Vec::with_capacity(term.0 + 1);
+        for node in &self.nodes[..=term.0] {
+            let value = match node {
+                Node::Atom(Atom::At(fact, t)) => trace
+                    .ticks
+                    .get(*t)
+                    .is_some_and(|facts| facts.contains(fact)),
+                Node::Atom(Atom::Feature(name)) => trace.features.contains(name),
+                Node::Not(part) => !values[*part],
+                Node::And(parts) => parts.iter().all(|&p| values[p]),
+                Node::Or(parts) => parts.iter().any(|&p| values[p]),
+            };
+            values.push(value);
+        }
+        values[term.0]
+    }
+
+    /// The encoding as an SMT-LIB script that asserts each of `asserts`
+    /// and checks whether they can all hold. Facts are named for what they
+    /// say, as `|E@3|` for event `E` at tick 3, `|T.x(Reading)@3|` for an
+    /// action, `|T=On@3|` for a state, and `|feature Display|`; formulas
+    /// are named `|#n|`. The lexer keeps `@`, `=`, `.`, `(`, `)`, `#`,
+    /// `|`, and spaces out of entail names, so the names cannot clash.
+    /// Nothing checks a [`Formal`] built by hand, and a name with one of
+    /// those characters can print a clashing or invalid script.
+    pub fn smt_lib(&self, asserts: &[Term]) -> String {
+        let mut out = String::from("(set-logic QF_UF)\n");
+        let names: Vec<String> = (0..self.nodes.len())
+            .map(|id| match &self.nodes[id] {
+                Node::Atom(atom) => symbol(atom),
+                _ => format!("|#{id}|"),
+            })
+            .collect();
+        // SMT-LIB's `and` and `or` take at least two arguments, and the
+        // arena holds none with one.
+        let join = |op: &str, empty: &str, parts: &[usize]| {
+            if parts.is_empty() {
+                return String::from(empty);
+            }
+            let args: Vec<&str> = parts.iter().map(|&p| names[p].as_str()).collect();
+            let args = args.join(" ");
+            format!("({op} {args})")
+        };
+        for (name, node) in names.iter().zip(&self.nodes) {
+            let body = match node {
+                Node::Atom(_) => {
+                    let _ = writeln!(out, "(declare-const {name} Bool)");
+                    continue;
+                }
+                Node::Not(part) => format!("(not {})", names[*part]),
+                Node::And(parts) => join("and", "true", parts),
+                Node::Or(parts) => join("or", "false", parts),
+            };
+            let _ = writeln!(out, "(define-fun {name} () Bool {body})");
+        }
+        for term in asserts {
+            let name = &names[term.0];
+            let _ = writeln!(out, "(assert {name})");
+        }
+        out.push_str("(check-sat)\n");
+        out
+    }
+}
+
+/// The SMT-LIB symbol for `atom`.
+fn symbol(atom: &Atom) -> String {
+    match atom {
+        Atom::Feature(name) => format!("|feature {name}|"),
+        Atom::At(fact, t) => match fact {
+            Fact::Event(name) => format!("|{name}@{t}|"),
+            Fact::Action {
+                system,
+                action,
+                object: Some(object),
+            } => format!("|{system}.{action}({object})@{t}|"),
+            Fact::Action {
+                system,
+                action,
+                object: None,
+            } => format!("|{system}.{action}@{t}|"),
+            Fact::State { subject, value } => format!("|{subject}={value}@{t}|"),
+        },
+    }
+}
+
+/// The per-tick formulas one requirement's encoding is built from. Each
+/// mirrors a function of `eval.rs`, unrolled over the ticks.
+struct Unrolled<'a> {
+    encoding: &'a mut Encoding,
+    formal: &'a Formal,
+    /// Whether each tick is in the scope.
+    open: Vec<usize>,
+}
+
+impl Unrolled<'_> {
+    fn encode(encoding: &mut Encoding, formal: &Formal) -> usize {
+        let open = scope(encoding, formal);
+        let mut r = Unrolled {
+            encoding,
+            formal,
+            open,
+        };
+        r.body()
+    }
+
+    fn n(&self) -> usize {
+        self.encoding.ticks
+    }
+
+    fn res(&mut self, t: usize) -> usize {
+        self.encoding.at(&self.formal.response, t)
+    }
+
+    /// Whether `t` is in the scope and `event` occurs at it: `eval.rs`'s
+    /// `edges`, which also needs the event absent at `t - 1` inside an
+    /// interval, as [`Encoding::quiet`] makes it. With no event, whether
+    /// `t` starts an interval.
+    fn edge(&mut self, event: Option<&String>, t: usize) -> usize {
+        let mut parts = Vec::from([self.open[t]]);
+        match (event, t.checked_sub(1)) {
+            (Some(event), _) => {
+                let fact = Fact::Event(event.clone());
+                parts.push(self.encoding.at(&fact, t));
+            }
+            (None, Some(prev)) => parts.push(self.encoding.negate(self.open[prev])),
+            // Tick 0 starts an interval.
+            (None, None) => {}
+        }
+        self.encoding.and(parts)
+    }
+
+    /// Whether ticks `t..=t + k` are all in the scope, so in one interval.
+    fn span(&mut self, t: usize, k: usize) -> usize {
+        let parts = self.open[t..=t + k].to_vec();
+        self.encoding.and(parts)
+    }
+
+    /// The last offset from `t` to check for a duration of `d` ticks: `d`,
+    /// or less where the encoding ends first.
+    fn reach(&self, t: usize, d: u64) -> usize {
+        let d = usize::try_from(d).unwrap_or(usize::MAX);
+        d.min(self.n() - 1 - t)
+    }
+
+    /// Whether `t + d` is in the encoding, as `eval.rs`'s `ahead`.
+    fn ahead(&self, t: usize, d: u64) -> Option<usize> {
+        let d = usize::try_from(d).ok()?;
+        t.checked_add(d).filter(|&end| end < self.n()).map(|_| d)
+    }
+
+    /// Whether the response is `want` at each tick of `t..=t + k` that is
+    /// in `t`'s interval, for a `t` in the scope: from the last tick back,
+    /// each tick is out of the scope, which ends the interval, or has the
+    /// response and keeps the duty of the ticks after it.
+    fn held(&mut self, t: usize, k: usize, want: bool) -> usize {
+        let mut acc = self.encoding.and(Vec::new());
+        for j in (t..=t + k).rev() {
+            let mut res = self.res(j);
+            if !want {
+                res = self.encoding.negate(res);
+            }
+            let here = self.encoding.and(Vec::from([res, acc]));
+            let out = self.encoding.negate(self.open[j]);
+            acc = self.encoding.or(Vec::from([out, here]));
+        }
+        acc
+    }
+
+    /// Whether the response holds at some tick of `t..=t + k`.
+    fn some(&mut self, t: usize, k: usize) -> usize {
+        let parts = (t..=t + k).map(|j| self.res(j)).collect();
+        self.encoding.or(parts)
+    }
+
+    /// For each tick, whether a trigger is at or before it in its
+    /// interval.
+    fn armed(&mut self, triggers: &[usize]) -> Vec<usize> {
+        let mut armed: Vec<usize> = Vec::with_capacity(self.n());
+        for (t, &trigger) in triggers.iter().enumerate() {
+            let value = match armed.last() {
+                None => trigger,
+                Some(&before) => {
+                    let carried = self.encoding.and(Vec::from([self.open[t], before]));
+                    self.encoding.or(Vec::from([trigger, carried]))
+                }
+            };
+            armed.push(value);
+        }
+        armed
+    }
+
+    /// The requirement inside its features: every trigger's obligation.
+    fn body(&mut self) -> usize {
+        let n = self.n();
+        let trigger = self.formal.trigger.clone();
+        let triggers: Vec<usize> = (0..n).map(|t| self.edge(trigger.as_ref(), t)).collect();
+        let mut parts = Vec::new();
+        match self.formal.timing.clone() {
+            Timing::Immediately => {
+                for (t, &trig) in triggers.iter().enumerate() {
+                    let res = self.res(t);
+                    parts.push(self.encoding.implies(trig, res));
+                }
+            }
+            Timing::Always | Timing::Never => {
+                let want = self.formal.timing == Timing::Always;
+                let armed = self.armed(&triggers);
+                for (t, &on) in armed.iter().enumerate() {
+                    let held = self.held(t, 0, want);
+                    parts.push(self.encoding.implies(on, held));
+                }
+            }
+            Timing::Eventually => {
+                // Whether the response holds somewhere from each tick to
+                // the end of its interval, built from the end back.
+                let mut later = vec![0; n];
+                for t in (0..n).rev() {
+                    let res = self.res(t);
+                    later[t] = match later.get(t + 1) {
+                        Some(&next) => {
+                            let on = self.encoding.and(Vec::from([self.open[t + 1], next]));
+                            self.encoding.or(Vec::from([res, on]))
+                        }
+                        None => res,
+                    };
+                }
+                for (t, &trig) in triggers.iter().enumerate() {
+                    parts.push(self.encoding.implies(trig, later[t]));
+                }
+            }
+            Timing::Within(d) => {
+                for (t, &trig) in triggers.iter().enumerate() {
+                    let Some(d) = self.ahead(t, d) else { continue };
+                    let span = self.span(t, d);
+                    let due = self.encoding.and(Vec::from([trig, span]));
+                    let some = self.some(t, d);
+                    parts.push(self.encoding.implies(due, some));
+                }
+            }
+            Timing::For(d) => {
+                for (t, &trig) in triggers.iter().enumerate() {
+                    let k = self.reach(t, d);
+                    let held = self.held(t, k, true);
+                    parts.push(self.encoding.implies(trig, held));
+                }
+            }
+            Timing::After(d) => {
+                for (t, &trig) in triggers.iter().enumerate() {
+                    let k = self.reach(t, d);
+                    let mut duty = Vec::from([self.held(t, k, false)]);
+                    if let Some(due) = d.checked_add(1).and_then(|d| self.ahead(t, d)) {
+                        let span = self.span(t, due);
+                        let res = self.res(t + due);
+                        duty.push(self.encoding.implies(span, res));
+                    }
+                    let duty = self.encoding.and(duty);
+                    parts.push(self.encoding.implies(trig, duty));
+                }
+            }
+            Timing::Every(d) => {
+                let width = d.saturating_sub(1);
+                let armed = self.armed(&triggers);
+                for (t, &on) in armed.iter().enumerate() {
+                    let Some(w) = self.ahead(t, width) else {
+                        continue;
+                    };
+                    let span = self.span(t, w);
+                    let due = self.encoding.and(Vec::from([on, span]));
+                    let some = self.some(t, w);
+                    parts.push(self.encoding.implies(due, some));
+                }
+            }
+            Timing::Until(event) => self.stopped(&triggers, &event, true, &mut parts),
+            Timing::Before(event) => self.stopped(&triggers, &event, false, &mut parts),
+        }
+        self.encoding.and(parts)
+    }
+
+    /// Pushes onto `parts` each trigger's duty for `until stop`, or with
+    /// `until` false for `before stop`. A stop is an edge of the event
+    /// after the trigger; at the trigger's own tick it does not count, as
+    /// in `eval.rs`'s `first_stop`.
+    fn stopped(&mut self, triggers: &[usize], stop: &str, until: bool, parts: &mut Vec<usize>) {
+        let n = self.n();
+        let stop = Fact::Event(String::from(stop));
+        // From the end back, whether the duty holds from each tick on, for
+        // a trigger before it: for `until`, the response holds from it to
+        // the first stop; for `before`, it comes before a stop does. Past
+        // the interval nothing is due. Tick 0 is never after a trigger.
+        let len = n + 1;
+        let mut rest = vec![0; len];
+        rest[n] = self.encoding.and(Vec::new());
+        for j in (1..n).rev() {
+            let out = self.encoding.negate(self.open[j]);
+            // An edge, given `quiet`.
+            let stops = self.encoding.at(&stop, j);
+            let res = self.res(j);
+            rest[j] = if until {
+                let go = self.encoding.and(Vec::from([res, rest[j + 1]]));
+                self.encoding.or(Vec::from([out, stops, go]))
+            } else {
+                let go = self.encoding.or(Vec::from([res, rest[j + 1]]));
+                let free = self.encoding.negate(stops);
+                let kept = self.encoding.and(Vec::from([free, go]));
+                self.encoding.or(Vec::from([out, kept]))
+            };
+        }
+        for (t, &trig) in triggers.iter().enumerate() {
+            let pair = Vec::from([self.res(t), rest[t + 1]]);
+            let duty = if until {
+                self.encoding.and(pair)
+            } else {
+                self.encoding.or(pair)
+            };
+            parts.push(self.encoding.implies(trig, duty));
+        }
+    }
+}
+
+/// For each tick, whether every mode holds: `eval.rs`'s `scope`.
+/// `persisted(held, p)` looks back only to tick 0, so it needs `p` at
+/// ticks `t - held..=t`, or `0..=t` early in the run.
+fn scope(encoding: &mut Encoding, formal: &Formal) -> Vec<usize> {
+    let mut open = Vec::with_capacity(encoding.ticks);
+    for t in 0..encoding.ticks {
+        let mut parts = Vec::new();
+        for mode in &formal.scope {
+            let back = usize::try_from(mode.held).unwrap_or(usize::MAX);
+            for j in t.saturating_sub(back)..=t {
+                parts.push(encoding.at(&mode.fact, j));
+            }
+        }
+        open.push(encoding.and(parts));
+    }
+    open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{Verdict, evaluate};
+    use crate::formal::Mode;
+    use alloc::collections::BTreeSet;
+    use alloc::string::ToString;
+
+    fn event(name: &str) -> Fact {
+        Fact::Event(name.to_string())
+    }
+
+    fn x() -> Fact {
+        Fact::Action {
+            system: "T".to_string(),
+            action: "x".to_string(),
+            object: None,
+        }
+    }
+
+    fn on() -> Fact {
+        Fact::State {
+            subject: "T".to_string(),
+            value: "On".to_string(),
+        }
+    }
+
+    /// A deterministic pseudo-random number, as in `libs/check`'s tests.
+    fn next(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    /// Every timing, with short durations and ones too long to fall due.
+    fn timings() -> Vec<Timing> {
+        let mut timings = Vec::from([
+            Timing::Immediately,
+            Timing::Eventually,
+            Timing::Always,
+            Timing::Never,
+            Timing::Before("S".to_string()),
+            Timing::Until("S".to_string()),
+            // The trigger as its own stop event.
+            Timing::Before("E".to_string()),
+            Timing::Until("E".to_string()),
+            Timing::Within(u64::MAX),
+            Timing::For(u64::MAX),
+            Timing::After(u64::MAX),
+            Timing::Every(u64::MAX),
+        ]);
+        // Short ones, and ones near the longest trace's length.
+        for d in [0, 1, 2, 15, 16] {
+            timings.extend([
+                Timing::Within(d),
+                Timing::For(d),
+                Timing::After(d),
+                Timing::Every(d + 1),
+            ]);
+        }
+        timings.push(Timing::Every(0));
+        timings
+    }
+
+    fn shut() -> Fact {
+        Fact::State {
+            subject: "D".to_string(),
+            value: "Shut".to_string(),
+        }
+    }
+
+    /// Scopes: none, plain, held for several lengths, and two modes.
+    fn scopes() -> Vec<Vec<Mode>> {
+        let mode = |fact: Fact, held| Mode { fact, held };
+        Vec::from([
+            Vec::new(),
+            Vec::from([mode(on(), 0)]),
+            Vec::from([mode(on(), 2)]),
+            Vec::from([mode(on(), 4)]),
+            Vec::from([mode(on(), 1), mode(shut(), 0)]),
+        ])
+    }
+
+    /// Every timing with and without a trigger, each scope, with and
+    /// without a feature, and with an action response or the scope's own
+    /// state as the response.
+    fn formals() -> Vec<Formal> {
+        let mut formals = Vec::new();
+        for timing in timings() {
+            for trigger in [None, Some("E".to_string())] {
+                for scope in scopes() {
+                    for features in [Vec::new(), Vec::from(["D".to_string()])] {
+                        for response in [x(), on()] {
+                            formals.push(Formal {
+                                features: features.clone(),
+                                scope: scope.clone(),
+                                trigger: trigger.clone(),
+                                timing: timing.clone(),
+                                response,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        formals
+    }
+
+    /// A random trace `n` ticks long. Each fact has its own chance per
+    /// tick, so some traces are dense in it and others sparse. Events are
+    /// rarer than states, so long traces are not mostly bursts.
+    fn random_trace(seed: &mut u64, n: usize) -> Trace {
+        let facts = [
+            (event("E"), 8),
+            (event("S"), 8),
+            (x(), 4),
+            (on(), 4),
+            (shut(), 4),
+        ];
+        let odds: Vec<u64> = facts.iter().map(|_| 1 + next(seed) % 3).collect();
+        let mut ticks = vec![BTreeSet::new(); n];
+        for facts_at in &mut ticks {
+            for ((fact, out_of), &odds) in facts.iter().zip(&odds) {
+                if next(seed) % out_of < odds {
+                    facts_at.insert(fact.clone());
+                }
+            }
+        }
+        let mut features = BTreeSet::new();
+        if !next(seed).is_multiple_of(4) {
+            features.insert("D".to_string());
+        }
+        Trace { features, ticks }
+    }
+
+    #[test]
+    fn the_encoding_agrees_with_the_evaluator() {
+        let mut seed = 7;
+        let mut seen = [0usize; 3];
+        for formal in formals() {
+            for n in (0..9).chain([12, 16, 17]) {
+                let mut encoding = Encoding::over(n);
+                let holds = encoding.holds(&formal);
+                let quiet = encoding.quiet(&formal);
+                for _ in 0..6 {
+                    let trace = random_trace(&mut seed, n);
+                    let verdict = evaluate(&formal, &trace);
+                    let burst = matches!(verdict, Verdict::Burst { .. });
+                    let context = || alloc::format!("{formal:?} on {trace:?}: {verdict:?}");
+                    assert_eq!(encoding.value(quiet, &trace), !burst, "{}", context());
+                    if !burst {
+                        let expected = verdict == Verdict::Holds;
+                        assert_eq!(encoding.value(holds, &trace), expected, "{}", context());
+                    }
+                    let kind = match verdict {
+                        Verdict::Holds => 0,
+                        Verdict::Fails { .. } => 1,
+                        Verdict::Burst { .. } => 2,
+                    };
+                    seen[kind] += 1;
+                }
+            }
+        }
+        // The traces exercise every verdict, not mostly one.
+        let total: usize = seen.iter().sum();
+        assert!(seen.iter().all(|&count| count > total / 8), "{seen:?}");
+    }
+
+    #[test]
+    fn the_cases_the_proposal_records_agree_too() {
+        // The `before` stop at the trigger's own tick, a deadline past the
+        // end, and a held state from tick 0, each the opposite way to
+        // FRET's generated formulas or easy to get wrong.
+        let row = |line: &str| -> Vec<bool> { line.bytes().map(|b| b == b'x').collect() };
+        let cases = [
+            (
+                Timing::Before("S".to_string()),
+                None,
+                "..x....",
+                "..x....",
+                ".......",
+            ),
+            (Timing::Within(2), None, ".....x.", ".......", "......."),
+            (Timing::Immediately, Some(2), "", "", "x......"),
+        ];
+        for (timing, held, e, s, res) in cases {
+            let formal = Formal {
+                features: Vec::new(),
+                scope: held
+                    .map(|held| Mode { fact: on(), held })
+                    .into_iter()
+                    .collect(),
+                trigger: (!e.is_empty()).then(|| "E".to_string()),
+                timing,
+                response: x(),
+            };
+            let n = res.len();
+            let mut ticks = vec![BTreeSet::new(); n];
+            for (fact, line) in [
+                (event("E"), e),
+                (event("S"), s),
+                (x(), res),
+                (on(), "xxxxxxx"),
+            ] {
+                for (t, &mark) in row(line).iter().enumerate() {
+                    if mark {
+                        ticks[t].insert(fact.clone());
+                    }
+                }
+            }
+            let trace = Trace {
+                features: BTreeSet::new(),
+                ticks,
+            };
+            let mut encoding = Encoding::over(n);
+            let holds = encoding.holds(&formal);
+            assert_eq!(evaluate(&formal, &trace), Verdict::Holds, "{formal:?}");
+            assert!(encoding.value(holds, &trace), "{formal:?}");
+        }
+    }
+
+    #[test]
+    fn prints_an_smt_lib_script() {
+        let formal = Formal {
+            features: Vec::from(["D".to_string()]),
+            scope: Vec::new(),
+            trigger: Some("E".to_string()),
+            timing: Timing::Within(0),
+            response: Fact::Action {
+                system: "T".to_string(),
+                action: "log".to_string(),
+                object: Some("Reading".to_string()),
+            },
+        };
+        let mut encoding = Encoding::over(2);
+        let holds = encoding.holds(&formal);
+        let broken = encoding.not(holds);
+        let quiet = encoding.quiet(&formal);
+        let script = encoding.smt_lib(&[quiet, broken]);
+        let expected = "\
+(set-logic QF_UF)
+(define-fun |#0| () Bool true)
+(define-fun |#1| () Bool true)
+(declare-const |E@0| Bool)
+(define-fun |#3| () Bool (and |#0| |E@0|))
+(declare-const |E@1| Bool)
+(define-fun |#5| () Bool (and |#1| |E@1|))
+(define-fun |#6| () Bool (and |#3| |#0|))
+(declare-const |T.log(Reading)@0| Bool)
+(define-fun |#8| () Bool (not |#6|))
+(define-fun |#9| () Bool (or |#8| |T.log(Reading)@0|))
+(define-fun |#10| () Bool (and |#5| |#1|))
+(declare-const |T.log(Reading)@1| Bool)
+(define-fun |#12| () Bool (not |#10|))
+(define-fun |#13| () Bool (or |#12| |T.log(Reading)@1|))
+(define-fun |#14| () Bool (and |#9| |#13|))
+(declare-const |feature D| Bool)
+(define-fun |#16| () Bool (not |feature D|))
+(define-fun |#17| () Bool (or |#16| |#14|))
+(define-fun |#18| () Bool (not |#17|))
+(define-fun |#19| () Bool (and |E@0| |E@1|))
+(define-fun |#20| () Bool (not |#19|))
+(assert |#20|)
+(assert |#18|)
+(check-sat)
+";
+        assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn names_each_kind_of_fact() {
+        let state = Atom::At(on(), 3);
+        let action = Atom::At(x(), 0);
+        assert_eq!(symbol(&state), "|T=On@3|");
+        assert_eq!(symbol(&action), "|T.x@0|");
+        assert_eq!(symbol(&Atom::At(event("E"), 12)), "|E@12|");
+        assert_eq!(symbol(&Atom::Feature("D".to_string())), "|feature D|");
+    }
+}
