@@ -113,10 +113,21 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
             firsts.push((source, definition));
         }
     }
+    // The first state value of each name, only so a reference to it as
+    // another kind of term can say what it is.
+    let mut value_names: BTreeMap<&str, (usize, &Text)> = BTreeMap::new();
+    for &(source, definition) in &firsts {
+        if let Definition::State(group) = definition {
+            for value in &group.values {
+                value_names.entry(&value.text).or_insert((source, value));
+            }
+        }
+    }
     let mut names = Names {
         files,
         defined,
         group_names,
+        value_names,
         told: BTreeMap::new(),
         found: diagnostics,
     };
@@ -188,6 +199,7 @@ struct Names<'a> {
     files: &'a [File<'a>],
     defined: BTreeMap<&'a str, Placed<'a>>,
     group_names: BTreeMap<&'a str, Placed<'a>>,
+    value_names: BTreeMap<&'a str, (usize, &'a Text)>,
     /// Each file and source a diagnostic has told to import, with that
     /// diagnostic's index in `found`, so a file that uses many names from
     /// one module hears of it once, at the first of them.
@@ -284,7 +296,14 @@ impl<'a> Names<'a> {
             .or_else(|| self.group_names.get(name.as_str()))
             .copied();
         let Some((source, definition)) = found else {
-            if !self.files[file].incomplete {
+            // Names only the kind, never the value's owner, so many such
+            // references keep memory linear.
+            if let Some(&(source, value)) = self.value_names.get(name.as_str()) {
+                let message = format!("`{name}` is a state value, not {}", with_article(kind));
+                let defined_here = vec![related(source, value, "defined here")];
+                self.found
+                    .push((file, at(reference, message, label, defined_here)));
+            } else if !self.files[file].incomplete {
                 let message = format!("`{name}` is not defined");
                 self.found
                     .push((file, at(reference, message, label, Vec::new())));
@@ -1462,5 +1481,57 @@ mod tests {
                 "`Fresh` is not a state of `Top`",
             ]
         );
+    }
+
+    #[test]
+    fn a_state_value_in_another_place_says_it_is_a_state_value() {
+        let src = "class T\nstate M of T = Idle\nclass U\nstate N of U = Idle\nclass S : Idle\n\
+                   action go\nreq A { while Idle is On when Idle the Idle shall go }";
+        let diagnostics = checked(src);
+        let first = src.find("Idle").unwrap();
+        let shown: Vec<(&str, &str, usize)> = diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    d.message.as_str(),
+                    d.label.as_str(),
+                    d.related[0].span.start,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "`Idle` is a state value, not a class",
+                    "a superclass must be a class",
+                    first
+                ),
+                (
+                    "`Idle` is a state value, not a class",
+                    "a state's subject must be a class",
+                    first
+                ),
+                (
+                    "`Idle` is a state value, not an event",
+                    "expected an event",
+                    first
+                ),
+                (
+                    "`Idle` is a state value, not a class",
+                    "the system must be a class",
+                    first
+                ),
+            ]
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.related[0].label == "defined here")
+        );
+        // A name that is a class as well as a value is the class.
+        let src =
+            "class Idle\nclass T\nstate M of T = Idle\naction go\nreq A { the Idle shall go }";
+        assert_eq!(checked(src), []);
     }
 }
