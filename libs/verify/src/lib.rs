@@ -10,7 +10,10 @@
 //! paper's proof also has it, although Definition 4.9 as printed needs the
 //! scope to open; and `persisted`, which the paper's scopes lack, looks
 //! back only to tick 0, although FRET's manual says it cannot hold that
-//! early. It is the reference that encodings are tested against, so it
+//! early. A third is entail's own: `eventually` is never due in a scope
+//! interval still open at the trace's last tick, since a bounded trace is
+//! only the start of a run, where the paper ends the interval with the
+//! trace. It is the reference that encodings are tested against, so it
 //! favours plain loops that read like the definitions over speed.
 //!
 //! A run keeps two assumptions, and [`evaluate`] reports a trace that
@@ -23,7 +26,10 @@
 //! its tests compute each formula on random traces and compare it with
 //! [`evaluate`]. [`search`] asks a [`Solver`], the port an adapter
 //! implements, for a trace that keeps both assumptions and breaks a
-//! requirement, and confirms any it gets with [`evaluate`].
+//! requirement, and confirms any it gets with [`evaluate`]. [`applies`]
+//! says whether a trace tests a requirement rather than meeting it
+//! vacuously, and [`vacuity`] asks the solver whether one can apply in a
+//! run that meets the others.
 //!
 //! The FRET mapping: a `while` clause is FRET's `in` scope over the
 //! conjunction of its states, and `while S is X for d` is FRET's
@@ -49,9 +55,9 @@ mod smt;
 mod solve;
 mod tick;
 
-pub use eval::{Trace, Verdict, evaluate};
+pub use eval::{Trace, Verdict, applies, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
 pub use groups::{Group, groups};
 pub use smt::{Encoding, Term};
-pub use solve::{Answer, Search, Solver, search};
+pub use solve::{Answer, Search, Solver, Vacuity, search, vacuity};
 pub use tick::tick;

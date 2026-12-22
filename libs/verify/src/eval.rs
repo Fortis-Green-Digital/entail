@@ -26,7 +26,8 @@ pub enum Verdict {
     /// The response failed for the trigger at tick `trigger`, as tick `at`
     /// shows: the first tick it was wrong at, or for a deadline the tick
     /// that settles it. That is the last tick it could have come at for
-    /// `within`, `between`, `eventually`, and `every`, and the stop it had
+    /// `within`, `between`, and `every`, the end of a scope interval that
+    /// closed before the trace ended for `eventually`, and the stop it had
     /// to come before for `before`. A response that comes too early for
     /// `after` or `between` fails at that tick.
     Fails {
@@ -96,6 +97,35 @@ pub fn evaluate(formal: &Formal, groups: &[Group], trace: &Trace) -> Verdict {
         }
     }
     Verdict::Holds
+}
+
+/// Whether `formal` applies on `trace`: its product has its features, and
+/// in some scope interval a trigger occurs whose obligation fits inside the
+/// interval, so the trace tests the requirement rather than meeting it
+/// vacuously. For `within d` that needs `t + d` in the interval, for
+/// `between lo and hi` `t + hi`, for `every d` the first window of `d`
+/// ticks, for `before E` an `E` after the trigger, and for `eventually`
+/// an interval that closes before the trace ends, since only then can the
+/// response fall due. Any other timing needs only the trigger, though
+/// `for d` and `after d` may then be judged on a window the trace cuts
+/// short. `between` counts only with its whole window, even though its
+/// ban on an early response can fail before `t + hi`: the trace length
+/// `Formal::ticks` picks always fits `hi`, so the stricter rule costs
+/// nothing there. It reads a trace as [`evaluate`] does, so it
+/// means what it says only on a trace that `evaluate` judges.
+pub fn applies(formal: &Formal, trace: &Trace) -> bool {
+    if !formal.features.iter().all(|f| trace.features.contains(f)) {
+        return false;
+    }
+    scope(formal, trace).into_iter().any(|interval| {
+        let check = Interval {
+            formal,
+            trace,
+            lb: *interval.start(),
+            ub: *interval.end(),
+        };
+        check.applied()
+    })
 }
 
 /// The scope's intervals: maximal runs of ticks where every mode holds,
@@ -188,6 +218,26 @@ impl Interval<'_> {
         ticks.find(|&j| self.res(j))
     }
 
+    /// Whether a trigger in the interval has its whole obligation in it,
+    /// as [`applies`] says.
+    fn applied(&self) -> bool {
+        let triggers = self.edges(self.formal.trigger.as_ref());
+        let ub = self.ub;
+        let stops = match &self.formal.timing {
+            Timing::Before(event) => self.edges(Some(event)),
+            _ => Vec::new(),
+        };
+        let closed = ub + 1 < self.trace.ticks.len();
+        let fits = |t: usize| match &self.formal.timing {
+            Timing::Within(d) | Timing::Between(_, d) => ahead(t, *d, ub).is_some(),
+            Timing::Every(d) => ahead(t, d.saturating_sub(1), ub).is_some(),
+            Timing::Before(_) => self.first_stop(&stops, t) <= ub,
+            Timing::Eventually => closed,
+            _ => true,
+        };
+        triggers.into_iter().any(fits)
+    }
+
     /// The first trigger the response fails for, and the tick that shows
     /// it, if any: Figure 4 of the paper, for the interval.
     fn failure(&self) -> Option<(usize, usize)> {
@@ -199,7 +249,12 @@ impl Interval<'_> {
             Timing::Immediately => triggers.iter().find(|&&t| !self.res(t)).map(|&t| (t, t)),
             Timing::Always => (first..=ub).find(|&j| !self.res(j)).map(|j| (first, j)),
             Timing::Never => (first..=ub).find(|&j| self.res(j)).map(|j| (first, j)),
-            Timing::Eventually => missing(last..=ub).then_some((last, ub)),
+            // An interval still open at the trace's last tick may close
+            // later, so the response may still come.
+            Timing::Eventually => {
+                let closed = ub + 1 < self.trace.ticks.len();
+                (closed && missing(last..=ub)).then_some((last, ub))
+            }
             Timing::Within(d) => triggers.iter().find_map(|&t| {
                 let end = ahead(t, *d, ub)?;
                 missing(t..=end).then_some((t, end))
@@ -373,11 +428,40 @@ mod tests {
 
     #[test]
     fn eventually_needs_the_response_after_the_last_trigger() {
+        // A scope interval that closes before the trace ends settles it.
+        let eventually = scoped(formal(Some("E"), Timing::Eventually), 0);
+        let run = |e, res| {
+            let rows = [(on(), "xxxxxx.."), (event("E"), e), (x(), res)];
+            evaluate(&eventually, &[], &trace(&rows))
+        };
+        assert_eq!(run(".x..x...", "....x..."), Verdict::Holds);
+        assert_eq!(run(".x..x...", ".....x.."), Verdict::Holds);
+        assert_eq!(run(".x..x...", "...x...."), fails(4, 5));
+        assert_eq!(run(".x..x...", "......x."), fails(4, 5));
+        assert_eq!(run("........", "xxxxxxxx"), Verdict::Holds);
+    }
+
+    #[test]
+    fn eventually_is_never_due_in_an_interval_open_at_the_end() {
+        // The run may go on past the trace, and the response with it.
         let timing = || Timing::Eventually;
-        assert_eq!(on_e(timing(), ".x..x...", "......x."), Verdict::Holds);
-        assert_eq!(on_e(timing(), ".x..x...", "....x..."), Verdict::Holds);
-        assert_eq!(on_e(timing(), ".x..x...", "...x...."), fails(4, 7));
-        assert_eq!(on_e(timing(), "........", "xxxxxxxx"), Verdict::Holds);
+        assert_eq!(on_e(timing(), ".x..x...", "...x...."), Verdict::Holds);
+        assert_eq!(on_e(timing(), ".......x", "........"), Verdict::Holds);
+        // Open at the last tick only, from a trigger in an earlier tick of
+        // the same interval.
+        let eventually = scoped(formal(Some("E"), Timing::Eventually), 0);
+        let rows = [
+            (on(), "..xxxxxx"),
+            (event("E"), "...x...."),
+            (x(), "........"),
+        ];
+        assert_eq!(evaluate(&eventually, &[], &trace(&rows)), Verdict::Holds);
+        let rows = [
+            (on(), "..xxxxx."),
+            (event("E"), "...x...."),
+            (x(), "........"),
+        ];
+        assert_eq!(evaluate(&eventually, &[], &trace(&rows)), fails(3, 6));
     }
 
     #[test]
@@ -700,6 +784,62 @@ mod tests {
             evaluate(&always, &groups, &Trace::default()),
             Verdict::Holds
         );
+    }
+
+    #[test]
+    fn applies_when_a_trigger_has_its_whole_obligation_in_scope() {
+        let on_e = |timing: Timing, e: &str| {
+            applies(&formal(Some("E"), timing), &trace(&[(event("E"), e)]))
+        };
+        assert!(on_e(Timing::Immediately, "...x"));
+        assert!(!on_e(Timing::Immediately, "...."));
+        // `eventually` only where its interval closes inside the trace,
+        // since an open one is never due.
+        assert!(!on_e(Timing::Eventually, "...x"));
+        let eventually = scoped(formal(Some("E"), Timing::Eventually), 0);
+        let run = |on_ticks, e| applies(&eventually, &trace(&[(on(), on_ticks), (event("E"), e)]));
+        assert!(run(".xx.", ".x.."));
+        assert!(run(".xx.", "..x."));
+        assert!(!run("..xx", "..x."));
+        assert!(!run(".xx.", "...."));
+        // One closed interval is enough, after an open one in the order.
+        assert!(run("xx.x", "x..x"));
+        assert!(!run("xx.x", "...x"));
+        // A deadline at the last tick fits, and one past it does not, for
+        // any trigger.
+        assert!(on_e(Timing::Within(2), ".x.."));
+        assert!(!on_e(Timing::Within(2), "..x."));
+        assert!(on_e(Timing::Within(2), "x.x."));
+        assert!(on_e(Timing::Between(3, 3), "x..."));
+        assert!(!on_e(Timing::Between(0, 4), "x..."));
+        // `every d` needs one window of `d` ticks, so `d - 1` after it.
+        assert!(on_e(Timing::Every(4), "x..."));
+        assert!(!on_e(Timing::Every(4), ".x.."));
+        assert!(on_e(Timing::Every(0), "...x"));
+        assert!(!on_e(Timing::Within(u64::MAX), "x..."));
+        // `before S` needs `S` strictly after the trigger.
+        let before = formal(Some("E"), Timing::Before("S".to_string()));
+        let run = |e, s| applies(&before, &trace(&[(event("E"), e), (event("S"), s)]));
+        assert!(run(".x..", "...x"));
+        assert!(!run(".x..", ".x.."));
+        assert!(!run("..x.", "x..."));
+        // The scope must be open at the trigger and through the window.
+        let within = scoped(formal(Some("E"), Timing::Within(1)), 0);
+        let run = |on_ticks, e| applies(&within, &trace(&[(on(), on_ticks), (event("E"), e)]));
+        assert!(run(".xx.", ".x.."));
+        assert!(!run(".x.x", ".x.."));
+        assert!(!run("..xx", ".x.."));
+        // With no trigger, the start of an interval; with features, only in
+        // a product that has them.
+        let always = scoped(formal(None, Timing::Always), 0);
+        assert!(applies(&always, &trace(&[(on(), "..x.")])));
+        assert!(!applies(&always, &trace(&[(on(), "....")])));
+        let mut featured = formal(None, Timing::Always);
+        featured.features.push("Display".to_string());
+        let mut run = trace(&[(x(), "..")]);
+        assert!(!applies(&featured, &run));
+        run.features.insert("Display".to_string());
+        assert!(applies(&featured, &run));
     }
 
     #[test]

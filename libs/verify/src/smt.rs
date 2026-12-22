@@ -204,6 +204,27 @@ impl Encoding {
         Term(self.implies(features, body))
     }
 
+    /// That `formal` applies on the run, as [`crate::applies`] judges a
+    /// trace that keeps [`Encoding::quiet`]: its features are on, and some
+    /// trigger in its scope has its whole obligation inside the scope
+    /// interval and the encoding.
+    pub fn applies(&mut self, formal: &Formal) -> Term {
+        let open = scope(self, formal);
+        let mut r = Unrolled {
+            encoding: self,
+            formal,
+            open,
+        };
+        let body = r.applied();
+        let features = formal
+            .features
+            .iter()
+            .map(|f| self.atom(Atom::Feature(f.clone())))
+            .collect();
+        let features = self.and(features);
+        Term(self.and(Vec::from([features, body])))
+    }
+
     /// The names of the encoding's constants, as [`Encoding::smt_lib`]
     /// declares them, bars included.
     pub(crate) fn constants(&self) -> Vec<String> {
@@ -441,6 +462,56 @@ impl Unrolled<'_> {
         armed
     }
 
+    /// Whether some trigger has its whole obligation in its interval:
+    /// `eval.rs`'s `applied`, over every interval at once.
+    fn applied(&mut self) -> usize {
+        let n = self.n();
+        let trigger = self.formal.trigger.clone();
+        let timing = self.formal.timing.clone();
+        // Built from the end back, for the two timings that need it: for
+        // `before E`, whether from each tick the interval stays open up to
+        // an `E`, which is an edge, given `quiet`; for `eventually`,
+        // whether the interval closes at or after each tick, inside the
+        // trace. A trigger is in scope, so the first tick after it that is
+        // out of scope ends its interval.
+        let mut reach = Vec::new();
+        if matches!(timing, Timing::Before(_) | Timing::Eventually) {
+            reach = vec![self.encoding.or(Vec::new()); n + 1];
+            for j in (0..n).rev() {
+                reach[j] = match &timing {
+                    Timing::Before(event) => {
+                        let stops = self.encoding.at(&Fact::Event(event.clone()), j);
+                        let go = self.encoding.or(Vec::from([stops, reach[j + 1]]));
+                        self.encoding.and(Vec::from([self.open[j], go]))
+                    }
+                    _ => {
+                        let out = self.encoding.negate(self.open[j]);
+                        self.encoding.or(Vec::from([out, reach[j + 1]]))
+                    }
+                };
+            }
+        }
+        let mut parts = Vec::new();
+        for t in 0..n {
+            let window = match &timing {
+                Timing::Within(d) | Timing::Between(_, d) => Some(*d),
+                Timing::Every(d) => Some(d.saturating_sub(1)),
+                _ => None,
+            };
+            let fit = match (&timing, window) {
+                (_, Some(d)) => {
+                    let Some(d) = self.ahead(t, d) else { continue };
+                    self.span(t, d)
+                }
+                (Timing::Before(_) | Timing::Eventually, None) => reach[t + 1],
+                _ => self.encoding.and(Vec::new()),
+            };
+            let edge = self.edge(trigger.as_ref(), t);
+            parts.push(self.encoding.and(Vec::from([edge, fit])));
+        }
+        self.encoding.or(parts)
+    }
+
     /// The requirement inside its features: every trigger's obligation.
     fn body(&mut self) -> usize {
         let n = self.n();
@@ -464,7 +535,8 @@ impl Unrolled<'_> {
             }
             Timing::Eventually => {
                 // Whether the response holds somewhere from each tick to
-                // the end of its interval, built from the end back.
+                // the end of its interval, or the interval is still open
+                // at the last tick, built from the end back.
                 let mut later = vec![0; n];
                 for t in (0..n).rev() {
                     let res = self.res(t);
@@ -473,7 +545,7 @@ impl Unrolled<'_> {
                             let on = self.encoding.and(Vec::from([self.open[t + 1], next]));
                             self.encoding.or(Vec::from([res, on]))
                         }
-                        None => res,
+                        None => self.encoding.and(Vec::new()),
                     };
                 }
                 for (t, &trig) in triggers.iter().enumerate() {
@@ -743,11 +815,13 @@ mod tests {
     fn the_encoding_agrees_with_the_evaluator() {
         let mut seed = 7;
         let mut seen = [0usize; 3];
+        let mut applying = [0usize; 2];
         for formal in formals() {
             for n in (0..9).chain([12, 16, 17]) {
                 let mut encoding = Encoding::over(n);
                 let holds = encoding.holds(&formal);
                 let quiet = encoding.quiet(&formal);
+                let applies = encoding.applies(&formal);
                 for _ in 0..6 {
                     let trace = random_trace(&mut seed, n);
                     let verdict = evaluate(&formal, &[], &trace);
@@ -757,6 +831,9 @@ mod tests {
                     if !burst {
                         let expected = verdict == Verdict::Holds;
                         assert_eq!(encoding.value(holds, &trace), expected, "{}", context());
+                        let applied = crate::eval::applies(&formal, &trace);
+                        assert_eq!(encoding.value(applies, &trace), applied, "{}", context());
+                        applying[usize::from(applied)] += 1;
                     }
                     let kind = match verdict {
                         Verdict::Holds => 0,
@@ -768,9 +845,15 @@ mod tests {
                 }
             }
         }
-        // The traces exercise every verdict, not mostly one.
+        // The traces exercise every verdict, not mostly one, and both
+        // answers to whether the requirement applies.
         let total: usize = seen.iter().sum();
         assert!(seen.iter().all(|&count| count > total / 8), "{seen:?}");
+        let total: usize = applying.iter().sum();
+        assert!(
+            applying.iter().all(|&count| count > total / 8),
+            "{applying:?}"
+        );
     }
 
     #[test]

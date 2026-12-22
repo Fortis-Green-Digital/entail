@@ -208,7 +208,9 @@ fn tokens(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entail_verify::{Fact, Formal, Search, Timing, evaluate, search};
+    use entail_verify::{
+        Fact, Formal, Group, Mode, Search, Timing, Vacuity, applies, evaluate, search, vacuity,
+    };
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -339,6 +341,37 @@ mod tests {
             search(&formal(Timing::Always), &[], 0, &mut z3).unwrap(),
             Search::Holds
         );
+    }
+
+    #[test]
+    fn z3_tells_a_requirement_that_can_apply_from_a_vacuous_one() {
+        let mut z3 = Z3::on_path();
+        let state = |value: &str| Fact::State {
+            subject: "T".to_string(),
+            value: value.to_string(),
+        };
+        let mode = Group {
+            subject: "T".to_string(),
+            name: "Mode".to_string(),
+            values: Vec::from(["On".to_string(), "Off".to_string()]),
+            input: false,
+        };
+        let mut on_x = formal(Timing::Within(2));
+        on_x.scope.push(Mode {
+            fact: state("On"),
+            held: 0,
+        });
+        let mut off = formal(Timing::Always);
+        off.trigger = None;
+        off.response = state("Off");
+        let groups = [mode];
+        let found = vacuity(&on_x, &[], &groups, 8, &mut z3).unwrap();
+        let Vacuity::Applies { trace } = found else {
+            panic!("{found:?}");
+        };
+        assert!(applies(&on_x, &trace));
+        let found = vacuity(&on_x, &[off], &groups, 8, &mut z3).unwrap();
+        assert_eq!(found, Vacuity::Vacuous);
     }
 
     /// A stand-in for z3: the script `name` in `fixtures/`. They are

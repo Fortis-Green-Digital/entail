@@ -22,7 +22,8 @@ libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 Encoding unrolls it over N ticks and prints SMT-LIB;
                 groups() lists each subject's exclusive state groups;
                 search() asks the Solver port for a breaking trace and
-                confirms it with evaluate();
+                confirms it with evaluate(); vacuity() asks whether a
+                requirement can apply beside the others;
                 tick() derives the tick from every duration
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
                 its tests run the real z3 and stand-in scripts in fixtures/
@@ -136,13 +137,23 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   Conrad et al., CPP 2022 (Definitions 4.5 to 4.9), and reports a trace
   that breaks that assumption instead of judging it. Where FRET's
   generated formula and that definition disagree, as for a `before` stop
-  on the trigger's own tick, the definition wins. Two choices come from
+  on the trigger's own tick, the definition wins. Three choices come from
   elsewhere. A scope that never opens holds vacuously, as FRET's formulas
   and the paper's proof have it, although Definition 4.9 as printed
   needs the scope to open. `persisted` looks back only to tick 0, as
   FRET's generated `H[0, d]` does, although FRET's manual says it cannot
   hold within `d` ticks of the start; the paper's scopes have no
-  `persisted`. FRET's other scopes (`before`,
+  `persisted`. And `eventually` is never due in a scope interval still
+  open at a trace's last tick, because a bounded trace is a prefix of a
+  run that may go on, and could otherwise fake a conflict; the paper
+  ends the interval with the trace. A requirement applies on a trace
+  (`applies`) when a trigger fires in scope with its whole window,
+  `within`'s or `between`'s deadline, `every`'s first window,
+  `before`'s stop, or for `eventually` the interval's end, inside the
+  trace, so an `eventually` with no scope never applies; `for` and
+  `after` apply on a window the trace cuts short, and `vacuity` asks the solver
+  whether it can in a run that meets every other requirement; if not,
+  it holds only vacuously. FRET's other scopes (`before`,
   `after`, `only`) wait until a spec needs them. The SMT encoding
   (`Encoding`) is tested against `evaluate`, never ported from FRET's
   formulas: its tests compute every timing's formula on random traces

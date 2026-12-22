@@ -3,7 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::eval::{Trace, Verdict, evaluate};
+use crate::eval::{Trace, Verdict, applies, evaluate};
 use crate::formal::Formal;
 use crate::groups::Group;
 use crate::smt::Encoding;
@@ -96,6 +96,70 @@ pub fn search<S: Solver>(
     Ok(match evaluate(formal, groups, &trace) {
         Verdict::Fails { trigger, at } => Search::Breaks { trace, trigger, at },
         verdict => Search::Mismatch { trace, verdict },
+    })
+}
+
+/// Whether a requirement can apply in a run that meets the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vacuity {
+    /// In this trace, every other requirement holds and the requirement
+    /// applies, as [`applies`] says.
+    Applies { trace: Trace },
+    /// The solver found no trace of that many ticks, keeping the quiet-tick
+    /// assumption and one value of each group, where the others hold and
+    /// the requirement applies: within that bound it holds only
+    /// vacuously, which usually means a wrong state or event. An
+    /// `eventually` with no `while` scope is always vacuous, because no
+    /// bounded trace can show that its response never comes. A longer
+    /// trace still might let it apply, and this rests on the solver's word
+    /// alone.
+    Vacuous,
+    /// The solver could not decide.
+    Unknown,
+    /// The solver's model is a trace where the requirement does not apply,
+    /// or another requirement does not hold, or that [`evaluate`] does not
+    /// judge, so the solver, its adapter, or the encoding has a bug.
+    Mismatch { trace: Trace },
+}
+
+/// Asks `solver` whether `formal` can apply in a run `ticks` ticks long
+/// that meets every one of `others`, keeps the quiet-tick assumption for
+/// all of them, and holds exactly one value of each of `groups` at every
+/// tick. The solver chooses everything, events and features included,
+/// because the question is whether the requirement can ever apply. It
+/// checks any trace it gets with [`evaluate`] and [`applies`].
+pub fn vacuity<S: Solver>(
+    formal: &Formal,
+    others: &[Formal],
+    groups: &[Group],
+    ticks: usize,
+    solver: &mut S,
+) -> Result<Vacuity, S::Error> {
+    let mut encoding = Encoding::over(ticks);
+    let mut asserts = Vec::from([encoding.applies(formal), encoding.quiet(formal)]);
+    for other in others {
+        asserts.push(encoding.holds(other));
+        asserts.push(encoding.quiet(other));
+    }
+    asserts.push(encoding.exclusive(groups));
+    let script = encoding.smt_lib(&asserts);
+    let values = match solver.check(&script, &encoding.constants())? {
+        Answer::Sat(values) => values,
+        Answer::Unsat => return Ok(Vacuity::Vacuous),
+        Answer::Unknown => return Ok(Vacuity::Unknown),
+    };
+    let trace = encoding.trace(&values);
+    let judged = !matches!(
+        evaluate(formal, groups, &trace),
+        Verdict::Burst { .. } | Verdict::NotOneValue { .. }
+    );
+    let held = others
+        .iter()
+        .all(|other| evaluate(other, groups, &trace) == Verdict::Holds);
+    Ok(if judged && held && applies(formal, &trace) {
+        Vacuity::Applies { trace }
+    } else {
+        Vacuity::Mismatch { trace }
     })
 }
 
@@ -262,6 +326,11 @@ mod tests {
     fn finds_a_breaking_trace_exactly_when_one_exists() {
         let mut featured = formal(None, Timing::Always);
         featured.features.push("D".to_string());
+        let mut eventually = formal(Some("E"), Timing::Eventually);
+        eventually.scope.push(Mode {
+            fact: on(),
+            held: 0,
+        });
         let mut scoped = formal(Some("E"), Timing::Within(1));
         scoped.scope.push(Mode {
             fact: on(),
@@ -277,6 +346,9 @@ mod tests {
             formal(None, Timing::Every(2)),
             featured,
             scoped,
+            // Never due with no scope to close, and due once one does.
+            formal(Some("E"), Timing::Eventually),
+            eventually,
         ];
         let n = 3;
         let traces = every_trace(n);
@@ -298,7 +370,125 @@ mod tests {
                 }
             }
         }
-        assert_eq!(held, 1);
+        assert_eq!(held, 2);
+    }
+
+    fn off() -> Fact {
+        Fact::State {
+            subject: "T".to_string(),
+            value: "Off".to_string(),
+        }
+    }
+
+    fn mode() -> Group {
+        Group {
+            subject: "T".to_string(),
+            name: "Mode".to_string(),
+            values: ["On".to_string(), "Off".to_string()].into(),
+            input: false,
+        }
+    }
+
+    #[test]
+    fn a_requirement_whose_scope_the_others_rule_out_is_vacuous() {
+        // `while T is On the T shall x immediately`, beside `the T shall be
+        // Off`: with one value of `Mode` at a time, T is never On.
+        let mut on_x = formal(None, Timing::Immediately);
+        on_x.scope.push(Mode {
+            fact: on(),
+            held: 0,
+        });
+        let mut always_off = formal(None, Timing::Always);
+        always_off.response = off();
+        let others = [always_off];
+        for downward in [false, true] {
+            let mut brute = Brute { downward };
+            let found = vacuity(&on_x, &others, &[mode()], 3, &mut brute);
+            assert_eq!(found, Ok(Vacuity::Vacuous));
+            // Alone, or without the group, it can apply.
+            for (others, groups) in [(&[][..], &[mode()][..]), (&others[..], &[][..])] {
+                let found = vacuity(&on_x, others, groups, 3, &mut brute).unwrap();
+                let Vacuity::Applies { trace } = found else {
+                    panic!("{found:?}");
+                };
+                assert!(trace.ticks.iter().any(|t| t.contains(&on())));
+                assert!(applies(&on_x, &trace));
+            }
+        }
+    }
+
+    #[test]
+    fn a_deadline_past_the_trace_never_applies() {
+        for downward in [false, true] {
+            let mut brute = Brute { downward };
+            let late = formal(Some("E"), Timing::Within(3));
+            assert_eq!(
+                vacuity(&late, &[], &[], 3, &mut brute),
+                Ok(Vacuity::Vacuous)
+            );
+            let due = formal(Some("E"), Timing::Within(2));
+            let found = vacuity(&due, &[], &[], 3, &mut brute).unwrap();
+            assert!(matches!(found, Vacuity::Applies { .. }), "{found:?}");
+            // An `eventually` with no scope to close is never due, so it
+            // is vacuous within any bound; with a scope that can close, it
+            // can apply.
+            let eventually = formal(Some("E"), Timing::Eventually);
+            assert_eq!(
+                vacuity(&eventually, &[], &[], 3, &mut brute),
+                Ok(Vacuity::Vacuous)
+            );
+            let mut scoped = eventually.clone();
+            scoped.scope.push(Mode {
+                fact: on(),
+                held: 0,
+            });
+            let found = vacuity(&scoped, &[], &[], 3, &mut brute).unwrap();
+            let Vacuity::Applies { trace } = found else {
+                panic!("{found:?}");
+            };
+            assert!(applies(&scoped, &trace));
+            assert!(trace.ticks.iter().any(|t| !t.contains(&on())));
+        }
+    }
+
+    #[test]
+    fn flags_a_model_that_does_not_show_it_applying() {
+        let immediately = formal(Some("E"), Timing::Immediately);
+        let never = [formal(None, Timing::Never)];
+        let check = |others: &[Formal], named| {
+            let found = vacuity(&immediately, others, &[], 2, &mut Named(named)).unwrap();
+            matches!(found, Vacuity::Mismatch { .. })
+        };
+        // No trigger, so it does not apply.
+        assert!(check(&[], &[]));
+        assert!(!check(&[], &["|E@0|"]));
+        // Another requirement fails.
+        assert!(check(&never, &["|E@0|", "|T.x@0|"]));
+        assert!(!check(&never, &["|E@0|"]));
+        // A burst of its trigger, or two values of a group.
+        assert!(check(&[], &["|E@0|", "|E@1|"]));
+        let mut held = immediately.clone();
+        held.response = on();
+        let found = vacuity(
+            &held,
+            &[],
+            &[mode()],
+            1,
+            &mut Named(&["|E@0|", "|T=On@0|", "|T=Off@0|"]),
+        );
+        assert!(matches!(found, Ok(Vacuity::Mismatch { .. })), "{found:?}");
+        let found = vacuity(&held, &[], &[mode()], 1, &mut Named(&["|E@0|", "|T=On@0|"]));
+        assert!(matches!(found, Ok(Vacuity::Applies { .. })), "{found:?}");
+        let mut unknown = Fixed(Ok(Answer::Unknown));
+        assert_eq!(
+            vacuity(&immediately, &[], &[], 2, &mut unknown),
+            Ok(Vacuity::Unknown)
+        );
+        let mut broken = Fixed(Err("no z3"));
+        assert_eq!(
+            vacuity(&immediately, &[], &[], 2, &mut broken),
+            Err("no z3")
+        );
     }
 
     #[test]

@@ -42,7 +42,9 @@ pub enum Timing {
     /// At the trigger's tick.
     Immediately,
     /// At least once from the last trigger to the end of the scope
-    /// interval.
+    /// interval. An interval that runs to the end of the trace may close
+    /// later, so there it is never due: a bounded trace cannot show that
+    /// the response never comes.
     Eventually,
     /// At every tick from the first trigger to the end of the interval.
     Always,
