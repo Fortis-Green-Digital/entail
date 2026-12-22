@@ -39,8 +39,10 @@ mod eval;
 mod formal;
 mod smt;
 mod solve;
+mod tick;
 
 pub use eval::{Trace, Verdict, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Search, Solver, search};
+pub use tick::tick;

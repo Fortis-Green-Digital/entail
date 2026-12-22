@@ -88,9 +88,26 @@ pub struct Formal {
     pub response: Fact,
 }
 
+impl Formal {
+    /// How many ticks a check of it runs over: twice its longest duration,
+    /// a `while` state's `held` included, plus two, so that two whole
+    /// obligations fit one after the other. Two with no duration.
+    pub fn ticks(&self) -> u64 {
+        let held = self.scope.iter().map(|mode| mode.held);
+        let timed = match self.timing {
+            Timing::Within(d) | Timing::For(d) | Timing::After(d) | Timing::Every(d) => d,
+            Timing::Between(_, hi) => hi,
+            _ => 0,
+        };
+        let longest = held.fold(timed, u64::max);
+        longest.saturating_mul(2).saturating_add(2)
+    }
+}
+
 /// `requirement` in FRET's form, with each duration as a count of `tick`s.
-/// Returns `None` when `entail check` would flag it: a duration that is
-/// not a whole number of ticks, or an action that nothing says when to do.
+/// Returns `None` when a duration is not a whole number of `tick`s, which
+/// cannot happen with the tick [`tick`](crate::tick) derives, or when
+/// `entail check` would flag it: an action that nothing says when to do.
 pub fn formalize(requirement: &Requirement, tick: NonZeroU64) -> Option<Formal> {
     let ticks = |duration: &Duration| {
         let whole = duration.nanos.is_multiple_of(tick.get());
@@ -275,6 +292,33 @@ mod tests {
         );
         // `entail check` flags an action that nothing says when to do.
         assert_eq!(timing("req A { the T shall x }"), None);
+    }
+
+    #[test]
+    fn needs_twice_its_longest_duration_plus_two_ticks() {
+        let ticks = |src: &str| formal(src).unwrap().ticks();
+        assert_eq!(ticks("req A { when E the T shall x within 300 ms }"), 8);
+        assert_eq!(ticks("req A { when E the T shall be On for 1 s }"), 22);
+        assert_eq!(ticks("req A { when E the T shall x after 2 s }"), 42);
+        assert_eq!(ticks("req A { the T shall x every 500 ms }"), 12);
+        // `between` needs its later bound.
+        assert_eq!(
+            ticks("req A { when E the T shall x between 3 s and 4 s }"),
+            82
+        );
+        // The longest wins, whether the scope's or the timing's.
+        let src = "req A { while T is On for 2 s and D is Shut for 700 ms \
+                   the T shall x every 1 s }";
+        assert_eq!(ticks(src), 42);
+        let src = "req A { while T is On for 200 ms the T shall x every 1 s }";
+        assert_eq!(ticks(src), 22);
+        assert_eq!(ticks("req A { when E the T shall x immediately }"), 2);
+        assert_eq!(ticks("req A { when E the T shall be On until F }"), 2);
+        let mut far = formal("req A { when E the T shall x within 1 s }").unwrap();
+        far.timing = Timing::Within(u64::MAX / 2 + 1);
+        assert_eq!(far.ticks(), u64::MAX);
+        far.timing = Timing::Within(u64::MAX / 2 - 1);
+        assert_eq!(far.ticks(), u64::MAX - 1);
     }
 
     #[test]

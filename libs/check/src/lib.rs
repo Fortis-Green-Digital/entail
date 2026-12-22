@@ -15,11 +15,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::num::NonZeroU64;
 
-use entail_dsl::{
-    Definition, Diagnostic, Duration, Related, Requirement, Response, Span, Spec, TimingKind,
-};
+use entail_dsl::{Definition, Diagnostic, Related, Requirement, Response, Span, Spec};
 
 mod ontology;
 
@@ -126,9 +123,7 @@ pub fn check_source(src: &str) -> Vec<Diagnostic> {
         role: Role::Spec,
         reported: true,
     };
-    check_sources(&[source], false, None)
-        .pop()
-        .unwrap_or_default()
+    check_sources(&[source], false).pop().unwrap_or_default()
 }
 
 /// Parses and checks `sources` together, returning each one's diagnostics,
@@ -140,20 +135,12 @@ pub fn check_source(src: &str) -> Vec<Diagnostic> {
 /// all sources, and so are definition names; the first in `sources` order
 /// keeps its ID or name. A requirement in an ontology file, or a definition
 /// in a spec file, is an error.
-///
-/// `tick` is the project's tick in nanoseconds, if it sets one; every
-/// duration must then be a whole number of ticks.
-pub fn check_project(sources: &[Source], tick: Option<NonZeroU64>) -> Vec<Vec<Diagnostic>> {
-    check_sources(sources, true, tick)
+pub fn check_project(sources: &[Source]) -> Vec<Vec<Diagnostic>> {
+    check_sources(sources, true)
 }
 
-/// Checks `sources` together, holding each to its role if `roles`, and
-/// each duration to `tick` if there is one.
-fn check_sources(
-    sources: &[Source],
-    roles: bool,
-    tick: Option<NonZeroU64>,
-) -> Vec<Vec<Diagnostic>> {
+/// Checks `sources` together, holding each to its role if `roles`.
+fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
     let mut specs = Vec::new();
     let mut diagnostics = Vec::new();
     for (i, source) in sources.iter().enumerate() {
@@ -204,9 +191,6 @@ fn check_sources(
     for (file, found) in files.iter().zip(&mut diagnostics) {
         for requirement in file.requirements {
             untimed(requirement, found);
-            if let Some(tick) = tick {
-                off_tick(requirement, tick, found);
-            }
         }
     }
     duplicate_ids(&specs, &mut diagnostics);
@@ -486,48 +470,6 @@ fn untimed(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
     });
 }
 
-/// Flags each duration in `requirement` that is not a whole number of
-/// ticks, given the tick in nanoseconds.
-fn off_tick(requirement: &Requirement, tick: NonZeroU64, found: &mut Vec<Diagnostic>) {
-    let held = requirement.states.iter().filter_map(|s| s.held.as_ref());
-    let timed = requirement.timing.iter().flat_map(|t| match &t.kind {
-        TimingKind::Within(d)
-        | TimingKind::After(d)
-        | TimingKind::For(d)
-        | TimingKind::Every(d) => Vec::from([d]),
-        TimingKind::Between(lo, hi) => Vec::from([lo, hi]),
-        _ => Vec::new(),
-    });
-    for Duration { nanos, span } in held.chain(timed) {
-        if nanos % tick.get() == 0 {
-            continue;
-        }
-        found.push(Diagnostic {
-            message: "this duration is not a whole number of ticks".to_string(),
-            label: format!("make it a multiple of the tick, {}", shown(tick.get())),
-            span: span.clone(),
-            related: Vec::new(),
-        });
-    }
-}
-
-/// `nanos`, a whole number of milliseconds as every duration is, as an
-/// author would write it: in the largest unit it is a whole number of.
-fn shown(nanos: u64) -> String {
-    const MS: u64 = 1_000_000;
-    let (unit, per) = [
-        ("h", 3_600_000 * MS),
-        ("min", 60_000 * MS),
-        ("s", 1_000 * MS),
-    ]
-    .into_iter()
-    .find(|&(_, per)| nanos.is_multiple_of(per))
-    .unwrap_or(("ms", MS));
-    // Computed outside `format!`, so cargo-mutants can mutate it.
-    let count = nanos / per;
-    format!("{count} {unit}")
-}
-
 /// Flags each requirement whose ID an earlier one, in any source, uses.
 fn duplicate_ids(specs: &[Spec], diagnostics: &mut [Vec<Diagnostic>]) {
     let mut first = BTreeMap::new();
@@ -692,60 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn every_duration_is_a_whole_number_of_ticks() {
-        let sources = [
-            ontology("t", "class T\nevent E\nstate M of T = On | Off\naction log"),
-            spec(
-                "import t\n\
-                 req A { while T is On for 1250 ms the T shall log within 300 ms }\n\
-                 req B { when E the T shall be Off for 2 s }\n\
-                 req C { the T shall log every 100 ms }\n\
-                 req D { the T shall log after 1050 ms }\n\
-                 req F { when E the T shall log within 250 ms }\n\
-                 req G { when E the T shall log between 150 ms and 1 s }\n\
-                 req H { when E the T shall log between 1 s and 1450 ms }",
-            ),
-        ];
-        let tick = NonZeroU64::new(100_000_000);
-        let found = check_project(&sources, tick);
-        assert_eq!(
-            flagged(&sources, &found),
-            [
-                (1, "1250 ms"),
-                (1, "1050 ms"),
-                (1, "250 ms"),
-                (1, "150 ms"),
-                (1, "1450 ms")
-            ]
-        );
-        let d = &found[1][0];
-        assert_eq!(d.message, "this duration is not a whole number of ticks");
-        assert_eq!(d.label, "make it a multiple of the tick, 100 ms");
-        assert_eq!(check_project(&sources, None), [[], []]);
-        // A tick longer than a duration does not divide it either.
-        let found = check_project(&sources, NonZeroU64::new(3_000_000_000));
-        assert_eq!(found[1].len(), 10);
-        assert_eq!(found[1][0].label, "make it a multiple of the tick, 3 s");
-    }
-
-    #[test]
-    fn shows_a_tick_in_the_largest_unit_it_fills() {
-        const MS: u64 = 1_000_000;
-        for (nanos, text) in [
-            (7_200_000 * MS, "2 h"),
-            (5_400_000 * MS, "90 min"),
-            (120_000 * MS, "2 min"),
-            (1_500 * MS, "1500 ms"),
-            (3_000 * MS, "3 s"),
-            (MS, "1 ms"),
-            (61_000 * MS, "61 s"),
-            (3_601_000 * MS, "3601 s"),
-        ] {
-            assert_eq!(shown(nanos), text, "{nanos}");
-        }
-    }
-
-    #[test]
     fn reports_parse_and_check_diagnostics_in_source_order() {
         let src = r#"
             class Heater
@@ -768,7 +656,7 @@ mod tests {
             ontology("m", "class T\nevent E\nevent F\naction x"),
             spec("import m\nreq A { when E when F the T shall x }"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         let related = &found[1][0].related[0];
         assert_eq!(related.source, 1);
         assert_eq!(&sources[1].text[related.span.clone()], "when");
@@ -784,7 +672,7 @@ mod tests {
             spec("import h\nreq B-1 { the H shall z every 1 s }"),
             ontology("h", "class H\naction x\naction y\naction z"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(1, "A-1"), (2, "B-1")]);
         let related: Vec<(usize, usize)> = found
             .iter()
@@ -809,7 +697,7 @@ mod tests {
                 reported: true,
             },
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(
             flagged(&sources, &found),
             [(1, "hvac.sensors"), (1, "thermostat")]
@@ -834,7 +722,7 @@ mod tests {
             // Were imports of `b` to find this file, `a` would have no cycle.
             ontology("b", ""),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(0, "import b"), (2, "")]);
         let d = &found[2][0];
         assert_eq!(d.message, "two files are module `b`");
@@ -868,7 +756,7 @@ mod tests {
             ontology("c", "import d\nimport b\nimport c"),
             ontology("d", ""),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         // One cycle diagnostic, at its first file, and `c`'s self-import.
         // `c` imports `d`, outside the cycle, and the spec only uses it.
         assert_eq!(
@@ -896,7 +784,7 @@ mod tests {
             ontology("y", "import y\nimport z"),
             ontology("z", "import x"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         let x = &found[0][0];
         assert_eq!(x.message, "import cycle: `y` already depends on `x`");
         assert_eq!(
@@ -919,7 +807,7 @@ mod tests {
         ];
         sources[0].reported = false;
         sources[1].reported = false;
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(2, "import a")]);
         let d = &found[2][0];
         assert_eq!(d.message, "import cycle: `a` already depends on `c`");
@@ -933,14 +821,14 @@ mod tests {
         // Shown or not, a file before the one reported keeps its place.
         sources[1].reported = true;
         assert_eq!(
-            flagged(&sources, &check_project(&sources, None)),
+            flagged(&sources, &check_project(&sources)),
             [(1, "import c")]
         );
         // With no member shown, the first one still holds the diagnostic.
         sources[1].reported = false;
         sources[2].reported = false;
         assert_eq!(
-            flagged(&sources, &check_project(&sources, None)),
+            flagged(&sources, &check_project(&sources)),
             [(0, "import b")]
         );
     }
@@ -957,7 +845,7 @@ mod tests {
             ontology("y", "import z"),
             ontology("z", "import u"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(0, "import v")]);
         assert_eq!(
             steps(&sources, &found[0][0]),
@@ -977,7 +865,7 @@ mod tests {
             ontology("c", "import a"),
             ontology("b", "import c"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(0, "import b")]);
         assert_eq!(
             steps(&sources, &found[0][0]),
@@ -1041,7 +929,7 @@ mod tests {
                     }
                 }
             }
-            let found = check_project(&sources, None);
+            let found = check_project(&sources);
             let mut actual = Vec::new();
             for (u, d) in found.iter().enumerate() {
                 let lines: Vec<usize> = texts[u].match_indices("import").map(|(i, _)| i).collect();
@@ -1067,7 +955,7 @@ mod tests {
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
         let texts: Vec<String> = (0..n).map(|i| format!("import m{}", (i + 1) % n)).collect();
         let sources: Vec<Source> = (0..n).map(|i| ontology(&names[i], &texts[i])).collect();
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert!(found[1..].iter().all(|d| d.is_empty()));
         let [d] = found[0].as_slice() else {
             panic!("expected one diagnostic");
@@ -1087,7 +975,7 @@ mod tests {
             // diagnostic.
             ontology("c", "req C { the Ghost shall x }"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(
             flagged(&sources, &found),
             [(0, "req"), (2, "A"), (3, "req")]
@@ -1107,7 +995,7 @@ mod tests {
         let text = "class A : Missing\naction go(Missing)\nstate Mode of Missing = On\n\
                     event E\nfeature F\nreq R { the A shall go A every 1 s }";
         let sources = [spec(text)];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(
             flagged(&sources, &found),
             [
@@ -1151,7 +1039,7 @@ mod tests {
             ),
             spec("import thermostat\nreq R { the Thermostat shall log Device every 1 s }"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         // The cycle runs through both modules and is reported once, in the
         // file of the class that comes first. `devices` names `Thermostat`,
         // and the spec `Device`, without importing the module that defines
@@ -1202,7 +1090,7 @@ mod tests {
                  req D { the Device shall log every 1 s }",
             ),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         // `devices` is told once, at its first term, though the file names
         // two of its terms, three times; `modes` is told at its value.
         assert_eq!(flagged(&sources, &found), [(4, "Idle"), (4, "Fault")]);
@@ -1251,7 +1139,7 @@ mod tests {
             },
             spec("import a\nreq Z { the C shall go every 1 s }"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(
             flagged(&sources, &found),
             [(2, "A"), (2, "B"), (3, "B"), (3, "go"), (5, "C")]
@@ -1281,7 +1169,7 @@ mod tests {
                 "import mid\nclass Top : Base\nstate S of Base = On\naction a(Mid)",
             ),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(2, "Base")]);
         assert_eq!(
             found[2][0].message,
@@ -1301,7 +1189,7 @@ mod tests {
             .map(|i| format!("req R{i} {{ the X shall go every 1 s }}\n"))
             .collect();
         let sources = [ontology(&module, "class X\naction go"), spec(&text)];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(found[1].len(), 1);
     }
 
@@ -1312,7 +1200,7 @@ mod tests {
             ontology("m", "class B"),
             spec("import m\nreq R { the B shall go every 1 s }"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(1, ""), (2, "B")]);
         assert_eq!(
             found[2][0].message,
@@ -1333,7 +1221,7 @@ mod tests {
             // With every import found, the same value is flagged.
             spec("import m\nreq C { while T is Heating the T shall go every 1 s }"),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(1, "modes"), (2, "Heating")]);
     }
 
@@ -1347,7 +1235,7 @@ mod tests {
                 "import n\nreq A { while X is Idle the X shall go every 1 s }\nreq B { the X shall go every 1 s }",
             ),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(2, "Idle")]);
         let d = &found[2][0];
         assert_eq!(d.message, "`Idle` is defined in `m`; add `import m`");
@@ -1366,7 +1254,7 @@ mod tests {
                 "import n\nreq B { the X shall go every 1 s }\nreq A { while X is Idle the X shall go every 1 s }",
             ),
         ];
-        let found = check_project(&sources, None);
+        let found = check_project(&sources);
         assert_eq!(flagged(&sources, &found), [(2, "go")]);
     }
 }

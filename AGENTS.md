@@ -21,7 +21,8 @@ libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 evaluate() it on a finite trace, FRET's proven semantics;
                 Encoding unrolls it over N ticks and prints SMT-LIB;
                 search() asks the Solver port for a breaking trace and
-                confirms it with evaluate()
+                confirms it with evaluate();
+                tick() derives the tick from every duration
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
                 its tests run the real z3 and stand-in scripts in fixtures/
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
@@ -121,10 +122,15 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   and a state response holds always. A `while` state takes only `for d`,
   FRET's `persisted`. A duration is a whole
   number and `ms`, `s`, `min`, or `h`, held in nanoseconds, so the
-  shortest is 1 ms; `[time] tick` in `entail.toml` makes every duration
-  a whole number of ticks. Time is discrete ticks, and the verifier will
-  assume an event never fires on two adjacent ticks, so every occurrence
-  is its own rising edge and FRET's proven templates apply unchanged.
+  shortest is 1 ms. Time is discrete ticks, and the tick is always
+  derived: `libs/verify`'s `tick` takes the longest length that divides
+  every duration, which must also fit twice into the optional `[time]
+  event_gap`, the shortest time between two occurrences of one event. The
+  verifier will assume an event never fires on two adjacent ticks, so
+  every occurrence is its own rising edge and FRET's proven templates
+  apply unchanged. A check runs over twice a requirement's longest
+  duration in ticks plus two (`Formal::ticks`), and `[verify] max_ticks`,
+  256 by default, caps it: a requirement that needs more is left out.
   `libs/verify`'s `evaluate` follows the denotational semantics of
   Conrad et al., CPP 2022 (Definitions 4.5 to 4.9), and reports a trace
   that breaks that assumption instead of judging it. Where FRET's
@@ -191,7 +197,8 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   folder or file name). `entail.toml` has `[project] base_iri` (absolute,
   ending in `#` or `/`, only IRI characters), `[paths] specs` and
   `ontology`, defaulting to `["specs"]` and `["ontology"]`, and an optional
-  `[time] tick`, a duration such as `"100 ms"`, and an optional
+  `[time] event_gap`, a duration such as `"300 ms"`, an optional
+  `[verify] max_ticks`, at least 2, and an optional
   `[products]` table naming each product that ships with its features,
   such as `with-display = ["Display"]`; ontology roots may not overlap, so
   each file has one module name. Every feature a product lists must be a

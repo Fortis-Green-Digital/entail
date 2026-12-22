@@ -274,7 +274,6 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
             Home::Folder(folder) => Group {
                 roots: Vec::from([folder]),
                 given: named.unwrap_or_default(),
-                tick: None,
                 products: None,
             },
             Home::Project(toml) => {
@@ -330,7 +329,6 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                 Group {
                     roots: project.ontology,
                     given,
-                    tick: project.tick,
                     products,
                 }
             }
@@ -380,7 +378,7 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
     for &member in &loaded.reported {
         sources[member].reported = true;
     }
-    let mut checked = entail_check::check_project(&sources, group.tick);
+    let mut checked = entail_check::check_project(&sources);
     let listed = group.products.as_ref();
     let products = listed.map(|listed| product_problems(&sources, &listed.products));
     for member in loaded.reported {
@@ -878,40 +876,6 @@ pub(crate) mod tests {
                 entry("two/t.spec.entail", &["cannot find module `devices`"]),
             ]
         );
-    }
-
-    #[test]
-    fn the_projects_tick_applies_to_its_files_but_not_to_others() {
-        let files = [
-            ("t.onto.entail", "class T\nevent E\naction x"),
-            (
-                "a.spec.entail",
-                "import t\nreq A { when E the T shall x within 150 ms }",
-            ),
-        ];
-        let dir = tree(
-            "tick",
-            &[
-                (
-                    "entail.toml",
-                    "[project]\nbase_iri = \"https://example.com/t#\"\n\
-                     [paths]\nspecs = [\".\"]\nontology = [\".\"]\n\
-                     [time]\ntick = \"100 ms\"\n",
-                ),
-                files[0],
-                files[1],
-            ],
-        );
-        let off = "this duration is not a whole number of ticks";
-        let (code, report) = json(&dir, &[]);
-        assert_eq!(code, ExitCode::FAILURE);
-        assert_eq!(
-            summary(&report),
-            [entry("a.spec.entail", &[off]), entry("t.onto.entail", &[])]
-        );
-        // A file in no project has no tick.
-        let loose = tree("tick-loose", &files);
-        assert_eq!(json(&loose, &["a.spec.entail"]).0, ExitCode::SUCCESS);
     }
 
     #[test]
