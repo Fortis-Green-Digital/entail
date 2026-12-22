@@ -22,6 +22,8 @@ libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 Encoding unrolls it over N ticks and prints SMT-LIB;
                 search() asks the Solver port for a breaking trace and
                 confirms it with evaluate()
+adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
+                its tests run the real z3 and stand-in scripts in fixtures/
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
@@ -30,11 +32,10 @@ examples/       a small project: entail.toml, ontology/, specs/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
-the DSL), `libs/ontology` (AST → RDF/OWL), `adapters/z3` (implements
-`libs/verify`'s `Solver` by running the z3 binary), `libs/codegen` (type
-emitters that return text; the CLI writes the files). `.agents/setup`
-installs z3 5.5.0 into `~/.local/bin`, pinned by sha256, so the adapter's
-own tests can run it and kill its mutants. It takes the binary from the
+the DSL), `libs/ontology` (AST → RDF/OWL), `libs/codegen` (type emitters
+that return text; the CLI writes the files). `.agents/setup` installs z3
+5.5.0 into `~/.local/bin`, pinned by sha256, and `adapters/z3`'s tests
+need it on `PATH` to run it and kill their mutants. It takes the binary from the
 release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 
 ## Decisions

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "adapters/z3",
     "apps/cli",
     "fuzz",
     "libs/check",
