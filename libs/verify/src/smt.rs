@@ -6,9 +6,11 @@
 //! formula that the run satisfies a requirement, as [`evaluate`] judges
 //! it on traces where [`Encoding::quiet`] holds. [`Encoding::quiet`] is
 //! the formula that the requirement's trigger and stop events keep the
-//! quiet-tick assumption, so a solver searches only the traces
-//! [`evaluate`] judges, and the assumption makes every occurrence an edge,
-//! which keeps the formulas small. [`Encoding::smt_lib`] prints formulas
+//! quiet-tick assumption, which makes every occurrence an edge and keeps
+//! the formulas small, and [`Encoding::exclusive`] the formula that each
+//! state group holds exactly one value at every tick. Asserted together,
+//! they make a solver search only the traces [`evaluate`] judges.
+//! [`Encoding::smt_lib`] prints formulas
 //! for a solver, and [`Encoding::value`] computes one on a trace, which is
 //! how the tests compare the encoding with [`evaluate`].
 //!
@@ -18,6 +20,8 @@
 //! the longest duration, because `within`, `for`, `after`, `every`, and a
 //! held `while` state each build a window of `d` ticks at every tick: 1000
 //! ticks of `for 600` inside `while … for 600` take over a million nodes.
+//! [`Encoding::exclusive`] adds a pair of nodes per two values of a group
+//! at every tick, which is small for groups of a few values.
 //!
 //! [`evaluate`]: crate::evaluate
 
@@ -30,6 +34,7 @@ use core::fmt::Write;
 
 use crate::eval::Trace;
 use crate::formal::{Fact, Formal, Timing};
+use crate::groups::Group;
 
 /// A formula in an [`Encoding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,10 +155,44 @@ impl Encoding {
         Term(self.and(parts))
     }
 
+    /// That at every tick each of `groups` holds exactly one of its values
+    /// for its subject: the traces [`crate::evaluate`] judges rather than
+    /// calling [`crate::Verdict::NotOneValue`]. A value listed twice in one
+    /// group makes this false on every run, so pass groups from
+    /// [`crate::groups`], which lists each value once.
+    pub fn exclusive(&mut self, groups: &[Group]) -> Term {
+        let mut parts = Vec::new();
+        for group in groups {
+            for t in 0..self.ticks {
+                let values: Vec<usize> = group
+                    .values
+                    .iter()
+                    .map(|value| {
+                        let fact = Fact::State {
+                            subject: group.subject.clone(),
+                            value: value.clone(),
+                        };
+                        self.at(&fact, t)
+                    })
+                    .collect();
+                parts.push(self.or(values.clone()));
+                for (i, &a) in values.iter().enumerate() {
+                    for &b in &values[i + 1..] {
+                        let both = self.and(Vec::from([a, b]));
+                        parts.push(self.negate(both));
+                    }
+                }
+            }
+        }
+        Term(self.and(parts))
+    }
+
     /// That the run satisfies `formal`, as [`crate::evaluate`] judges a
-    /// trace with no burst. It means nothing on a trace with one, since it
-    /// counts every occurrence of an event in the scope as an edge, so
-    /// assert [`Encoding::quiet`] with it.
+    /// trace with no burst and one value of each state group. It means
+    /// nothing on a trace with a burst, since it counts every occurrence of
+    /// an event in the scope as an edge, so assert [`Encoding::quiet`] with
+    /// it, and [`Encoding::exclusive`] so the solver cannot give a subject
+    /// two values at once.
     pub fn holds(&mut self, formal: &Formal) -> Term {
         let body = Unrolled::encode(self, formal);
         let features = formal
@@ -711,7 +750,7 @@ mod tests {
                 let quiet = encoding.quiet(&formal);
                 for _ in 0..6 {
                     let trace = random_trace(&mut seed, n);
-                    let verdict = evaluate(&formal, &trace);
+                    let verdict = evaluate(&formal, &[], &trace);
                     let burst = matches!(verdict, Verdict::Burst { .. });
                     let context = || alloc::format!("{formal:?} on {trace:?}: {verdict:?}");
                     assert_eq!(encoding.value(quiet, &trace), !burst, "{}", context());
@@ -723,6 +762,7 @@ mod tests {
                         Verdict::Holds => 0,
                         Verdict::Fails { .. } => 1,
                         Verdict::Burst { .. } => 2,
+                        Verdict::NotOneValue { .. } => unreachable!("no groups"),
                     };
                     seen[kind] += 1;
                 }
@@ -731,6 +771,84 @@ mod tests {
         // The traces exercise every verdict, not mostly one.
         let total: usize = seen.iter().sum();
         assert!(seen.iter().all(|&count| count > total / 8), "{seen:?}");
+    }
+
+    #[test]
+    fn exclusive_agrees_with_the_evaluator() {
+        let st = |subject: &str, value: &str| Fact::State {
+            subject: subject.to_string(),
+            value: value.to_string(),
+        };
+        let group = |subject: &str, values: &[&str]| Group {
+            subject: subject.to_string(),
+            name: "G".to_string(),
+            values: values.iter().map(|v| v.to_string()).collect(),
+            input: false,
+        };
+        // Three values, so a check of neighbours only misses On with Idle,
+        // and one, which must simply hold.
+        let groups = [group("T", &["On", "Off", "Idle"]), group("D", &["Shut"])];
+        let facts = [
+            st("T", "On"),
+            st("T", "Off"),
+            st("T", "Idle"),
+            st("D", "Shut"),
+        ];
+        let held = Formal {
+            features: Vec::new(),
+            scope: Vec::new(),
+            trigger: None,
+            timing: Timing::Always,
+            response: st("T", "On"),
+        };
+        let mut seed = 11;
+        let mut seen = [0usize; 3];
+        for n in [0, 1, 2, 3, 5] {
+            let mut encoding = Encoding::over(n);
+            let exclusive = encoding.exclusive(&groups);
+            let holds = encoding.holds(&held);
+            for _ in 0..200 {
+                let mut ticks = vec![BTreeSet::new(); n];
+                for facts_at in &mut ticks {
+                    // Mostly one value of `T`, sometimes none or two.
+                    let pick = (next(&mut seed) % 3) as usize;
+                    facts_at.insert(facts[pick].clone());
+                    for fact in &facts {
+                        if next(&mut seed).is_multiple_of(7) {
+                            facts_at.insert(fact.clone());
+                        }
+                    }
+                    if !next(&mut seed).is_multiple_of(9) {
+                        facts_at.insert(facts[3].clone());
+                    }
+                    if next(&mut seed).is_multiple_of(11) {
+                        facts_at.remove(&facts[pick]);
+                    }
+                }
+                let trace = Trace {
+                    features: BTreeSet::new(),
+                    ticks,
+                };
+                let verdict = evaluate(&held, &groups, &trace);
+                let mixed = matches!(verdict, Verdict::NotOneValue { .. });
+                let context = || alloc::format!("{trace:?}: {verdict:?}");
+                assert_eq!(encoding.value(exclusive, &trace), !mixed, "{}", context());
+                if !mixed {
+                    let expected = verdict == Verdict::Holds;
+                    assert_eq!(encoding.value(holds, &trace), expected, "{}", context());
+                }
+                let kind = match verdict {
+                    Verdict::Holds => 0,
+                    Verdict::Fails { .. } => 1,
+                    _ => 2,
+                };
+                seen[kind] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
+        let mut none = Encoding::over(3);
+        let all = none.exclusive(&[]);
+        assert!(none.value(all, &Trace::default()));
     }
 
     #[test]
@@ -781,7 +899,7 @@ mod tests {
             };
             let mut encoding = Encoding::over(n);
             let holds = encoding.holds(&formal);
-            assert_eq!(evaluate(&formal, &trace), Verdict::Holds, "{formal:?}");
+            assert_eq!(evaluate(&formal, &[], &trace), Verdict::Holds, "{formal:?}");
             assert!(encoding.value(holds, &trace), "{formal:?}");
         }
     }

@@ -20,6 +20,7 @@ libs/check/     check_project(): parse + checks across files; the CLI calls
 libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 evaluate() it on a finite trace, FRET's proven semantics;
                 Encoding unrolls it over N ticks and prints SMT-LIB;
+                groups() lists each subject's exclusive state groups;
                 search() asks the Solver port for a breaking trace and
                 confirms it with evaluate();
                 tick() derives the tick from every duration
@@ -147,7 +148,8 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   formulas: its tests compute every timing's formula on random traces
   and compare. `Encoding::holds` relies on the quiet-tick assumption to
   treat every occurrence as an edge, so every solver query must also
-  assert `Encoding::quiet`. Its size grows with the ticks times the
+  assert `Encoding::quiet`, and `Encoding::exclusive` so that no subject
+  holds two values of one group at once. Its size grows with the ticks times the
   longest duration, so long durations at a fine tick make large scripts.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
@@ -170,6 +172,16 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   name or value of a class above it. `while S is X` needs X to be a value
   of a group of S or of a class above S; an action's object is given
   exactly when the action takes one, and is that class or a subclass.
+  The system sets a state group unless it starts with `input`, as in
+  `input state Health of Device = Healthy | Faulted`, which the
+  environment sets for the owner and every class below it; so neither
+  `shall be` nor `shall not be` may name a value of an input group. Marking a group `input` by
+  mistake can invent conflicts, and leaving one unmarked can only hide
+  them, which is why the system is the default. In the verifier each
+  group holds exactly one value at every tick: `groups` collects a
+  subject's groups and those above it, `Encoding::exclusive` asserts it,
+  and `evaluate` reports a trace that breaks it as `NotOneValue` instead
+  of judging it, as it does for a burst.
   `libs/check/src/ontology.rs` finds cycles by walking up with one path and
   a visit mark per class, then walks down once from each class with no
   superclass, keeping the names of the classes above in scope and

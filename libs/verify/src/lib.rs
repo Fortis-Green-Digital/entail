@@ -11,12 +11,19 @@
 //! scope to open; and `persisted`, which the paper's scopes lack, looks
 //! back only to tick 0, although FRET's manual says it cannot hold that
 //! early. It is the reference that encodings are tested against, so it
-//! favours plain loops that read like the definitions over speed. [`Encoding`] unrolls requirements over a bounded number of ticks
-//! into Boolean formulas and prints them as SMT-LIB for a solver; its tests
-//! compute each formula on random traces and compare it with [`evaluate`].
-//! [`search`] asks a [`Solver`], the port an adapter implements, for a
-//! trace that breaks a requirement, and confirms any it gets with
-//! [`evaluate`].
+//! favours plain loops that read like the definitions over speed.
+//!
+//! A run keeps two assumptions, and [`evaluate`] reports a trace that
+//! breaks one instead of judging it: no trigger or stop event occurs on two
+//! adjacent ticks ([`Verdict::Burst`]), and each state group that
+//! [`groups`] lists holds exactly one value at every tick
+//! ([`Verdict::NotOneValue`]). [`tick`] derives the length of a tick from
+//! the durations. [`Encoding`] unrolls requirements over a bounded number
+//! of ticks into Boolean formulas and prints them as SMT-LIB for a solver;
+//! its tests compute each formula on random traces and compare it with
+//! [`evaluate`]. [`search`] asks a [`Solver`], the port an adapter
+//! implements, for a trace that keeps both assumptions and breaks a
+//! requirement, and confirms any it gets with [`evaluate`].
 //!
 //! The FRET mapping: a `while` clause is FRET's `in` scope over the
 //! conjunction of its states, and `while S is X for d` is FRET's
@@ -37,12 +44,14 @@ extern crate std;
 
 mod eval;
 mod formal;
+mod groups;
 mod smt;
 mod solve;
 mod tick;
 
 pub use eval::{Trace, Verdict, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
+pub use groups::{Group, groups};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Search, Solver, search};
 pub use tick::tick;

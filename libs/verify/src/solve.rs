@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::eval::{Trace, Verdict, evaluate};
 use crate::formal::Formal;
+use crate::groups::Group;
 use crate::smt::Encoding;
 
 /// What a solver found for a script.
@@ -48,8 +49,8 @@ pub trait Solver {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Search {
     /// The solver found no trace of that many ticks that keeps the
-    /// quiet-tick assumption and breaks the requirement. A longer one
-    /// still might. Unlike [`Search::Breaks`], this rests on the solver's
+    /// quiet-tick assumption and one value of each group, and breaks the
+    /// requirement. A longer one still might. Unlike [`Search::Breaks`], this rests on the solver's
     /// word alone, since there is no trace to check, so report it as what
     /// the solver found, not as proof.
     Holds,
@@ -70,11 +71,13 @@ pub enum Search {
 }
 
 /// Asks `solver` for a trace `ticks` ticks long that keeps the quiet-tick
-/// assumption and breaks `formal`, and checks any it finds with
-/// [`evaluate`]. With `ticks` zero there is only the empty trace, which
-/// every requirement holds on, so the answer is always [`Search::Holds`].
+/// assumption and exactly one value of each of `groups` at every tick,
+/// and breaks `formal`, and checks any it finds with [`evaluate`]. With
+/// `ticks` zero there is only the empty trace, which every requirement
+/// holds on, so the answer is always [`Search::Holds`].
 pub fn search<S: Solver>(
     formal: &Formal,
+    groups: &[Group],
     ticks: usize,
     solver: &mut S,
 ) -> Result<Search, S::Error> {
@@ -82,14 +85,15 @@ pub fn search<S: Solver>(
     let holds = encoding.holds(formal);
     let broken = encoding.not(holds);
     let quiet = encoding.quiet(formal);
-    let script = encoding.smt_lib(&[quiet, broken]);
+    let exclusive = encoding.exclusive(groups);
+    let script = encoding.smt_lib(&[quiet, exclusive, broken]);
     let values = match solver.check(&script, &encoding.constants())? {
         Answer::Sat(values) => values,
         Answer::Unsat => return Ok(Search::Holds),
         Answer::Unknown => return Ok(Search::Unknown),
     };
     let trace = encoding.trace(&values);
-    Ok(match evaluate(formal, &trace) {
+    Ok(match evaluate(formal, groups, &trace) {
         Verdict::Fails { trigger, at } => Search::Breaks { trace, trigger, at },
         verdict => Search::Mismatch { trace, verdict },
     })
@@ -280,10 +284,10 @@ mod tests {
         for formal in &formals {
             let breakable = traces
                 .iter()
-                .any(|trace| matches!(evaluate(formal, trace), Verdict::Fails { .. }));
+                .any(|trace| matches!(evaluate(formal, &[], trace), Verdict::Fails { .. }));
             held += usize::from(!breakable);
             for downward in [false, true] {
-                let found = search(formal, n, &mut Brute { downward }).unwrap();
+                let found = search(formal, &[], n, &mut Brute { downward }).unwrap();
                 match &found {
                     Search::Breaks { trace, .. } => {
                         assert!(breakable, "{formal:?}");
@@ -298,11 +302,63 @@ mod tests {
     }
 
     #[test]
+    fn searches_only_traces_with_one_value_per_group() {
+        // `while T is On the T shall not be Off` breaks only if T can be
+        // both, which its group rules out.
+        let off = Fact::State {
+            subject: "T".to_string(),
+            value: "Off".to_string(),
+        };
+        let mut formal = formal(None, Timing::Never);
+        formal.response = off.clone();
+        formal.scope.push(Mode {
+            fact: on(),
+            held: 0,
+        });
+        let mode = Group {
+            subject: "T".to_string(),
+            name: "Mode".to_string(),
+            values: ["On".to_string(), "Off".to_string()].into(),
+            input: false,
+        };
+        for downward in [false, true] {
+            let free = search(&formal, &[], 2, &mut Brute { downward }).unwrap();
+            let Search::Breaks { trace, .. } = free else {
+                panic!("{free:?}");
+            };
+            assert!(
+                trace
+                    .ticks
+                    .iter()
+                    .any(|t| t.contains(&on()) && t.contains(&off))
+            );
+            let grouped = search(
+                &formal,
+                core::slice::from_ref(&mode),
+                2,
+                &mut Brute { downward },
+            );
+            assert_eq!(grouped, Ok(Search::Holds));
+        }
+        // A model that breaks the group is the solver's or encoding's bug.
+        let found = search(&formal, &[mode], 2, &mut Named(&["|T=On@0|", "|T=Off@0|"])).unwrap();
+        let Search::Mismatch { verdict, .. } = found else {
+            panic!("{found:?}");
+        };
+        let expected = Verdict::NotOneValue {
+            subject: "T".to_string(),
+            group: "Mode".to_string(),
+            tick: 0,
+        };
+        assert_eq!(verdict, expected);
+    }
+
+    #[test]
     fn reports_where_the_trace_breaks_it() {
         // Searching downward, the first model makes every constant true,
         // so `x` happens at both ticks, and `never` fails at the first.
         let never = formal(None, Timing::Never);
-        let found = search(&never, 2, &mut Brute { downward: true }).unwrap();
+        let found = search(&never, &[], 2, &mut Brute { downward: true }).unwrap();
         let mut facts = BTreeSet::new();
         facts.insert(x());
         let trace = Trace {
@@ -334,9 +390,9 @@ mod tests {
     fn passes_on_what_the_solver_could_not_decide() {
         let within = formal(Some("E"), Timing::Within(1));
         let mut unknown = Fixed(Ok(Answer::Unknown));
-        assert_eq!(search(&within, 3, &mut unknown), Ok(Search::Unknown));
+        assert_eq!(search(&within, &[], 3, &mut unknown), Ok(Search::Unknown));
         let mut broken = Fixed(Err("no z3"));
-        assert_eq!(search(&within, 3, &mut broken), Err("no z3"));
+        assert_eq!(search(&within, &[], 3, &mut broken), Err("no z3"));
     }
 
     /// A solver whose model makes the constants it names true.
@@ -356,7 +412,7 @@ mod tests {
         // Without `x`, `never` holds, and with no values every constant is
         // false.
         let never = formal(None, Timing::Never);
-        let found = search(&never, 2, &mut Fixed(Ok(Answer::Sat(Vec::new())))).unwrap();
+        let found = search(&never, &[], 2, &mut Fixed(Ok(Answer::Sat(Vec::new())))).unwrap();
         let trace = Trace {
             features: BTreeSet::new(),
             ticks: vec![BTreeSet::new(); 2],
@@ -365,7 +421,7 @@ mod tests {
         assert_eq!(found, Search::Mismatch { trace, verdict });
         // A trigger on adjacent ticks breaks the quiet-tick assumption.
         let immediately = formal(Some("E"), Timing::Immediately);
-        let found = search(&immediately, 2, &mut Named(&["|E@0|", "|E@1|"])).unwrap();
+        let found = search(&immediately, &[], 2, &mut Named(&["|E@0|", "|E@1|"])).unwrap();
         let Search::Mismatch { verdict, .. } = found else {
             panic!("{found:?}");
         };

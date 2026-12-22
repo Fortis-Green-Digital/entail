@@ -62,6 +62,8 @@ const DURATION: &str = "duration";
 /// The label of tokens that parse only so a diagnostic can name a mistake,
 /// which a label must not suggest.
 const UNLISTED: &str = "unlisted";
+/// The `state` after `input`, whose diagnostic says what `input` is for.
+const INPUT_STATE: &str = "`state` after `input`";
 
 /// Parses a spec. Parsing continues after a malformed item, so the returned
 /// spec holds every item that parsed, alongside a diagnostic for each one
@@ -548,14 +550,14 @@ fn keyword<'src>(keyword: Keyword) -> Token<'src> {
 }
 
 /// Tokens that start an item, where recovery stops.
-fn item_starts<'src>() -> [Token<'src>; 7] {
+fn item_starts<'src>() -> [Token<'src>; 8] {
     Keyword::ITEM_STARTS.map(Token::Keyword)
 }
 
 /// The tokens that start an item, plus `}`.
-fn item_starts_or_rbrace<'src>() -> [Token<'src>; 8] {
-    let [a, b, c, d, e, f, g] = item_starts();
-    [Token::RBrace, a, b, c, d, e, f, g]
+fn item_starts_or_rbrace<'src>() -> [Token<'src>; 9] {
+    let [a, b, c, d, e, f, g, h] = item_starts();
+    [Token::RBrace, a, b, c, d, e, f, g, h]
 }
 
 fn spec_parser<'tok, 'src: 'tok, I>()
@@ -823,8 +825,14 @@ where
         .to(None)
         .or(just(Token::Comma).map_with(|_, e| Some(SimpleSpan::into_range(e.span()))))
         .labelled("`|`");
-    let state_group = just(keyword(Keyword::State))
-        .ignore_then(name.labelled(GROUP_NAME))
+    // After `input`, `state` is labelled apart from the item keywords, so
+    // the diagnostic names it rather than "an item keyword".
+    let input = just(keyword(Keyword::Input))
+        .ignore_then(just(keyword(Keyword::State)).labelled(INPUT_STATE))
+        .to(true);
+    let state_group = input
+        .or(just(keyword(Keyword::State)).to(false))
+        .then(name.labelled(GROUP_NAME))
         .then_ignore(just(keyword(Keyword::Of)))
         .then(name.labelled(OWNER_NAME))
         .then_ignore(just(Token::Equals))
@@ -835,7 +843,7 @@ where
                 .repeated()
                 .collect::<Vec<_>>(),
         )
-        .map_with(|(((name, owner), first), rest), e| {
+        .map_with(|((((input, name), owner), first), rest), e| {
             let mut values = Vec::from([first]);
             let mut problems = Vec::new();
             for (comma, value) in rest {
@@ -851,6 +859,7 @@ where
             }
             Some(Item::Definition(
                 Definition::State(StateGroup {
+                    input,
                     name,
                     owner,
                     values,
@@ -891,7 +900,8 @@ where
                     | Keyword::Action
                     | Keyword::State
                     | Keyword::Event
-                    | Keyword::Feature,
+                    | Keyword::Feature
+                    | Keyword::Input,
                 ) => Some(Item::Broken("definition")),
                 _ => None,
             }),
@@ -930,6 +940,14 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
             .expected()
             .any(|pattern| *pattern == RichPattern::Label(label.into()))
     };
+    if wants(INPUT_STATE) {
+        return Diagnostic {
+            message: "`input` marks only a state group".to_string(),
+            label: "write `input state`, or remove `input`".to_string(),
+            span,
+            related: Vec::new(),
+        };
+    }
     let wants_name = NAMES.into_iter().any(wants);
     let message = match error.found() {
         // The strict rule: a note qualifies an action and cannot replace it.
@@ -957,7 +975,7 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
             // author nothing.
             RichPattern::SomethingElse => {}
             RichPattern::Label(label) if label == UNLISTED => {}
-            // Every item keyword can follow an item, and listing all seven
+            // Every item keyword can follow an item, and listing all eight
             // would bury the rest.
             RichPattern::Token(token) if item_starts().contains(token) => item_start = true,
             // chumsky would wrap our token names in its own quotes.
@@ -1733,6 +1751,7 @@ mod tests {
             "state S of X = A",
             "event X",
             "feature X",
+            "input state S of X = A",
         ] {
             let word = item.split(' ').next().unwrap();
             let src = format!("req A-1 {{ the Heater shall\n{item}\nreq A-2 {{ the H shall y }}");
@@ -1824,11 +1843,6 @@ mod tests {
             ("req A { the when shall x }", "when", "expected system name"),
             ("req A { the T shall or }", "or", "expected action name"),
             ("req A { the T shall be or }", "or", "expected state name"),
-            (
-                "req A { the T shall input }",
-                "input",
-                "expected action name",
-            ),
             (
                 "req A { the T shall log the }",
                 "the",
@@ -2095,6 +2109,46 @@ req T-1 { the Thermostat shall log Reading }
         assert_eq!(starts, commas);
         assert_eq!(diagnostics[0].message, "state values are separated by `|`");
         assert_eq!(diagnostics[0].label, "write `|`");
+    }
+
+    #[test]
+    fn input_marks_a_group_the_environment_sets() {
+        let src = "state M of T = A\ninput state H of T = Ok | Bad\nstate N of T = B";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(diagnostics, []);
+        let groups: Vec<_> = spec
+            .definitions
+            .iter()
+            .map(|d| match d {
+                Definition::State(g) => (g.name.text.as_str(), g.input, &src[g.span.clone()]),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("M", false, "state M of T = A"),
+                ("H", true, "input state H of T = Ok | Bad"),
+                ("N", false, "state N of T = B"),
+            ]
+        );
+        // `input` marks only a state group. Recovery skips only the
+        // `input`, so the event after it is still defined.
+        let src = "input event E\nevent F\ninput\nstate S of T = A";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["event"]);
+        assert_eq!(diagnostics[0].message, "`input` marks only a state group");
+        assert_eq!(
+            diagnostics[0].label,
+            "write `input state`, or remove `input`"
+        );
+        // At the end of the file too.
+        let (_, diagnostics) = parse("event F\ninput");
+        assert_eq!(diagnostics[0].message, "`input` marks only a state group");
+        assert_eq!(
+            names(&spec),
+            [("event", "E"), ("event", "F"), ("state group", "S")]
+        );
     }
 
     #[test]

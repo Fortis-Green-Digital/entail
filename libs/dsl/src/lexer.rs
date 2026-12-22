@@ -113,14 +113,14 @@ pub(crate) enum Keyword {
     Always,
     Be,
     /// Marks a state group the environment sets, as in `input state
-    /// Health of Device = …`. Reserved; the parser does not take it yet.
+    /// Health of Device = …`.
     Input,
 }
 
 impl Keyword {
-    /// Keywords that start a top-level item. They never appear inside one,
-    /// so recovery stops at them.
-    pub(crate) const ITEM_STARTS: [Keyword; 7] = [
+    /// Keywords that start a top-level item, where recovery stops. None
+    /// appears inside an item, except `state` straight after `input`.
+    pub(crate) const ITEM_STARTS: [Keyword; 8] = [
         Keyword::Req,
         Keyword::Import,
         Keyword::Class,
@@ -128,6 +128,7 @@ impl Keyword {
         Keyword::State,
         Keyword::Event,
         Keyword::Feature,
+        Keyword::Input,
     ];
 
     pub(crate) fn text(self) -> &'static str {

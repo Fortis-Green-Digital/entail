@@ -225,9 +225,9 @@ struct StateQuery<'a> {
     class: usize,
     file: usize,
     subject: &'a Text,
-    /// What the subject is to the requirement: "subject" in a `while`
-    /// condition, "system" in a `shall be` response.
-    role: &'static str,
+    /// Whether it is a `shall be` or `shall not be` response, which is the
+    /// system's to meet, rather than a `while` condition.
+    response: bool,
     value: &'a Text,
 }
 
@@ -374,7 +374,7 @@ impl<'a> Names<'a> {
                     class,
                     file,
                     subject,
-                    role: "subject",
+                    response: false,
                     value,
                 });
             }
@@ -396,7 +396,7 @@ impl<'a> Names<'a> {
                         class,
                         file,
                         subject: system,
-                        role: "system",
+                        response: true,
                         value,
                     });
                 }
@@ -584,11 +584,22 @@ impl<'a> Names<'a> {
             class,
             file,
             subject,
-            role,
+            response,
             value,
         } = *query;
-        if let Some(&(source, defined)) = scope.values.get(value.text.as_str()) {
+        if let Some(&(source, defined, group)) = scope.values.get(value.text.as_str()) {
             self.imported(file, value, source, defined);
+            // A response is the system's to meet, and the environment sets
+            // an input group.
+            if group.input && response {
+                let message = format!(
+                    "`{}` is an input state, which the system cannot set",
+                    value.text
+                );
+                let label = "use it in a `while` condition, or remove `input` from its group";
+                let marked = vec![related(source, &group.name, "marked `input` here")];
+                self.found.push((file, at(value, message, label, marked)));
+            }
             return;
         }
         // The value may be in a module no import finds, which is flagged.
@@ -596,6 +607,7 @@ impl<'a> Names<'a> {
             return;
         }
         let message = format!("`{}` is not a state of `{}`", value.text, subject.text);
+        let role = if response { "system" } else { "subject" };
         let label = format!("expected a state of the {role} or of a class above it");
         let (source, subject) = forest.classes[class];
         let here = format!("the {role} is defined here");
@@ -615,7 +627,8 @@ const UNSEEN: usize = usize::MAX;
 /// its source and where it is defined.
 struct Scope<'a> {
     groups: BTreeMap<&'a str, (usize, &'a Text)>,
-    values: BTreeMap<&'a str, (usize, &'a Text)>,
+    /// Each value's group too, for whether it is an input.
+    values: BTreeMap<&'a str, (usize, &'a Text, &'a StateGroup)>,
     /// Each name added, as whether it is a group's, and the name, so
     /// leaving a class can take its names out again.
     added: Vec<(bool, &'a str)>,
@@ -652,7 +665,7 @@ impl<'a> Scope<'a> {
                 if !own.insert(value.text.as_str()) {
                     continue;
                 }
-                let Some(&(at_source, first)) = self.values.get(value.text.as_str()) else {
+                let Some(&(at_source, first, _)) = self.values.get(value.text.as_str()) else {
                     continue;
                 };
                 let message = format!("`{}` is already a state of a superclass", value.text);
@@ -673,7 +686,7 @@ impl<'a> Scope<'a> {
             }
             for value in &group.values {
                 if !self.values.contains_key(value.text.as_str()) {
-                    self.values.insert(&value.text, (source, value));
+                    self.values.insert(&value.text, (source, value, group));
                     self.added.push((false, &value.text));
                 }
             }
@@ -684,12 +697,11 @@ impl<'a> Scope<'a> {
     /// Takes out every name added since `added` held `before` names.
     fn leave(&mut self, before: usize) {
         for (group, name) in self.added.drain(before..) {
-            let names = if group {
-                &mut self.groups
+            if group {
+                self.groups.remove(name);
             } else {
-                &mut self.values
-            };
-            names.remove(name);
+                self.values.remove(name);
+            }
         }
     }
 }
@@ -1276,6 +1288,29 @@ mod tests {
                     "expected a state of the system or of a class above it"
                 ),
                 line("", "Device", "the system is defined here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_system_cannot_be_made_to_hold_an_input_state() {
+        let src = "class Device\nclass Probe : Device\nevent E\n\
+                   input state Health of Device = Healthy | Faulted\n\
+                   state Mode of Probe = On | Off\n\
+                   req A { when E the Probe shall be Faulted within 1 s }\n\
+                   req B { the Device shall not be Healthy }\n\
+                   req C { while Probe is Faulted the Probe shall be Off }\n\
+                   req D { when E the Probe shall be On within 1 s }";
+        let input = "`Faulted` is an input state, which the system cannot set";
+        let label = "use it in a `while` condition, or remove `input` from its group";
+        let healthy = "`Healthy` is an input state, which the system cannot set";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line(input, "Faulted", label),
+                line("", "Health", "marked `input` here"),
+                line(healthy, "Healthy", label),
+                line("", "Health", "marked `input` here"),
             ]
         );
     }

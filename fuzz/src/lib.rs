@@ -344,6 +344,7 @@ mod tests {
                 span: 16..27,
             }),
             Definition::State(StateGroup {
+                input: false,
                 name: text("S", 34..35),
                 owner: text("A", 39..40),
                 values: vec![text("X", 43..44), text("Y", 47..48)],

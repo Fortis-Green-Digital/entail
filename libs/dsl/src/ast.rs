@@ -81,9 +81,14 @@ pub struct Action {
 }
 
 /// `state Mode of Owner = A | B`: one dimension of the owner class, whose
-/// values exclude each other.
+/// values exclude each other. The system sets it, unless it starts with
+/// `input`, as `input state Health of Device = Healthy | Faulted`, which the
+/// environment sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateGroup {
+    /// Whether it starts with `input`: the environment sets it, for the
+    /// owner and every class below it.
+    pub input: bool,
     pub name: Text,
     pub owner: Text,
     /// At least one value, in source order.

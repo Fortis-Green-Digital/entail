@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
 use crate::formal::{Fact, Formal, Timing};
+use crate::groups::Group;
 
 /// A finite run of a product: what is true at each tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,10 +41,18 @@ pub enum Verdict {
         event: String,
         tick: usize,
     },
+    /// At tick `tick`, `subject` is in no value of its group `group`, or
+    /// in more than one. No run is, so it does not judge such a trace.
+    NotOneValue {
+        subject: String,
+        group: String,
+        tick: usize,
+    },
 }
 
-/// Whether `trace` satisfies `formal`.
-pub fn evaluate(formal: &Formal, trace: &Trace) -> Verdict {
+/// Whether `trace` satisfies `formal`, given the state `groups` that hold
+/// exactly one value at every tick of a run.
+pub fn evaluate(formal: &Formal, groups: &[Group], trace: &Trace) -> Verdict {
     let stop = match &formal.timing {
         Timing::Before(event) | Timing::Until(event) => Some(event),
         _ => None,
@@ -54,6 +63,22 @@ pub fn evaluate(formal: &Formal, trace: &Trace) -> Verdict {
         if let Some(tick) = (1..trace.ticks.len()).find(|&t| at(t) && at(t - 1)) {
             let event = event.clone();
             return Verdict::Burst { event, tick };
+        }
+    }
+    for group in groups {
+        let held = |facts: &BTreeSet<Fact>| {
+            let values = group.values.iter().map(|value| Fact::State {
+                subject: group.subject.clone(),
+                value: value.clone(),
+            });
+            values.filter(|fact| facts.contains(fact)).count()
+        };
+        if let Some(tick) = trace.ticks.iter().position(|facts| held(facts) != 1) {
+            return Verdict::NotOneValue {
+                subject: group.subject.clone(),
+                group: group.name.clone(),
+                tick,
+            };
         }
     }
     if !formal.features.iter().all(|f| trace.features.contains(f)) {
@@ -281,7 +306,7 @@ mod tests {
     /// occurs at the `x`s of `triggers` and `x` happens at those of `res`.
     fn on_e(timing: Timing, triggers: &str, res: &str) -> Verdict {
         let rows = [(event("E"), triggers), (x(), res)];
-        evaluate(&formal(Some("E"), timing), &trace(&rows))
+        evaluate(&formal(Some("E"), timing), &[], &trace(&rows))
     }
 
     fn fails(trigger: usize, at: usize) -> Verdict {
@@ -308,14 +333,14 @@ mod tests {
             event: "S".to_string(),
             tick: 4,
         };
-        assert_eq!(evaluate(&until, &trace(&rows)), stop_burst);
+        assert_eq!(evaluate(&until, &[], &trace(&rows)), stop_burst);
         let rows = [
             (event("E"), ".x...."),
             (event("F"), "xxxxxx"),
             (x(), ".x...."),
         ];
         let immediately = formal(Some("E"), Timing::Immediately);
-        assert_eq!(evaluate(&immediately, &trace(&rows)), Verdict::Holds);
+        assert_eq!(evaluate(&immediately, &[], &trace(&rows)), Verdict::Holds);
     }
 
     #[test]
@@ -327,10 +352,13 @@ mod tests {
         // With no trigger, the start of the run triggers it.
         let untriggered = formal(None, timing());
         assert_eq!(
-            evaluate(&untriggered, &trace(&[(x(), "x.")])),
+            evaluate(&untriggered, &[], &trace(&[(x(), "x.")])),
             Verdict::Holds
         );
-        assert_eq!(evaluate(&untriggered, &trace(&[(x(), ".x")])), fails(0, 0));
+        assert_eq!(
+            evaluate(&untriggered, &[], &trace(&[(x(), ".x")])),
+            fails(0, 0)
+        );
     }
 
     #[test]
@@ -419,7 +447,7 @@ mod tests {
     #[test]
     fn every_needs_the_response_in_each_run_of_d_ticks() {
         let every = |d| formal(None, Timing::Every(d));
-        let run = |d, res| evaluate(&every(d), &trace(&[(x(), res)]));
+        let run = |d, res| evaluate(&every(d), &[], &trace(&[(x(), res)]));
         assert_eq!(run(3, "x..x..x..x"), Verdict::Holds);
         assert_eq!(run(3, "..x..x..x."), Verdict::Holds);
         assert_eq!(run(3, "x...x..x.."), fails(0, 3));
@@ -443,7 +471,7 @@ mod tests {
             Timing::Until(stop)
         };
         let rows = [(event("E"), triggers), (event("S"), stops), (x(), res)];
-        evaluate(&formal(Some("E"), timing), &trace(&rows))
+        evaluate(&formal(Some("E"), timing), &[], &trace(&rows))
     }
 
     #[test]
@@ -513,7 +541,7 @@ mod tests {
     fn each_scope_interval_is_judged_on_its_own() {
         let on_ticks = "..xxx..xxx";
         let start = scoped(formal(None, Timing::Immediately), 0);
-        let run = |formal: &Formal, rows: &[(Fact, &str)]| evaluate(formal, &trace(rows));
+        let run = |formal: &Formal, rows: &[(Fact, &str)]| evaluate(formal, &[], &trace(rows));
         assert_eq!(
             run(&start, &[(on(), on_ticks), (x(), "..x....x..")]),
             Verdict::Holds
@@ -550,7 +578,7 @@ mod tests {
         // A scope that never opens, and an empty trace, hold.
         assert_eq!(run(&always, &[(x(), "...")]), Verdict::Holds);
         assert_eq!(
-            evaluate(&formal(None, Timing::Always), &Trace::default()),
+            evaluate(&formal(None, Timing::Always), &[], &Trace::default()),
             Verdict::Holds
         );
     }
@@ -567,14 +595,17 @@ mod tests {
             held: 0,
         });
         let rows = |res| [(on(), ".xxxx."), (shut.clone(), "..xxxx"), (x(), res)];
-        assert_eq!(evaluate(&always, &trace(&rows("..xxx."))), Verdict::Holds);
-        assert_eq!(evaluate(&always, &trace(&rows("..x.x."))), fails(2, 3));
+        assert_eq!(
+            evaluate(&always, &[], &trace(&rows("..xxx."))),
+            Verdict::Holds
+        );
+        assert_eq!(evaluate(&always, &[], &trace(&rows("..x.x."))), fails(2, 3));
     }
 
     #[test]
     fn a_held_state_opens_the_scope_once_it_has_held_d_more_ticks() {
         let start = scoped(formal(None, Timing::Immediately), 2);
-        let run = |on_ticks, res| evaluate(&start, &trace(&[(on(), on_ticks), (x(), res)]));
+        let run = |on_ticks, res| evaluate(&start, &[], &trace(&[(on(), on_ticks), (x(), res)]));
         // On from tick 3, so held for ticks 3 to 5 by tick 5.
         assert_eq!(run("...xxxxx", ".....x.."), Verdict::Holds);
         assert_eq!(run("...xxxxx", "....x..."), fails(5, 5));
@@ -587,12 +618,97 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_must_keep_one_value_of_each_group() {
+        let st = |subject: &str, value: &str| Fact::State {
+            subject: subject.to_string(),
+            value: value.to_string(),
+        };
+        let group = |subject: &str, name: &str, values: &[&str]| Group {
+            subject: subject.to_string(),
+            name: name.to_string(),
+            values: values.iter().map(|v| v.to_string()).collect(),
+            input: false,
+        };
+        let groups = [
+            group("T", "Mode", &["On", "Off"]),
+            group("T", "Load", &["Low", "High"]),
+        ];
+        let always = formal(None, Timing::Always);
+        let not_one = |group: &str, tick| Verdict::NotOneValue {
+            subject: "T".to_string(),
+            group: group.to_string(),
+            tick,
+        };
+        let run = |rows: &[(Fact, &str)]| evaluate(&always, &groups, &trace(rows));
+        let low = (st("T", "Low"), "xxxx");
+        let x = (x(), "xxxx");
+        assert_eq!(
+            run(&[
+                (on(), "xx.."),
+                (st("T", "Off"), "..xx"),
+                low.clone(),
+                x.clone()
+            ]),
+            Verdict::Holds
+        );
+        // No value at tick 2, then two at tick 1.
+        assert_eq!(
+            run(&[
+                (on(), "xx.."),
+                (st("T", "Off"), "...x"),
+                low.clone(),
+                x.clone()
+            ]),
+            not_one("Mode", 2)
+        );
+        assert_eq!(
+            run(&[
+                (on(), "xx.."),
+                (st("T", "Off"), ".xxx"),
+                low.clone(),
+                x.clone()
+            ]),
+            not_one("Mode", 1)
+        );
+        // Each group on its own, and only the subject's own values count.
+        assert_eq!(
+            run(&[(on(), "xxxx"), (st("T", "Low"), "xxx."), x.clone()]),
+            not_one("Load", 3)
+        );
+        let other = (st("U", "Off"), "..xx");
+        assert_eq!(
+            run(&[(on(), "xx.."), other, low.clone(), x.clone()]),
+            not_one("Mode", 2)
+        );
+        // It is checked before features and the requirement itself, after
+        // a burst.
+        let mut featured = always.clone();
+        featured.features.push("D".to_string());
+        let rows = [(on(), "x..."), low.clone()];
+        assert_eq!(
+            evaluate(&featured, &groups, &trace(&rows)),
+            not_one("Mode", 1)
+        );
+        let immediately = formal(Some("E"), Timing::Immediately);
+        let rows = [(event("E"), "xx.."), (on(), "x..."), low];
+        let burst = Verdict::Burst {
+            event: "E".to_string(),
+            tick: 1,
+        };
+        assert_eq!(evaluate(&immediately, &groups, &trace(&rows)), burst);
+        assert_eq!(
+            evaluate(&always, &groups, &Trace::default()),
+            Verdict::Holds
+        );
+    }
+
+    #[test]
     fn a_product_without_its_features_is_not_held_to_it() {
         let mut always = formal(None, Timing::Always);
         always.features.push("Display".to_string());
         let mut run = trace(&[(x(), "x.")]);
-        assert_eq!(evaluate(&always, &run), Verdict::Holds);
+        assert_eq!(evaluate(&always, &[], &run), Verdict::Holds);
         run.features.insert("Display".to_string());
-        assert_eq!(evaluate(&always, &run), fails(0, 1));
+        assert_eq!(evaluate(&always, &[], &run), fails(0, 1));
     }
 }

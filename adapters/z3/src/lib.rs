@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn z3_finds_a_breaking_trace_that_the_evaluator_confirms() {
         let mut z3 = Z3::on_path();
-        let found = search(&formal(Timing::Within(1)), 4, &mut z3).unwrap();
+        let found = search(&formal(Timing::Within(1)), &[], 4, &mut z3).unwrap();
         let Search::Breaks { trace, trigger, at } = found else {
             panic!("{found:?}");
         };
@@ -310,12 +310,12 @@ mod tests {
         assert!(trace.features.contains("Display"));
         assert_eq!(at, trigger + 1);
         assert!(matches!(
-            evaluate(&formal(Timing::Within(1)), &trace),
+            evaluate(&formal(Timing::Within(1)), &[], &trace),
             entail_verify::Verdict::Fails { .. }
         ));
         // Due past the end of 2 ticks only from tick 1, and tick 0's
         // deadline can be met, so a trigger at tick 0 is the only way.
-        let found = search(&formal(Timing::Within(1)), 2, &mut z3).unwrap();
+        let found = search(&formal(Timing::Within(1)), &[], 2, &mut z3).unwrap();
         assert!(
             matches!(
                 found,
@@ -333,10 +333,10 @@ mod tests {
     fn z3_finds_nothing_to_break_when_nothing_falls_due() {
         let mut z3 = Z3::on_path();
         let never_due = formal(Timing::Within(5));
-        assert_eq!(search(&never_due, 3, &mut z3).unwrap(), Search::Holds);
+        assert_eq!(search(&never_due, &[], 3, &mut z3).unwrap(), Search::Holds);
         // With no ticks there are no constants, so no `get-value`.
         assert_eq!(
-            search(&formal(Timing::Always), 0, &mut z3).unwrap(),
+            search(&formal(Timing::Always), &[], 0, &mut z3).unwrap(),
             Search::Holds
         );
     }

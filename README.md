@@ -18,6 +18,8 @@ A project is a folder with an `entail.toml`, ontology files ending in `.onto.ent
 
 A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. A timing after it says when: `immediately`, `eventually`, `within d`, `after d`, `before Event`, and, for actions, `every d`, or, for states, `always`, `for d`, and `until Event`. `shall not` means never. A `while` state can say how long it has held: `while Thermostat is Heating for 30 min`. A duration is a whole number and `ms`, `s`, `min`, or `h`, such as `500 ms`. The verifier counts time in ticks, each the longest length that divides every duration; set `[time] event_gap = "300 ms"` in `entail.toml` to say how close together one event can occur, and the tick fits into it twice.
 
+A state group's values exclude each other, and the system sets them unless the group starts with `input`, as in `input state Health of Device = Healthy | Faulted`, for a state the environment sets. A requirement cannot say the system `shall be`, or `shall not be`, in an input state.
+
 For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
 
 ## Prerequisites
