@@ -36,6 +36,7 @@ pub(crate) enum Token<'src> {
     #[token("within", |_| Keyword::Within)]
     #[token("every", |_| Keyword::Every)]
     #[token("after", |_| Keyword::After)]
+    #[token("between", |_| Keyword::Between)]
     #[token("before", |_| Keyword::Before)]
     #[token("for", |_| Keyword::For)]
     #[token("until", |_| Keyword::Until)]
@@ -102,6 +103,7 @@ pub(crate) enum Keyword {
     Within,
     Every,
     After,
+    Between,
     Before,
     For,
     Until,
@@ -148,6 +150,7 @@ impl Keyword {
             Self::Within => "within",
             Self::Every => "every",
             Self::After => "after",
+            Self::Between => "between",
             Self::Before => "before",
             Self::For => "for",
             Self::Until => "until",

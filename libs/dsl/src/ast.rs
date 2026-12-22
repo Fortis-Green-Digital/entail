@@ -170,8 +170,12 @@ pub enum TimingKind {
     Always,
     /// At least once within the duration.
     Within(Duration),
-    /// Not until the duration has passed, then at the next tick.
+    /// Not before the duration has passed. It need not happen at all, so
+    /// pair it with a deadline, or use `between`.
     After(Duration),
+    /// Not before the first duration has passed, and at least once by the
+    /// second, both counted from the trigger.
+    Between(Duration, Duration),
     /// Throughout the duration. A state response only.
     For(Duration),
     /// At least once in each window of the duration. An action only.

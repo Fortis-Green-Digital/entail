@@ -106,14 +106,19 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   message instead of a token list.
 - **Timings come from NASA's FRET, with FRET's semantics.** The timing
   after a response is `immediately`, `eventually`, `always`, `within d`,
-  `after d`, `for d`, `every d`, `before Event`, or `until Event`; each
-  means what FRETish's timing of that name means, except `every`, which
-  FRET lacks. An action happens at a moment, so `always`, `for`, and
-  `until` need a state response (`shall be Off`), and `every` needs an
-  action. `shall not` is FRET's `never` and takes no timing. An action
-  with no trigger and no timing is an error; with a trigger and no timing
-  it happens eventually, and a state response holds always. A `while`
-  state takes only `for d`, FRET's `persisted`. A duration is a whole
+  `after d`, `between d and d`, `for d`, `every d`, `before Event`, or
+  `until Event`; each means what FRETish's timing of that name means,
+  except three that are entail's own: `every` and `between`, which FRET
+  lacks, and `after d`, which only forbids the response before `d` and demands
+  nothing, so its real time never depends on the tick: it is FRET's
+  `for d - 1` on the negated response. `between lo and hi` adds FRET's
+  `within hi` to it, and the parser rejects a `lo` above `hi`. An action
+  happens at a moment, so `always`, `for`, and `until` need a state
+  response (`shall be Off`), and `every` needs an action. `shall not` is
+  FRET's `never` and takes no timing. An action with no trigger and no
+  timing is an error; with a trigger and no timing it happens eventually,
+  and a state response holds always. A `while` state takes only `for d`,
+  FRET's `persisted`. A duration is a whole
   number and `ms`, `s`, `min`, or `h`, held in nanoseconds, so the
   shortest is 1 ms; `[time] tick` in `entail.toml` makes every duration
   a whole number of ticks. Time is discrete ticks, and the verifier will
@@ -129,8 +134,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   needs the scope to open. `persisted` looks back only to tick 0, as
   FRET's generated `H[0, d]` does, although FRET's manual says it cannot
   hold within `d` ticks of the start; the paper's scopes have no
-  `persisted`. `after d` is due at `t + d + 1`, as the paper defines it,
-  so its real time depends on the tick. FRET's other scopes (`before`,
+  `persisted`. FRET's other scopes (`before`,
   `after`, `only`) wait until a spec needs them. The SMT encoding
   (`Encoding`) is tested against `evaluate`, never ported from FRET's
   formulas: its tests compute every timing's formula on random traces
@@ -171,8 +175,8 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   or class named elsewhere. Later walks must keep to the same rules.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including the time words
-  (`within`, `every`, `after`, `before`, `for`, `until`, `immediately`,
-  `eventually`, `always`), `be`, and `not` and `or`, so a
+  (`within`, `every`, `after`, `between`, `before`, `for`, `until`,
+  `immediately`, `eventually`, `always`), `be`, and `not` and `or`, so a
   later feature never turns a name some spec already uses into a keyword.
   Reserve a new keyword as early as you know you need it.
 - **A project is `entail.toml` plus files whose extension gives their

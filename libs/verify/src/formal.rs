@@ -52,12 +52,15 @@ pub enum Timing {
     Within(u64),
     /// At every tick of `t..=t + d` that is in the interval.
     For(u64),
-    /// At no tick of `t..=t + d`, and at `t + d + 1` if that is in the
-    /// interval: the paper's not `for d` and `within d + 1`. FRET's manual
-    /// puts the response at `t + d` instead. The tick after `d` makes the
-    /// real time depend on the tick: `after 1 s` is due at 1.1 s with a
-    /// 100 ms tick and at 2 s with a 1 s tick.
+    /// At no tick of `t..t + d` in the interval, and with no demand after:
+    /// the paper's `for d - 1` on the negated response. entail's own
+    /// meaning; FRET's `after` also demands the response. The response may
+    /// first come `d` ticks after the trigger, whatever the tick's length.
     After(u64),
+    /// As [`Timing::After`] with the first duration, and at least once in
+    /// ticks `t + lo..=t + hi` if `t + hi` is in the interval: that and
+    /// the paper's `within hi`. entail's own, which FRET lacks.
+    Between(u64, u64),
     /// At least once in each run of `d` ticks from the first trigger that
     /// ends in the interval. entail's own, which FRET lacks.
     Every(u64),
@@ -147,6 +150,7 @@ pub fn formalize(requirement: &Requirement, tick: NonZeroU64) -> Option<Formal> 
             TimingKind::Within(d) => Timing::Within(ticks(d)?),
             TimingKind::For(d) => Timing::For(ticks(d)?),
             TimingKind::After(d) => Timing::After(ticks(d)?),
+            TimingKind::Between(lo, hi) => Timing::Between(ticks(lo)?, ticks(hi)?),
             TimingKind::Every(d) => Timing::Every(ticks(d)?),
             TimingKind::Before(event) => Timing::Before(event.text.clone()),
             TimingKind::Until(event) => Timing::Until(event.text.clone()),
@@ -240,6 +244,7 @@ mod tests {
             ("within 1 s", Timing::Within(10)),
             ("for 2 s", Timing::For(20)),
             ("after 1 min", Timing::After(600)),
+            ("between 1 s and 2 s", Timing::Between(10, 20)),
             ("before Reset", Timing::Before(s("Reset"))),
             ("until Reset", Timing::Until(s("Reset"))),
         ] {
@@ -275,6 +280,8 @@ mod tests {
     #[test]
     fn a_duration_off_the_tick_has_no_formal_form() {
         assert!(formal("req A { the T shall x within 150 ms }").is_none());
+        assert!(formal("req A { when E the T shall x between 1 s and 1050 ms }").is_none());
+        assert!(formal("req A { when E the T shall x between 150 ms and 1 s }").is_none());
         assert!(formal("req A { while T is On for 250 ms the T shall x every 1 s }").is_none());
         let tick = NonZeroU64::new(50_000_000).unwrap();
         let f = formalize(&req("req A { the T shall x within 150 ms }"), tick).unwrap();

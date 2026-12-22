@@ -142,6 +142,7 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
                 | TimingKind::After(d)
                 | TimingKind::For(d)
                 | TimingKind::Every(d) => spans.push(&d.span),
+                TimingKind::Between(lo, hi) => spans.extend([&lo.span, &hi.span]),
                 _ => {}
             }
         }
@@ -469,6 +470,12 @@ mod tests {
             span: start..start + 3,
         });
         assert!(!matches(r), "duration ends past the requirement");
+        let mut r = requirement();
+        r.timing = Some(Timing {
+            kind: TimingKind::Between(lasting(start..start + 3), lasting(0..SRC.len() + 2)),
+            span: start..start + 3,
+        });
+        assert!(!matches(r), "window ends past the requirement");
         let mut r = requirement();
         r.states[0].held = Some(lasting(0..SRC.len() + 2));
         assert!(!matches(r), "held duration ends past the requirement");

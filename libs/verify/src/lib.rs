@@ -22,7 +22,9 @@
 //! conjunction of its states, and `while S is X for d` is FRET's
 //! `persisted(d, S is X)`; `when E` and `if E then` are FRET's regular
 //! condition; `shall not` is FRET's `never`; and `where` features, which
-//! FRET lacks, are constant for the whole trace. `every d` is entail's own.
+//! FRET lacks, are constant for the whole trace. `every d` and `between lo
+//! and hi` are entail's own, and so is `after d`, which only forbids the
+//! response before `d`: FRET's `for d - 1` on the negated response.
 //!
 //! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 

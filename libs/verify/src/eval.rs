@@ -25,8 +25,9 @@ pub enum Verdict {
     /// The response failed for the trigger at tick `trigger`, as tick `at`
     /// shows: the first tick it was wrong at, or for a deadline the tick
     /// that settles it. That is the last tick it could have come at for
-    /// `within`, `eventually`, and `every`, the tick it was due at for
-    /// `after`, and the stop it had to come before for `before`.
+    /// `within`, `between`, `eventually`, and `every`, and the stop it had
+    /// to come before for `before`. A response that comes too early for
+    /// `after` or `between` fails at that tick.
     Fails {
         trigger: usize,
         at: usize,
@@ -155,6 +156,13 @@ impl Interval<'_> {
         after.copied().unwrap_or(self.ub + 1)
     }
 
+    /// The first tick of `t..t + d` in the interval with the response: one
+    /// that comes too early for `after d`.
+    fn early(&self, t: usize, d: u64) -> Option<usize> {
+        let mut ticks = (t..=self.ub).take_while(|&j| ((j - t) as u64) < d);
+        ticks.find(|&j| self.res(j))
+    }
+
     /// The first trigger the response fails for, and the tick that shows
     /// it, if any: Figure 4 of the paper, for the interval.
     fn failure(&self) -> Option<(usize, usize)> {
@@ -175,13 +183,17 @@ impl Interval<'_> {
                 let end = ahead(t, *d, ub).unwrap_or(ub);
                 (t..=end).find(|&j| !self.res(j)).map(|j| (t, j))
             }),
-            Timing::After(d) => triggers.iter().find_map(|&t| {
-                let end = ahead(t, *d, ub).unwrap_or(ub);
-                if let Some(early) = (t..=end).find(|&j| self.res(j)) {
+            Timing::After(d) => triggers
+                .iter()
+                .find_map(|&t| self.early(t, *d).map(|j| (t, j))),
+            Timing::Between(lo, hi) => triggers.iter().find_map(|&t| {
+                if let Some(early) = self.early(t, *lo) {
                     return Some((t, early));
                 }
-                let due = ahead(t, d.checked_add(1)?, ub)?;
-                (!self.res(due)).then_some((t, due))
+                let end = ahead(t, *hi, ub)?;
+                let open = usize::try_from(*lo).ok().and_then(|lo| t.checked_add(lo));
+                let met = open.is_some_and(|open| (open..=end).any(|j| self.res(j)));
+                (!met).then_some((t, end))
             }),
             Timing::Every(d) => {
                 let width = d.saturating_sub(1);
@@ -369,18 +381,39 @@ mod tests {
     }
 
     #[test]
-    fn after_forbids_the_response_for_d_ticks_then_needs_it() {
+    fn after_forbids_the_response_until_d_ticks_have_passed() {
         let after = || Timing::After(2);
-        assert_eq!(on_e(after(), ".x.....", "....x.."), Verdict::Holds);
-        assert_eq!(on_e(after(), ".x.....", "...x..."), fails(1, 3));
+        // The trigger's tick and the next are too early; the one after is
+        // the first allowed.
+        assert_eq!(on_e(after(), ".x.....", "...x..."), Verdict::Holds);
+        assert_eq!(on_e(after(), ".x.....", "..x...."), fails(1, 2));
         assert_eq!(on_e(after(), ".x.....", ".x....."), fails(1, 1));
-        assert_eq!(on_e(after(), ".x.....", "......."), fails(1, 4));
-        assert_eq!(on_e(after(), ".x.....", ".....x."), fails(1, 4));
-        // Due past the end of the trace: only the early ticks count.
-        assert_eq!(on_e(after(), "....x..", "......."), Verdict::Holds);
-        assert_eq!(on_e(after(), "....x..", "......x"), fails(4, 6));
-        assert_eq!(on_e(after(), ".....x.", "......."), Verdict::Holds);
-        assert_eq!(on_e(Timing::After(u64::MAX), "x..", "..."), Verdict::Holds);
+        // Nothing is demanded.
+        assert_eq!(on_e(after(), ".x.....", "......."), Verdict::Holds);
+        assert_eq!(on_e(after(), ".x..x..", "...x..."), Verdict::Holds);
+        assert_eq!(on_e(after(), ".x..x..", "...x.x."), fails(4, 5));
+        assert_eq!(on_e(Timing::After(u64::MAX), "x..", "..x"), fails(0, 2));
+    }
+
+    #[test]
+    fn between_needs_the_response_inside_its_window() {
+        let between = || Timing::Between(1, 3);
+        assert_eq!(on_e(between(), ".x......", "..x....."), Verdict::Holds);
+        assert_eq!(on_e(between(), ".x......", "....x..."), Verdict::Holds);
+        assert_eq!(on_e(between(), ".x......", ".xxx...."), fails(1, 1));
+        assert_eq!(on_e(between(), ".x......", ".....x.."), fails(1, 4));
+        assert_eq!(on_e(between(), ".x......", "........"), fails(1, 4));
+        // A window that closes past the end is not due, but its early
+        // ticks still count.
+        assert_eq!(on_e(between(), "......x.", "........"), Verdict::Holds);
+        assert_eq!(on_e(between(), "......x.", "......x."), fails(6, 6));
+        // Equal bounds mean exactly then.
+        let exactly = || Timing::Between(2, 2);
+        assert_eq!(on_e(exactly(), "x....", "..x.."), Verdict::Holds);
+        assert_eq!(on_e(exactly(), "x....", "...x."), fails(0, 2));
+        // A window that opens too late for the platform never opens.
+        let late = Timing::Between(u64::MAX, u64::MAX);
+        assert_eq!(on_e(late, "x..", "..."), Verdict::Holds);
     }
 
     #[test]

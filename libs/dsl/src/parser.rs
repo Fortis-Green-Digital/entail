@@ -166,12 +166,16 @@ struct Draft {
 }
 
 /// A timing as written: its keyword, then a number and a name if any,
-/// before [`timing`] checks which of them the keyword takes.
+/// and `and` with a second number and name, before [`timing`] checks
+/// which of them the keyword takes.
 #[derive(Clone)]
 struct RawTiming {
     word: Keyword,
     number: Option<Text>,
     name: Option<Text>,
+    /// The second duration of `between lo and hi`, from its number to the
+    /// end of the timing.
+    upper: Option<(Text, Option<Text>, Span)>,
     span: Span,
 }
 
@@ -317,11 +321,45 @@ fn held(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duration> 
         ));
         return None;
     }
+    if let Some((_, _, span)) = &time.upper {
+        diagnostics.push(problem(
+            span.clone(),
+            "`for` takes one duration".to_string(),
+            "remove this".to_string(),
+        ));
+        return None;
+    }
     length(&time, diagnostics)
 }
 
 /// Checks that `time` has what its keyword takes, and nothing else.
 fn timing(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Timing> {
+    if time.word == Keyword::Between {
+        let kind = window(&time, diagnostics)?;
+        return Some(Timing {
+            kind,
+            span: time.span,
+        });
+    }
+    if let Some((_, _, span)) = &time.upper {
+        let word = time.word.text();
+        let (message, label) = match time.word {
+            Keyword::Within | Keyword::After | Keyword::For | Keyword::Every => (
+                format!("`{word}` takes one duration"),
+                "remove this, or write `between` and two durations",
+            ),
+            Keyword::Before | Keyword::Until => (
+                format!("`{word}` takes an event, not a duration"),
+                "remove this",
+            ),
+            _ => (
+                format!("`{word}` takes no duration or event"),
+                "remove this",
+            ),
+        };
+        diagnostics.push(problem(span.clone(), message, label.to_string()));
+        return None;
+    }
     let kind = match time.word {
         Keyword::Within => TimingKind::Within(length(&time, diagnostics)?),
         Keyword::After => TimingKind::After(length(&time, diagnostics)?),
@@ -344,9 +382,14 @@ fn timing(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Timing> 
 fn length(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duration> {
     let word = time.word.text();
     let Some(number) = &time.number else {
+        let example = if time.word == Keyword::Between {
+            "between 2 s and 5 s"
+        } else {
+            &format!("{word} 1 s")
+        };
         diagnostics.push(problem(
             time.span.clone(),
-            format!("`{word}` needs a duration, such as `{word} 1 s`"),
+            format!("`{word}` needs a duration, such as `{example}`"),
             format!("write a whole number and then {UNITS}"),
         ));
         return None;
@@ -373,6 +416,37 @@ fn length(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duratio
             None
         }
     }
+}
+
+/// The two durations of `between lo and hi`, if the window opens no later
+/// than it closes.
+fn window(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<TimingKind> {
+    let lo = length(time, diagnostics);
+    let Some((number, name, span)) = time.upper.clone() else {
+        diagnostics.push(problem(
+            time.span.clone(),
+            "`between` needs two durations, such as `between 2 s and 5 s`".to_string(),
+            "add `and` and the second duration".to_string(),
+        ));
+        return None;
+    };
+    let upper = RawTiming {
+        word: Keyword::Between,
+        number: Some(number),
+        name,
+        upper: None,
+        span,
+    };
+    let (lo, hi) = (lo?, length(&upper, diagnostics)?);
+    if lo.nanos > hi.nanos {
+        diagnostics.push(problem(
+            lo.span.start..hi.span.end,
+            "this window closes before it opens".to_string(),
+            "make the first duration no longer than the second".to_string(),
+        ));
+        return None;
+    }
+    Some(TimingKind::Between(lo, hi))
 }
 
 /// The event after `time`'s keyword.
@@ -451,8 +525,8 @@ fn fits(
                 diagnostics.push(problem(
                     span,
                     format!("an action happens at a moment, so `{word}` does not fit it"),
-                    "use `within`, `after`, `before`, `every`, `immediately`, or `eventually`, \
-                     or `shall be` a state"
+                    "use `within`, `after`, `between`, `before`, `every`, `immediately`, \
+                     or `eventually`, or `shall be` a state"
                         .to_string(),
                 ));
             }
@@ -532,6 +606,7 @@ where
             word @ (Keyword::Within
             | Keyword::Every
             | Keyword::After
+            | Keyword::Between
             | Keyword::Before
             | Keyword::For
             | Keyword::Until
@@ -542,10 +617,24 @@ where
     }
     .then(number.labelled(DURATION).or_not())
     .then(name.labelled(UNLISTED).or_not())
-    .map_with(|((word, number), name), e| RawTiming {
+    // `and` and a second duration, for `between`. It needs the number, so
+    // the `and` that joins two `while` states is left alone.
+    .then(
+        just(keyword(Keyword::And))
+            .labelled(UNLISTED)
+            .ignore_then(number.labelled(DURATION))
+            .then(name.labelled(UNLISTED).or_not())
+            .map_with(|(number, name), e| {
+                let span = number.span.start..SimpleSpan::into_range(e.span()).end;
+                (number, name, span)
+            })
+            .or_not(),
+    )
+    .map_with(|(((word, number), name), upper), e| RawTiming {
         word,
         number,
         name,
+        upper,
         span: SimpleSpan::into_range(e.span()),
     });
 
@@ -1133,6 +1222,14 @@ mod tests {
         let src = "req A { the T shall shut-down after 2 min }";
         let after = TimingKind::After(lasting(src, "2 min", 120_000_000_000));
         assert_eq!(timed(src), (after, "after 2 min"));
+        let src = "req A { when E the T shall shut-down between 2 s and 1 min \"x\" }";
+        let window = TimingKind::Between(
+            lasting(src, "2 s", 2_000_000_000),
+            lasting(src, "1 min", 60_000_000_000),
+        );
+        assert_eq!(timed(src), (window, "between 2 s and 1 min"));
+        let src = "req A { when E the T shall be On between 1 s and 1000 ms }";
+        assert!(matches!(timed(src).0, TimingKind::Between(..)));
         let src = "req A { the T shall log Reading every 10 ms }";
         let every = TimingKind::Every(lasting(src, "10 ms", 10_000_000));
         assert_eq!(timed(src), (every, "every 10 ms"));
@@ -1281,6 +1378,54 @@ mod tests {
                 "`always` takes no duration or event",
                 "remove this".to_string(),
             ),
+            (
+                "req A { when E the T shall x between 2 s }",
+                "between 2 s",
+                "`between` needs two durations, such as `between 2 s and 5 s`",
+                "add `and` and the second duration".to_string(),
+            ),
+            (
+                "req A { when E the T shall x between 2 s and 5 }",
+                "5",
+                "`between` needs a unit after its number",
+                format!("add {units}"),
+            ),
+            (
+                "req A { when E the T shall x between 1 min and 5 s }",
+                "1 min and 5 s",
+                "this window closes before it opens",
+                "make the first duration no longer than the second".to_string(),
+            ),
+            (
+                "req A { when E the T shall x within 2 s and 5 s }",
+                "5 s",
+                "`within` takes one duration",
+                "remove this, or write `between` and two durations".to_string(),
+            ),
+            (
+                "req A { when E the T shall x immediately and 2 s }",
+                "2 s",
+                "`immediately` takes no duration or event",
+                "remove this".to_string(),
+            ),
+            (
+                "req A { when E the T shall x before R and 2 s }",
+                "2 s",
+                "`before` takes an event, not a duration",
+                "remove this".to_string(),
+            ),
+            (
+                "req A { when E the T shall x between and 5 s }",
+                "between and 5 s",
+                "`between` needs a duration, such as `between 2 s and 5 s`",
+                format!("write a whole number and then {units}"),
+            ),
+            (
+                "req A { while T is On for 2 s and 5 s the T shall be Off }",
+                "5 s",
+                "`for` takes one duration",
+                "remove this".to_string(),
+            ),
         ] {
             let diagnostics = broken(src);
             assert_eq!(flagged(src, &diagnostics), [at], "{src}");
@@ -1291,8 +1436,8 @@ mod tests {
 
     #[test]
     fn a_timing_must_fit_its_response() {
-        let moment = "use `within`, `after`, `before`, `every`, `immediately`, or `eventually`, \
-                      or `shall be` a state";
+        let moment = "use `within`, `after`, `between`, `before`, `every`, `immediately`, \
+                      or `eventually`, or `shall be` a state";
         for (src, at, message, label) in [
             (
                 "req A { when E the T shall log Reading always }",
@@ -1405,6 +1550,13 @@ mod tests {
         );
         let src = "req A { the T shall x within 1 s oops }";
         assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
+        // A window missing its second duration asks for one.
+        let src = "req A { when E the T shall x between 2 s and }";
+        let d = &broken(src)[0];
+        assert_eq!(
+            (&src[d.span.clone()], d.label.as_str()),
+            ("}", "expected duration")
+        );
         // A malformed number after a timing keyword asks for a duration.
         for (src, at) in [
             ("req A { the T shall x within -1 s }", "-"),

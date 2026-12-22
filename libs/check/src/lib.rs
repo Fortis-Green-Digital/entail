@@ -427,12 +427,13 @@ fn untimed(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
 /// ticks, given the tick in nanoseconds.
 fn off_tick(requirement: &Requirement, tick: NonZeroU64, found: &mut Vec<Diagnostic>) {
     let held = requirement.states.iter().filter_map(|s| s.held.as_ref());
-    let timed = requirement.timing.iter().filter_map(|t| match &t.kind {
+    let timed = requirement.timing.iter().flat_map(|t| match &t.kind {
         TimingKind::Within(d)
         | TimingKind::After(d)
         | TimingKind::For(d)
-        | TimingKind::Every(d) => Some(d),
-        _ => None,
+        | TimingKind::Every(d) => Vec::from([d]),
+        TimingKind::Between(lo, hi) => Vec::from([lo, hi]),
+        _ => Vec::new(),
     });
     for Duration { nanos, span } in held.chain(timed) {
         if nanos % tick.get() == 0 {
@@ -595,14 +596,22 @@ mod tests {
                  req B { when E the T shall be Off for 2 s }\n\
                  req C { the T shall log every 100 ms }\n\
                  req D { the T shall log after 1050 ms }\n\
-                 req F { when E the T shall log within 250 ms }",
+                 req F { when E the T shall log within 250 ms }\n\
+                 req G { when E the T shall log between 150 ms and 1 s }\n\
+                 req H { when E the T shall log between 1 s and 1450 ms }",
             ),
         ];
         let tick = NonZeroU64::new(100_000_000);
         let found = check_project(&sources, tick);
         assert_eq!(
             flagged(&sources, &found),
-            [(1, "1250 ms"), (1, "1050 ms"), (1, "250 ms")]
+            [
+                (1, "1250 ms"),
+                (1, "1050 ms"),
+                (1, "250 ms"),
+                (1, "150 ms"),
+                (1, "1450 ms")
+            ]
         );
         let d = &found[1][0];
         assert_eq!(d.message, "this duration is not a whole number of ticks");
@@ -610,7 +619,7 @@ mod tests {
         assert_eq!(check_project(&sources, None), [[], []]);
         // A tick longer than a duration does not divide it either.
         let found = check_project(&sources, NonZeroU64::new(3_000_000_000));
-        assert_eq!(found[1].len(), 6);
+        assert_eq!(found[1].len(), 10);
         assert_eq!(found[1][0].label, "make it a multiple of the tick, 3 s");
     }
 

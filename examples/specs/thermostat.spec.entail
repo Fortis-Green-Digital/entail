@@ -44,3 +44,6 @@ req THERM-012 { when SensorFault the Thermostat shall shut-down after 2 s }
 req THERM-013 { when SensorFault the Thermostat shall show Error before Reset }
 req THERM-014 { when Reset the Thermostat shall be Idle for 5 s }
 req THERM-015 { while Thermostat is Off the Thermostat shall be Idle always }
+
+// `after` only forbids an early response; `between` also sets a deadline
+req THERM-016 { when ReadingArrives the Thermostat shall show Reading between 1 s and 2 s }

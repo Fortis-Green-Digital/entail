@@ -367,6 +367,18 @@ impl Unrolled<'_> {
         acc
     }
 
+    /// Whether the response is absent at each tick of `t..t + d` in `t`'s
+    /// interval: `after d`'s ban on an early response.
+    fn early(&mut self, t: usize, d: u64) -> usize {
+        match d.checked_sub(1) {
+            None => self.encoding.and(Vec::new()),
+            Some(d) => {
+                let k = self.reach(t, d);
+                self.held(t, k, false)
+            }
+        }
+    }
+
     /// Whether the response holds at some tick of `t..=t + k`.
     fn some(&mut self, t: usize, k: usize) -> usize {
         let parts = (t..=t + k).map(|j| self.res(j)).collect();
@@ -447,12 +459,21 @@ impl Unrolled<'_> {
             }
             Timing::After(d) => {
                 for (t, &trig) in triggers.iter().enumerate() {
-                    let k = self.reach(t, d);
-                    let mut duty = Vec::from([self.held(t, k, false)]);
-                    if let Some(due) = d.checked_add(1).and_then(|d| self.ahead(t, d)) {
-                        let span = self.span(t, due);
-                        let res = self.res(t + due);
-                        duty.push(self.encoding.implies(span, res));
+                    let early = self.early(t, d);
+                    parts.push(self.encoding.implies(trig, early));
+                }
+            }
+            Timing::Between(lo, hi) => {
+                for (t, &trig) in triggers.iter().enumerate() {
+                    let mut duty = Vec::from([self.early(t, lo)]);
+                    if let Some(hi) = self.ahead(t, hi) {
+                        let span = self.span(t, hi);
+                        // Ticks `t + lo..=t + hi`, none when the window
+                        // opens after it closes.
+                        let lo = usize::try_from(lo).unwrap_or(usize::MAX);
+                        let window = (lo..=hi).map(|k| self.res(t + k)).collect();
+                        let some = self.encoding.or(window);
+                        duty.push(self.encoding.implies(span, some));
                     }
                     let duty = self.encoding.and(duty);
                     parts.push(self.encoding.implies(trig, duty));
@@ -587,6 +608,13 @@ mod tests {
             Timing::For(u64::MAX),
             Timing::After(u64::MAX),
             Timing::Every(u64::MAX),
+            Timing::Between(u64::MAX, u64::MAX),
+            Timing::Between(1, 3),
+            Timing::Between(2, 2),
+            Timing::Between(0, 1),
+            Timing::Between(3, 15),
+            // Opens after it closes, which the parser rejects.
+            Timing::Between(3, 1),
         ]);
         // Short ones, and ones near the longest trace's length.
         for d in [0, 1, 2, 15, 16] {
