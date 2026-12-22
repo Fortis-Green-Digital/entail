@@ -176,8 +176,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including the time words
   (`within`, `every`, `after`, `between`, `before`, `for`, `until`,
-  `immediately`, `eventually`, `always`), `be`, and `not` and `or`, so a
-  later feature never turns a name some spec already uses into a keyword.
+  `immediately`, `eventually`, `always`), `be`, `input`, and `not` and
+  `or`, so a later feature never turns a name some spec already uses into
+  a keyword.
   Reserve a new keyword as early as you know you need it.
 - **A project is `entail.toml` plus files whose extension gives their
   role.** `.onto.entail` files hold definitions and are modules named by

@@ -47,3 +47,6 @@ req THERM-015 { while Thermostat is Off the Thermostat shall be Idle always }
 
 // `after` only forbids an early response; `between` also sets a deadline
 req THERM-016 { when ReadingArrives the Thermostat shall show Reading between 1 s and 2 s }
+
+// Health is the thermostat's own diagnosis, so it sets it, and this says when
+req THERM-017 { when SensorFault the Thermostat shall be Faulted until Reset }

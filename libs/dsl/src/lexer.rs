@@ -44,6 +44,7 @@ pub(crate) enum Token<'src> {
     #[token("eventually", |_| Keyword::Eventually)]
     #[token("always", |_| Keyword::Always)]
     #[token("be", |_| Keyword::Be)]
+    #[token("input", |_| Keyword::Input)]
     Keyword(Keyword),
     #[token("{")]
     LBrace,
@@ -111,6 +112,9 @@ pub(crate) enum Keyword {
     Eventually,
     Always,
     Be,
+    /// Marks a state group the environment sets, as in `input state
+    /// Health of Device = …`. Reserved; the parser does not take it yet.
+    Input,
 }
 
 impl Keyword {
@@ -158,6 +162,7 @@ impl Keyword {
             Self::Eventually => "eventually",
             Self::Always => "always",
             Self::Be => "be",
+            Self::Input => "input",
         }
     }
 }

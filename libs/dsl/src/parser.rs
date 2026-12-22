@@ -1825,6 +1825,11 @@ mod tests {
             ("req A { the T shall or }", "or", "expected action name"),
             ("req A { the T shall be or }", "or", "expected state name"),
             (
+                "req A { the T shall input }",
+                "input",
+                "expected action name",
+            ),
+            (
                 "req A { the T shall log the }",
                 "the",
                 "expected object name or timing or quoted note or `}`",
