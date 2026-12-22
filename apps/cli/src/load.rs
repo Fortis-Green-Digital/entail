@@ -41,6 +41,19 @@ pub struct Group {
     pub given: Vec<(String, PathBuf)>,
     /// The project's tick in nanoseconds, if it sets one.
     pub tick: Option<NonZeroU64>,
+    /// The products the project's `entail.toml` lists, when the group is
+    /// the whole project, so that every feature they name is loaded.
+    pub products: Option<Listed>,
+}
+
+/// A project's `entail.toml` and the products it lists.
+pub struct Listed {
+    /// The file's path as shown.
+    pub path: String,
+    /// The file's text, which diagnostics' spans point into.
+    pub text: String,
+    /// Each product, as `entail.toml` lists it.
+    pub products: Vec<crate::config::Product>,
 }
 
 /// What [`load`] read for one group.
@@ -517,6 +530,7 @@ mod tests {
         let group = Group {
             roots: Vec::from([dir.join("ontology")]),
             tick: None,
+            products: None,
             given: Vec::from([
                 given("ontology/hvac/c.onto.entail"),
                 given("specs/s.spec.entail"),
@@ -578,6 +592,7 @@ mod tests {
         let group = Group {
             roots: Vec::from([dir.join("ontology")]),
             tick: None,
+            products: None,
             given: Vec::from([(
                 "ontology/e.onto.entail".into(),
                 dir.join("ontology/e.onto.entail"),

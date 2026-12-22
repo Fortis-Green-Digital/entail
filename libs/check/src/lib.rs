@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use entail_dsl::{
-    Definition, Diagnostic, Duration, Related, Requirement, Response, Spec, TimingKind,
+    Definition, Diagnostic, Duration, Related, Requirement, Response, Span, Spec, TimingKind,
 };
 
 mod ontology;
@@ -51,6 +51,69 @@ pub struct Source<'a> {
 pub fn imports(text: &str) -> Vec<String> {
     let (spec, _) = entail_dsl::parse(text);
     spec.imports.into_iter().map(|i| i.module.text).collect()
+}
+
+/// One feature a product in `entail.toml` lists, at `span` in that file.
+#[derive(Debug, Clone)]
+pub struct Listed<'a> {
+    pub product: &'a str,
+    pub feature: &'a str,
+    pub span: Span,
+}
+
+/// A diagnostic, with spans into `entail.toml`, for each of `listed` that
+/// `sources`' ontology files do not define as a feature, in order of span.
+/// A product's features belong to no file, so they follow no imports: a
+/// feature anywhere in the ontology counts.
+pub fn check_products(sources: &[Source], listed: &[Listed]) -> Vec<Diagnostic> {
+    // What each name is, preferring the shared namespace, where a feature
+    // lives, to state group names and values, which are scoped by owner.
+    let mut kinds: BTreeMap<&str, &'static str> = BTreeMap::new();
+    let mut scoped: BTreeMap<String, &'static str> = BTreeMap::new();
+    let specs: Vec<Spec> = sources
+        .iter()
+        .filter(|s| s.role == Role::Ontology)
+        .map(|s| entail_dsl::parse(s.text).0)
+        .collect();
+    for definition in specs.iter().flat_map(|s| &s.definitions) {
+        let Definition::State(group) = definition else {
+            kinds
+                .entry(&definition.name().text)
+                .or_insert(definition.kind());
+            continue;
+        };
+        scoped
+            .entry(group.name.text.clone())
+            .or_insert("state group");
+        for value in &group.values {
+            scoped.entry(value.text.clone()).or_insert("state value");
+        }
+    }
+    let mut found = Vec::new();
+    for item in listed {
+        let kind = kinds.get(item.feature).or(scoped.get(item.feature));
+        let what = match kind.copied() {
+            Some("feature") => continue,
+            Some(kind) => {
+                let article = if kind.starts_with(['a', 'e']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                format!("which is {article} {kind}, not a feature")
+            }
+            None => "which the ontology does not define".to_string(),
+        };
+        let (product, feature) = (item.product, item.feature);
+        found.push(Diagnostic {
+            message: format!("product `{product}` lists `{feature}`, {what}"),
+            label: "list a feature the ontology defines".to_string(),
+            span: item.span.clone(),
+            related: Vec::new(),
+        });
+    }
+    found.sort_by_key(|d| d.span.start);
+    found
 }
 
 /// Checks one file on its own, as source 0, whatever it holds: its
@@ -584,6 +647,48 @@ mod tests {
             diagnostics[0].label,
             "add a timing such as `every 10 s` or `within 1 s`"
         );
+    }
+
+    #[test]
+    fn a_product_may_list_only_features() {
+        let sources = [
+            ontology("a", "class Display\nstate Remote of Display = On | Off"),
+            // `Display` clashes with the class above, which comes first.
+            ontology("b", "feature Remote\nfeature Display\nevent E\naction act"),
+            ontology("c", "state Mode of Display = Idle"),
+            // A spec file's definitions are flagged elsewhere, not counted.
+            spec("feature Ghost"),
+        ];
+        let listed: Vec<Listed> = ["Remote", "Off", "Display", "E", "Ghost", "act", "Mode"]
+            .iter()
+            .enumerate()
+            .map(|(i, feature)| Listed {
+                product: "full",
+                feature,
+                // Out of order, so the result must be sorted.
+                span: 20 - i..21 - i,
+            })
+            .collect();
+        let found = check_products(&sources, &listed);
+        let shown: Vec<(usize, &str)> = found
+            .iter()
+            .map(|d| (d.span.start, d.message.as_str()))
+            .collect();
+        let lists = |what: &str| alloc::format!("product `full` lists {what}");
+        assert_eq!(
+            shown,
+            [
+                (14, &*lists("`Mode`, which is a state group, not a feature")),
+                (15, &*lists("`act`, which is an action, not a feature")),
+                (16, &*lists("`Ghost`, which the ontology does not define")),
+                (17, &*lists("`E`, which is an event, not a feature")),
+                (18, &*lists("`Display`, which is a class, not a feature")),
+                (19, &*lists("`Off`, which is a state value, not a feature")),
+            ]
+        );
+        assert_eq!(found[0].label, "list a feature the ontology defines");
+        // A feature named like a state group elsewhere is still a feature.
+        assert_eq!(check_products(&sources, &listed[..1]), []);
     }
 
     #[test]

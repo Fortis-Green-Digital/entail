@@ -18,7 +18,7 @@ use entail_check::{Role, Source};
 use entail_dsl::{Diagnostic, Span};
 use serde::Serialize;
 
-use load::{File, Group};
+use load::{File, Group, Listed};
 
 /// Specify, validate, and record project specifications.
 #[derive(Parser)]
@@ -275,6 +275,7 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                 roots: Vec::from([folder]),
                 given: named.unwrap_or_default(),
                 tick: None,
+                products: None,
             },
             Home::Project(toml) => {
                 let path = shown(&toml);
@@ -299,6 +300,13 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                         continue;
                     }
                 };
+                // Named files load only what they import, which may not
+                // define every feature a product lists.
+                let products = (named.is_none() && !project.products.is_empty()).then(|| Listed {
+                    path: path.clone(),
+                    text: text.clone(),
+                    products: project.products,
+                });
                 let given = match named {
                     Some(named) => named,
                     None => {
@@ -323,6 +331,7 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                     roots: project.ontology,
                     given,
                     tick: project.tick,
+                    products,
                 }
             }
         };
@@ -372,6 +381,8 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
         sources[member].reported = true;
     }
     let mut checked = entail_check::check_project(&sources, group.tick);
+    let listed = group.products.as_ref();
+    let products = listed.map(|listed| product_problems(&sources, &listed.products));
     for member in loaded.reported {
         let mut diagnostics = std::mem::take(&mut checked[member]);
         let file = loaded.members[member];
@@ -383,6 +394,37 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
         let outcome = Outcome::Checked { file, diagnostics };
         found.entries.push(Entry { path, outcome });
     }
+    if let (Some(listed), Some(diagnostics)) = (listed, products) {
+        let file = found.files.len();
+        found.files.push(File {
+            path: listed.path.clone(),
+            text: listed.text.clone(),
+            role: None,
+            module: None,
+            unnamed: None,
+        });
+        let path = listed.path.clone();
+        let outcome = Outcome::Checked { file, diagnostics };
+        found.entries.push(Entry { path, outcome });
+    }
+}
+
+/// A diagnostic for each feature a product lists that the project does not
+/// define as a feature.
+fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Diagnostic> {
+    let listed: Vec<entail_check::Listed> = products
+        .iter()
+        .flat_map(|p| {
+            p.features
+                .iter()
+                .map(|(feature, span)| entail_check::Listed {
+                    product: &p.name,
+                    feature,
+                    span: span.clone(),
+                })
+        })
+        .collect();
+    entail_check::check_products(sources, &listed)
 }
 
 /// Writes every entry to `err`, with each problem's source, in colour if
@@ -893,6 +935,57 @@ pub(crate) mod tests {
         let (code, report) = human(&dir, &[]);
         assert_eq!(code, ExitCode::FAILURE);
         assert!(report.contains("entail.toml:2:12"), "{report}");
+    }
+
+    #[test]
+    fn each_feature_a_product_lists_must_be_defined() {
+        let toml = "[project]\nbase_iri = \"https://example.com/t#\"\n\
+                    [products]\nfull = [\"Display\", \"Dispaly\", \"Reading\", \"log\"]\n\
+                    basic = []\n";
+        let dir = tree(
+            "products",
+            &[
+                ("entail.toml", toml),
+                (
+                    "ontology/t.onto.entail",
+                    "feature Display\nclass Reading\naction log",
+                ),
+                (
+                    "specs/a.spec.entail",
+                    "import t\nreq A { where Display the Reading shall log every 1 s }",
+                ),
+            ],
+        );
+        let (code, report) = json(&dir, &[]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            summary(&report),
+            [
+                entry(
+                    "entail.toml",
+                    &[
+                        "product `full` lists `Dispaly`, which the ontology does not define",
+                        "product `full` lists `Reading`, which is a class, not a feature",
+                        "product `full` lists `log`, which is an action, not a feature",
+                    ]
+                ),
+                entry("ontology/t.onto.entail", &[]),
+                entry("specs/a.spec.entail", &[]),
+            ]
+        );
+        let d = &report["files"][0]["diagnostics"][0];
+        assert_eq!([&d["line"], &d["column"]], [4, 20]);
+        assert_eq!(d["label"], "list a feature the ontology defines");
+        // A named file loads only what it imports, so products go unchecked.
+        let (code, report) = json(&dir, &["specs/a.spec.entail"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(summary(&report), [entry("specs/a.spec.entail", &[])]);
+        // Products that list only features pass.
+        let fixed = toml.replace(", \"Dispaly\", \"Reading\", \"log\"", "");
+        std::fs::write(dir.join("entail.toml"), fixed).unwrap();
+        let (code, report) = json(&dir, &[]);
+        assert_eq!(code, ExitCode::SUCCESS, "{report}");
+        assert_eq!(summary(&report)[0], entry("entail.toml", &[]));
     }
 
     #[test]

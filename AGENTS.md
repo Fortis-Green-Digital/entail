@@ -190,8 +190,13 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   folder or file name). `entail.toml` has `[project] base_iri` (absolute,
   ending in `#` or `/`, only IRI characters), `[paths] specs` and
   `ontology`, defaulting to `["specs"]` and `["ontology"]`, and an optional
-  `[time] tick`, a duration such as `"100 ms"`; ontology roots
-  may not overlap, so each file has one module name. With no files, `entail
+  `[time] tick`, a duration such as `"100 ms"`, and an optional
+  `[products]` table naming each product that ships with its features,
+  such as `with-display = ["Display"]`; ontology roots may not overlap, so
+  each file has one module name. Every feature a product lists must be a
+  feature the ontology defines, whatever the imports. Only a run over the
+  whole project checks that, since named files load only what they import,
+  and the run then reports `entail.toml` as a file of its own. With no files, `entail
   check` finds `entail.toml` in the current directory or a parent and checks
   every `.entail` file under the roots, sorted, without following symlinks
   below a root; a project with no files is an error. With files, each

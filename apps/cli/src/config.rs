@@ -1,6 +1,8 @@
 //! A project's `entail.toml`: finding it and reading it.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use entail_dsl::{Diagnostic, Related};
@@ -18,6 +20,17 @@ pub struct Project {
     pub ontology: Vec<PathBuf>,
     /// The length of one tick in nanoseconds, if the project sets one.
     pub tick: Option<NonZeroU64>,
+    /// The products `[products]` lists, sorted by name. With none listed,
+    /// a conflict check takes one product with every feature.
+    pub products: Vec<Product>,
+}
+
+/// One product a project ships, and its features.
+pub struct Product {
+    /// Its key in `[products]`.
+    pub name: String,
+    /// Each feature's name, with its span in `entail.toml`.
+    pub features: Vec<(String, Range<usize>)>,
 }
 
 /// The `entail.toml` in `dir` or the nearest of its parents, as cargo finds
@@ -41,7 +54,13 @@ struct Config {
     /// `[time]`, which may be left out.
     #[serde(default)]
     time: Time,
+    /// `[products]`: each product's name, and the features it has. Left
+    /// out, every feature is taken to ship together.
+    products: Option<Spanned<ProductsTable>>,
 }
+
+/// The `[products]` table: each product's name and its features.
+type ProductsTable = BTreeMap<Spanned<String>, Vec<Spanned<String>>>;
 
 /// The `[project]` table.
 #[derive(Deserialize)]
@@ -74,7 +93,8 @@ struct Time {
 /// Returns every problem found, with spans into `text`.
 pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
     let config: Config = toml::from_str(text).map_err(|error| {
-        let (message, label) = toml_problem(error.message().trim_end());
+        let start = error.span().map_or(0, |span| span.start);
+        let (message, label) = toml_problem(error.message().trim_end(), table_at(text, start));
         Vec::from([Diagnostic {
             message,
             label,
@@ -126,22 +146,84 @@ pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
                 None
             }
         });
+    let products = config
+        .products
+        .map(|table| products(table, &mut problems))
+        .unwrap_or_default();
     if problems.is_empty() {
         Ok(Project {
             specs,
             ontology,
             tick,
+            products,
         })
     } else {
         Err(problems)
     }
 }
 
+/// The products of `[products]`, which must list at least one, each naming
+/// a feature at most once.
+fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Vec<Product> {
+    let span = table.span();
+    let table = table.into_inner();
+    if table.is_empty() {
+        problems.push(Diagnostic {
+            message: "`[products]` lists no products".to_string(),
+            label: "add one, such as `basic = []`, or remove the table".to_string(),
+            span,
+            related: Vec::new(),
+        });
+    }
+    let mut products = Vec::new();
+    for (name, features) in table {
+        let name = name.into_inner();
+        let mut seen: BTreeMap<String, Range<usize>> = BTreeMap::new();
+        let mut kept = Vec::new();
+        for feature in features {
+            let span = feature.span();
+            let feature = feature.into_inner();
+            if let Some(first) = seen.get(&feature) {
+                problems.push(Diagnostic {
+                    message: format!("`{feature}` is listed twice in product `{name}`"),
+                    label: "list each feature once".to_string(),
+                    span,
+                    related: Vec::from([Related {
+                        source: 0,
+                        span: first.clone(),
+                        label: "listed here".to_string(),
+                    }]),
+                });
+                continue;
+            }
+            seen.insert(feature.clone(), span.clone());
+            kept.push((feature, span));
+        }
+        products.push(Product {
+            name,
+            features: kept,
+        });
+    }
+    products
+}
+
+/// The name of the table whose header comes last before byte `at` of
+/// `text`, such as `products`, or `""` before any header.
+fn table_at(text: &str, at: usize) -> &str {
+    let before = text.get(..at).unwrap_or(text);
+    let header = before
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('['));
+    header.map_or("", |h| h.trim_matches(['[', ']']).trim())
+}
+
 /// What to say about toml's `message`, in a spec author's words, as a
-/// message and a label. toml and serde put what they expected after a
-/// comma; the tests pin the forms read here, so a toml upgrade that changes
-/// them fails a test.
-fn toml_problem(message: &str) -> (String, String) {
+/// message and a label, for a problem in the table named `table`. toml and
+/// serde put what they expected after a comma; the tests pin the forms read
+/// here, so a toml upgrade that changes them fails a test.
+fn toml_problem(message: &str, table: &str) -> (String, String) {
     let (what, expected) = message.split_once(", expected ").unwrap_or((message, ""));
     // serde's names for TOML's kinds of value.
     let plain = |kind: &str| match kind {
@@ -160,6 +242,7 @@ fn toml_problem(message: &str) -> (String, String) {
         };
         let expected = plain(expected);
         let example = match expected.as_str() {
+            "a list" if table == "products" => " of features, such as `[\"Display\"]`",
             "a list" => " of folders, such as `[\"specs\"]`",
             "a string" => " in quotes",
             _ => "",
@@ -410,7 +493,7 @@ mod tests {
             (
                 format!("{base}[path]\n"),
                 "entail has no setting `path`",
-                "expected one of `project`, `paths`, `time`",
+                "expected one of `project`, `paths`, `time`, `products`",
                 "path",
             ),
             (
@@ -527,6 +610,72 @@ mod tests {
         );
         let text = format!("{base}[time]\nticks = \"1 s\"\n");
         assert_eq!(problems(&dir, &text)[0].0, "entail has no setting `ticks`");
+    }
+
+    #[test]
+    fn reads_each_product_and_its_features() {
+        let dir = tree("config-products", &[]);
+        let base = "[project]\nbase_iri = \"x:#\"\n";
+        let read = |text: &str| -> Vec<(String, Vec<String>)> {
+            let Ok(project) = parse(&dir, text) else {
+                panic!("{text}");
+            };
+            let products = project.products.into_iter();
+            products
+                .map(|p| (p.name, p.features.into_iter().map(|(f, _)| f).collect()))
+                .collect()
+        };
+        assert_eq!(read(base), []);
+        let text =
+            format!("{base}[products]\nwith-display = [\"Display\", \"Remote\"]\nbasic = []\n");
+        let products = parse(&dir, &text).ok().unwrap().products;
+        let (feature, span) = &products[1].features[1];
+        assert_eq!(
+            (feature.as_str(), &text[span.clone()]),
+            ("Remote", "\"Remote\"")
+        );
+        assert_eq!(
+            read(&text),
+            [
+                ("basic".to_string(), Vec::new()),
+                (
+                    "with-display".to_string(),
+                    Vec::from(["Display".to_string(), "Remote".to_string()])
+                ),
+            ]
+        );
+        let text = format!("{base}[products]\n");
+        assert_eq!(
+            problems(&dir, &text),
+            [(
+                "`[products]` lists no products".to_string(),
+                "add one, such as `basic = []`, or remove the table".to_string(),
+                "[products]",
+            )]
+        );
+        let text = format!("{base}[products]\nfull = [\"Display\", \"Remote\", \"Display\"]\n");
+        let Err(found) = parse(&dir, &text) else {
+            panic!();
+        };
+        let [d] = &found[..] else { panic!("{found:?}") };
+        assert_eq!(d.message, "`Display` is listed twice in product `full`");
+        assert_eq!(d.label, "list each feature once");
+        assert_eq!(d.span.start, text.rfind("\"Display\"").unwrap());
+        assert_eq!(d.related[0].span.start, text.find("\"Display\"").unwrap());
+        assert_eq!(d.related[0].label, "listed here");
+        let text = format!("{base}[products]\nfull = \"Display\"\n");
+        let found = problems(&dir, &text);
+        assert_eq!(found[0].0, "expected a list here, not a string");
+        assert_eq!(
+            found[0].1,
+            "write a list of features, such as `[\"Display\"]`"
+        );
+        // A table after `[products]` gets its own example back.
+        let text = format!("{base}[products]\nfull = []\n[paths]\nspecs = \"s\"\n");
+        assert_eq!(
+            problems(&dir, &text)[0].1,
+            "write a list of folders, such as `[\"specs\"]`"
+        );
     }
 
     #[test]
