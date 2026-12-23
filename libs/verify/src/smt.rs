@@ -16,12 +16,17 @@
 //!
 //! Formulas live in one arena of nodes, each referring only to nodes
 //! before it, so they share subformulas and are evaluated and printed by
-//! one loop each, with no recursion. Their size grows with the ticks times
-//! the longest duration, because `within`, `for`, `after`, `every`, and a
-//! held `while` state each build a window of `d` ticks at every tick: 1000
-//! ticks of `for 600` inside `while … for 600` take over a million nodes.
-//! [`Encoding::exclusive`] adds a pair of nodes per two values of a group
-//! at every tick, which is small for groups of a few values.
+//! one loop each, with no recursion. Equal nodes are built once, and a
+//! constant folds away as formulas are built: a fact fixed true or false
+//! drops out of an `and` or `or`, or decides it, so pinning one side of a
+//! run leaves only the formula over the other side. [`Encoding::smt_lib`]
+//! prints only what its assertions reach. Before folding, their size
+//! grows with the ticks times the longest duration, because `within`,
+//! `for`, `after`, `every`, and a held `while` state each build a window
+//! of `d` ticks at every tick: 1000 ticks of `for 600` inside
+//! `while … for 600` take over a million nodes. [`Encoding::exclusive`]
+//! adds a pair of nodes per two values of a group at every tick, which is
+//! small for groups of a few values.
 //!
 //! [`evaluate`]: crate::evaluate
 
@@ -49,7 +54,7 @@ enum Atom {
     Feature(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
     Atom(Atom),
     Not(usize),
@@ -59,12 +64,18 @@ enum Node {
     Or(Vec<usize>),
 }
 
+/// The node every encoding starts with, which is always true.
+const TRUE: usize = 0;
+/// The node after it, which is always false.
+const FALSE: usize = 1;
+
 /// Formulas about the first `ticks` ticks of a run.
 #[derive(Debug, Clone)]
 pub struct Encoding {
     ticks: usize,
     nodes: Vec<Node>,
-    atoms: BTreeMap<Atom, usize>,
+    /// Where each node is, so that an equal one is never built twice.
+    shared: BTreeMap<Node, usize>,
     /// The features of the one product the run is of, if fixed: each
     /// feature is then a constant rather than the solver's choice.
     product: Option<BTreeSet<String>>,
@@ -107,8 +118,8 @@ impl Encoding {
     pub fn over(ticks: usize) -> Self {
         Encoding {
             ticks,
-            nodes: Vec::new(),
-            atoms: BTreeMap::new(),
+            nodes: Vec::from([Node::And(Vec::new()), Node::Or(Vec::new())]),
+            shared: BTreeMap::new(),
             product: None,
             pin: None,
         }
@@ -143,49 +154,72 @@ impl Encoding {
         }
     }
 
-    fn push(&mut self, node: Node) -> usize {
-        self.nodes.push(node);
-        self.nodes.len() - 1
+    /// The node equal to `node`, built if there is none yet.
+    fn share(&mut self, node: Node) -> usize {
+        if let Some(&id) = self.shared.get(&node) {
+            return id;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(node.clone());
+        self.shared.insert(node, id);
+        id
     }
 
     fn atom(&mut self, atom: Atom) -> usize {
         // A fixed fact is a constant, never a declared one, so the solver
-        // cannot choose it and the cache keeps only free ones.
+        // cannot choose it.
         match self.fixed(&atom) {
-            Some(true) => return self.and(Vec::new()),
-            Some(false) => return self.or(Vec::new()),
-            None => {}
+            Some(true) => TRUE,
+            Some(false) => FALSE,
+            None => self.share(Node::Atom(atom)),
         }
-        if let Some(&id) = self.atoms.get(&atom) {
-            return id;
-        }
-        let id = self.push(Node::Atom(atom.clone()));
-        self.atoms.insert(atom, id);
-        id
     }
 
     fn at(&mut self, fact: &Fact, t: usize) -> usize {
         self.atom(Atom::At(fact.clone(), t))
     }
 
-    /// The conjunction of `parts`, or the one part itself.
+    /// The conjunction of `parts`: false if one is, and otherwise of the
+    /// others than true, each once, or the one part left itself.
     fn and(&mut self, parts: Vec<usize>) -> usize {
+        let mut parts: Vec<usize> = parts.into_iter().filter(|&p| p != TRUE).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        // Sorted, so `FALSE` comes first if it is there at all.
+        if parts.first() == Some(&FALSE) {
+            return FALSE;
+        }
         match parts[..] {
+            [] => TRUE,
             [part] => part,
-            _ => self.push(Node::And(parts)),
+            _ => self.share(Node::And(parts)),
         }
     }
 
-    /// The disjunction of `parts`, or the one part itself.
+    /// The disjunction of `parts`: true if one is, and otherwise of the
+    /// others than false, each once, or the one part left itself.
     fn or(&mut self, parts: Vec<usize>) -> usize {
+        let mut parts: Vec<usize> = parts.into_iter().filter(|&p| p != FALSE).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        if parts.first() == Some(&TRUE) {
+            return TRUE;
+        }
         match parts[..] {
+            [] => FALSE,
             [part] => part,
-            _ => self.push(Node::Or(parts)),
+            _ => self.share(Node::Or(parts)),
         }
     }
 
+    /// The negation of `part`, with a constant or a negation undone.
     fn negate(&mut self, part: usize) -> usize {
-        self.push(Node::Not(part))
+        match (part, &self.nodes[part]) {
+            (TRUE, _) => FALSE,
+            (FALSE, _) => TRUE,
+            (_, &Node::Not(inner)) => inner,
+            _ => self.share(Node::Not(part)),
+        }
     }
 
     /// `if → then`.
@@ -359,32 +393,60 @@ impl Encoding {
     /// those characters can print a clashing or invalid script.
     pub fn smt_lib(&self, asserts: &[Term]) -> String {
         let mut out = String::from("(set-logic QF_UF)\n");
+        // What the assertions reach, found from the last node back, since
+        // each refers only to nodes before it.
+        let mut live = vec![false; self.nodes.len()];
+        for term in asserts {
+            live[term.0] = true;
+        }
+        for id in (0..self.nodes.len()).rev() {
+            if !live[id] {
+                continue;
+            }
+            match &self.nodes[id] {
+                Node::Not(part) => live[*part] = true,
+                Node::And(parts) | Node::Or(parts) => {
+                    for &part in parts {
+                        live[part] = true;
+                    }
+                }
+                Node::Atom(_) => {}
+            }
+        }
         let names: Vec<String> = (0..self.nodes.len())
             .map(|id| match &self.nodes[id] {
                 Node::Atom(atom) => symbol(atom),
+                _ if id == TRUE => String::from("true"),
+                _ if id == FALSE => String::from("false"),
                 _ => format!("|#{id}|"),
             })
             .collect();
-        // SMT-LIB's `and` and `or` take at least two arguments, and the
-        // arena holds none with one.
-        let join = |op: &str, empty: &str, parts: &[usize]| {
-            if parts.is_empty() {
-                return String::from(empty);
-            }
+        let join = |op: &str, parts: &[usize]| {
             let args: Vec<&str> = parts.iter().map(|&p| names[p].as_str()).collect();
             let args = args.join(" ");
             format!("({op} {args})")
         };
-        for (name, node) in names.iter().zip(&self.nodes) {
+        for (id, node) in self.nodes.iter().enumerate() {
+            // Every constant is declared, reached or not, because
+            // [`Encoding::constants`] lists them all.
             let body = match node {
                 Node::Atom(_) => {
+                    let name = &names[id];
                     let _ = writeln!(out, "(declare-const {name} Bool)");
                     continue;
                 }
-                Node::Not(part) => format!("(not {})", names[*part]),
-                Node::And(parts) => join("and", "true", parts),
-                Node::Or(parts) => join("or", "false", parts),
+                // `true` and `false` need no definition.
+                _ if id <= FALSE || !live[id] => continue,
+                Node::Not(part) => {
+                    let part = &names[*part];
+                    format!("(not {part})")
+                }
+                // Folding leaves each `and` and `or` at least two parts,
+                // which SMT-LIB needs.
+                Node::And(parts) => join("and", parts),
+                Node::Or(parts) => join("or", parts),
             };
+            let name = &names[id];
             let _ = writeln!(out, "(define-fun {name} () Bool {body})");
         }
         for term in asserts {
@@ -930,6 +992,77 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_encoding_agrees_with_the_evaluator() {
+        // With one side pinned to another trace's facts, the folded
+        // formulas judge the run that merges the free side of `trace` with
+        // the pinned facts. Half the encodings already hold the formulas
+        // built unpinned, so nodes cached under one pin meet another.
+        let mut seed = 3;
+        let mut checked = 0;
+        let inputs = BTreeSet::new();
+        for formal in formals() {
+            for n in [0, 1, 2, 3, 5, 8, 12] {
+                let mut free = Encoding::over(n);
+                let _ = free.holds(&formal);
+                let _ = free.applies(&formal);
+                for round in 0..4 {
+                    let trace = random_trace(&mut seed, n);
+                    let other = random_trace(&mut seed, n);
+                    let pinned = if round % 2 == 0 {
+                        Side::System
+                    } else {
+                        Side::Environment
+                    };
+                    let mut truths = BTreeSet::new();
+                    let mut merged = trace.clone();
+                    for t in 0..n {
+                        merged.ticks[t].retain(|f| side(f, &inputs) != pinned);
+                        for f in &other.ticks[t] {
+                            if side(f, &inputs) == pinned {
+                                truths.insert((f.clone(), t));
+                                merged.ticks[t].insert(f.clone());
+                            }
+                        }
+                    }
+                    let mut encoding = if round % 4 < 2 {
+                        free.clone()
+                    } else {
+                        Encoding::over(n)
+                    };
+                    encoding.pin(Some(Pin {
+                        side: pinned,
+                        inputs: inputs.clone(),
+                        truths,
+                    }));
+                    let holds = encoding.holds(&formal);
+                    let applies = encoding.applies(&formal);
+                    let quiet = encoding.quiet(&formal);
+                    // Built unpinned again, it judges `trace` itself.
+                    encoding.pin(None);
+                    let unpinned = encoding.holds(&formal);
+                    let verdict = evaluate(&formal, &[], &merged);
+                    let burst = matches!(verdict, Verdict::Burst { .. });
+                    let context = || alloc::format!("{formal:?} on {merged:?}: {verdict:?}");
+                    assert_eq!(encoding.value(quiet, &trace), !burst, "{}", context());
+                    if !burst {
+                        let expected = verdict == Verdict::Holds;
+                        assert_eq!(encoding.value(holds, &trace), expected, "{}", context());
+                        let applied = crate::eval::applies(&formal, &merged);
+                        assert_eq!(encoding.value(applies, &trace), applied, "{}", context());
+                        checked += 1;
+                    }
+                    let own = evaluate(&formal, &[], &trace);
+                    if !matches!(own, Verdict::Burst { .. }) {
+                        let expected = own == Verdict::Holds;
+                        assert_eq!(encoding.value(unpinned, &trace), expected, "{formal:?}");
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    #[test]
     fn exclusive_agrees_with_the_evaluator() {
         let st = |subject: &str, value: &str| Fact::State {
             subject: subject.to_string(),
@@ -1080,29 +1213,80 @@ mod tests {
         let script = encoding.smt_lib(&[quiet, broken]);
         let expected = "\
 (set-logic QF_UF)
-(define-fun |#0| () Bool true)
-(define-fun |#1| () Bool true)
 (declare-const |E@0| Bool)
-(define-fun |#3| () Bool (and |#0| |E@0|))
 (declare-const |E@1| Bool)
-(define-fun |#5| () Bool (and |#1| |E@1|))
-(define-fun |#6| () Bool (and |#3| |#0|))
 (declare-const |T.log(Reading)@0| Bool)
-(define-fun |#8| () Bool (not |#6|))
-(define-fun |#9| () Bool (or |#8| |T.log(Reading)@0|))
-(define-fun |#10| () Bool (and |#5| |#1|))
+(define-fun |#5| () Bool (not |E@0|))
+(define-fun |#6| () Bool (or |T.log(Reading)@0| |#5|))
 (declare-const |T.log(Reading)@1| Bool)
-(define-fun |#12| () Bool (not |#10|))
-(define-fun |#13| () Bool (or |#12| |T.log(Reading)@1|))
-(define-fun |#14| () Bool (and |#9| |#13|))
+(define-fun |#8| () Bool (not |E@1|))
+(define-fun |#9| () Bool (or |T.log(Reading)@1| |#8|))
+(define-fun |#10| () Bool (and |#6| |#9|))
 (declare-const |feature D| Bool)
-(define-fun |#16| () Bool (not |feature D|))
-(define-fun |#17| () Bool (or |#16| |#14|))
-(define-fun |#18| () Bool (not |#17|))
-(define-fun |#19| () Bool (and |E@0| |E@1|))
-(define-fun |#20| () Bool (not |#19|))
-(assert |#20|)
-(assert |#18|)
+(define-fun |#12| () Bool (not |feature D|))
+(define-fun |#13| () Bool (or |#10| |#12|))
+(define-fun |#14| () Bool (not |#13|))
+(define-fun |#15| () Bool (and |E@0| |E@1|))
+(define-fun |#16| () Bool (not |#15|))
+(assert |#16|)
+(assert |#14|)
+(check-sat)
+";
+        assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn folds_constants_and_builds_each_node_once() {
+        let mut encoding = Encoding::over(2);
+        let (a, b) = (encoding.at(&event("E"), 0), encoding.at(&event("E"), 1));
+        // A constant drops out, or decides the whole.
+        assert_eq!(encoding.and(Vec::from([a, TRUE])), a);
+        assert_eq!(encoding.and(Vec::from([b, FALSE, a])), FALSE);
+        assert_eq!(encoding.or(Vec::from([a, FALSE])), a);
+        assert_eq!(encoding.or(Vec::from([b, TRUE, a])), TRUE);
+        assert_eq!(encoding.and(Vec::new()), TRUE);
+        assert_eq!(encoding.or(Vec::new()), FALSE);
+        assert_eq!(
+            (encoding.negate(TRUE), encoding.negate(FALSE)),
+            (FALSE, TRUE)
+        );
+        // Equal formulas are one node, whatever the order of their parts.
+        let both = encoding.and(Vec::from([a, b]));
+        assert_eq!(encoding.and(Vec::from([b, a, b])), both);
+        assert_ne!(encoding.or(Vec::from([a, b])), both);
+        let either = encoding.or(Vec::from([a, b]));
+        assert_eq!(encoding.or(Vec::from([b, a, b])), either);
+        let not = encoding.negate(a);
+        assert_eq!((encoding.negate(a), encoding.negate(not)), (not, a));
+        assert_eq!(encoding.at(&event("E"), 0), a);
+        // With the system pinned to do nothing, `within 0` leaves only
+        // that no `E` comes.
+        let formal = Formal {
+            features: Vec::new(),
+            scope: Vec::new(),
+            trigger: Some("E".to_string()),
+            timing: Timing::Within(0),
+            response: x(),
+        };
+        encoding.pin(Some(Pin {
+            side: Side::System,
+            inputs: BTreeSet::new(),
+            truths: BTreeSet::new(),
+        }));
+        let holds = encoding.holds(&formal);
+        let not_b = encoding.negate(b);
+        assert_eq!(holds.0, encoding.and(Vec::from([not, not_b])));
+        // A script prints only what its assertions reach, and declares
+        // every constant all the same.
+        let script = encoding.smt_lib(&[Term(not), Term(TRUE), Term(FALSE)]);
+        let expected = "\
+(set-logic QF_UF)
+(declare-const |E@0| Bool)
+(declare-const |E@1| Bool)
+(define-fun |#6| () Bool (not |E@0|))
+(assert |#6|)
+(assert true)
+(assert false)
 (check-sat)
 ";
         assert_eq!(script, expected);

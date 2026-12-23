@@ -184,6 +184,11 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   assert `Encoding::quiet`, and `Encoding::exclusive` so that no subject
   holds two values of one group at once. Its size grows with the ticks times the
   longest duration, so long durations at a fine tick make large scripts.
+  Equal nodes are built once, `and`, `or`, and `not` fold constants as they
+  are built, and `smt_lib` prints only what the assertions reach, so a
+  query that pins one side of a run, as every conflict query does, keeps
+  only the formula over the other side. Every constant is still declared,
+  because the Solver port's values come back in `constants()` order.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `req`, and the ontology
