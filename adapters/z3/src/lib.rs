@@ -211,6 +211,7 @@ mod tests {
     use entail_verify::{
         Fact, Formal, Group, Mode, Search, Timing, Vacuity, applies, evaluate, search, vacuity,
     };
+    use std::collections::BTreeSet;
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -365,12 +366,18 @@ mod tests {
         off.trigger = None;
         off.response = state("Off");
         let groups = [mode];
-        let found = vacuity(&on_x, &[], &groups, 8, &mut z3).unwrap();
+        // `formal` needs the feature `Display`, so it never applies in a
+        // product without it.
+        let display = BTreeSet::from(["Display".to_string()]);
+        let none = BTreeSet::new();
+        let found = vacuity(&on_x, &[], &groups, &none, 8, &mut z3).unwrap();
+        assert_eq!(found, Vacuity::Vacuous);
+        let found = vacuity(&on_x, &[], &groups, &display, 8, &mut z3).unwrap();
         let Vacuity::Applies { trace } = found else {
             panic!("{found:?}");
         };
         assert!(applies(&on_x, &trace));
-        let found = vacuity(&on_x, &[off], &groups, 8, &mut z3).unwrap();
+        let found = vacuity(&on_x, &[off], &groups, &display, 8, &mut z3).unwrap();
         assert_eq!(found, Vacuity::Vacuous);
     }
 

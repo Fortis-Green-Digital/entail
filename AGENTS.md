@@ -23,7 +23,10 @@ libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 groups() lists each subject's exclusive state groups;
                 search() asks the Solver port for a breaking trace and
                 confirms it with evaluate(); vacuity() asks whether a
-                requirement can apply beside the others;
+                requirement can apply beside the others in a product;
+                conflict() looks for events and input states the system
+                cannot answer, and the smallest set of requirements
+                that conflict under them;
                 tick() derives the tick from every duration
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
                 its tests run the real z3 and stand-in scripts in fixtures/
@@ -151,9 +154,26 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   `within`'s or `between`'s deadline, `every`'s first window,
   `before`'s stop, or for `eventually` the interval's end, inside the
   trace, so an `eventually` with no scope never applies; `for` and
-  `after` apply on a window the trace cuts short, and `vacuity` asks the solver
-  whether it can in a run that meets every other requirement; if not,
-  it holds only vacuously. FRET's other scopes (`before`,
+  `after` apply on a window the trace cuts short, and `vacuity` asks the
+  solver whether it can in a run of one product that meets every other
+  requirement; if not, it holds only vacuously, or the product lacks its
+  features. A conflict is an environment the system cannot answer:
+  events and input states are the environment's, actions and every
+  other state the system's, and features are fixed to one product's.
+  `conflict` alternates two queries through the unchanged Solver port,
+  an environment that defeats every system behaviour found so far, then
+  a behaviour that meets every requirement under it, until there is no
+  behaviour (a conflict) or no environment (none). The system sees the
+  whole environment in advance, which is weaker than FRET's
+  realizability, so every conflict reported is real and some a reactive
+  system would meet go unreported. Every model is confirmed with
+  `evaluate`: the environment must keep its own assumptions and defeat
+  every behaviour found, and a behaviour must meet every requirement.
+  `rounds` caps each check, and there are up to one per requirement
+  while shrinking the set, each dropping one requirement and keeping it
+  if the rest no longer conflict. A check that cannot decide is retried
+  against the smaller set, and the requirement is reported as undecided
+  if it still cannot be. FRET's other scopes (`before`,
   `after`, `only`) wait until a spec needs them. The SMT encoding
   (`Encoding`) is tested against `evaluate`, never ported from FRET's
   formulas: its tests compute every timing's formula on random traces

@@ -29,7 +29,10 @@
 //! requirement, and confirms any it gets with [`evaluate`]. [`applies`]
 //! says whether a trace tests a requirement rather than meeting it
 //! vacuously, and [`vacuity`] asks the solver whether one can apply in a
-//! run that meets the others.
+//! run that meets the others, in one product. [`conflict`] asks whether
+//! some environment, the events and input states, leaves the system no
+//! way to meet every requirement of a product, and names the smallest
+//! set of requirements that conflict.
 //!
 //! The FRET mapping: a `while` clause is FRET's `in` scope over the
 //! conjunction of its states, and `while S is X for d` is FRET's
@@ -48,6 +51,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod conflict;
 mod eval;
 mod formal;
 mod groups;
@@ -55,6 +59,7 @@ mod smt;
 mod solve;
 mod tick;
 
+pub use conflict::{Conflict, conflict};
 pub use eval::{Trace, Verdict, applies, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
 pub use groups::{Group, groups};

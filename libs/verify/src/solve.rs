@@ -1,5 +1,6 @@
 //! The port to an SMT solver, and the bounded search that uses it.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -108,7 +109,8 @@ pub enum Vacuity {
     /// The solver found no trace of that many ticks, keeping the quiet-tick
     /// assumption and one value of each group, where the others hold and
     /// the requirement applies: within that bound it holds only
-    /// vacuously, which usually means a wrong state or event. An
+    /// vacuously, which usually means a wrong state or event, or that the
+    /// product lacks one of the requirement's features. An
     /// `eventually` with no `while` scope is always vacuous, because no
     /// bounded trace can show that its response never comes. A longer
     /// trace still might let it apply, and this rests on the solver's word
@@ -125,17 +127,20 @@ pub enum Vacuity {
 /// Asks `solver` whether `formal` can apply in a run `ticks` ticks long
 /// that meets every one of `others`, keeps the quiet-tick assumption for
 /// all of them, and holds exactly one value of each of `groups` at every
-/// tick. The solver chooses everything, events and features included,
-/// because the question is whether the requirement can ever apply. It
+/// tick, in a product with `features`. The solver chooses everything else,
+/// events and the system's choices alike, because the question is whether
+/// the requirement can ever apply. It
 /// checks any trace it gets with [`evaluate`] and [`applies`].
 pub fn vacuity<S: Solver>(
     formal: &Formal,
     others: &[Formal],
     groups: &[Group],
+    features: &BTreeSet<String>,
     ticks: usize,
     solver: &mut S,
 ) -> Result<Vacuity, S::Error> {
     let mut encoding = Encoding::over(ticks);
+    encoding.fix_features(features);
     let mut asserts = Vec::from([encoding.applies(formal), encoding.quiet(formal)]);
     for other in others {
         asserts.push(encoding.holds(other));
@@ -148,7 +153,8 @@ pub fn vacuity<S: Solver>(
         Answer::Unsat => return Ok(Vacuity::Vacuous),
         Answer::Unknown => return Ok(Vacuity::Unknown),
     };
-    let trace = encoding.trace(&values);
+    let mut trace = encoding.trace(&values);
+    trace.features = features.clone();
     let judged = !matches!(
         evaluate(formal, groups, &trace),
         Verdict::Burst { .. } | Verdict::NotOneValue { .. }
@@ -164,7 +170,7 @@ pub fn vacuity<S: Solver>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::formal::{Fact, Mode, Timing};
     use alloc::collections::{BTreeMap, BTreeSet};
@@ -225,8 +231,8 @@ mod tests {
     /// encoding's code, and tries every assignment of the constants in
     /// turn: from all false up, or with `downward` from all true down, so
     /// models differ in which facts they make true.
-    struct Brute {
-        downward: bool,
+    pub(crate) struct Brute {
+        pub(crate) downward: bool,
     }
 
     impl Solver for Brute {
@@ -403,11 +409,12 @@ mod tests {
         let others = [always_off];
         for downward in [false, true] {
             let mut brute = Brute { downward };
-            let found = vacuity(&on_x, &others, &[mode()], 3, &mut brute);
+            let found = vacuity(&on_x, &others, &[mode()], &BTreeSet::new(), 3, &mut brute);
             assert_eq!(found, Ok(Vacuity::Vacuous));
             // Alone, or without the group, it can apply.
             for (others, groups) in [(&[][..], &[mode()][..]), (&others[..], &[][..])] {
-                let found = vacuity(&on_x, others, groups, 3, &mut brute).unwrap();
+                let found =
+                    vacuity(&on_x, others, groups, &BTreeSet::new(), 3, &mut brute).unwrap();
                 let Vacuity::Applies { trace } = found else {
                     panic!("{found:?}");
                 };
@@ -423,18 +430,18 @@ mod tests {
             let mut brute = Brute { downward };
             let late = formal(Some("E"), Timing::Within(3));
             assert_eq!(
-                vacuity(&late, &[], &[], 3, &mut brute),
+                vacuity(&late, &[], &[], &BTreeSet::new(), 3, &mut brute),
                 Ok(Vacuity::Vacuous)
             );
             let due = formal(Some("E"), Timing::Within(2));
-            let found = vacuity(&due, &[], &[], 3, &mut brute).unwrap();
+            let found = vacuity(&due, &[], &[], &BTreeSet::new(), 3, &mut brute).unwrap();
             assert!(matches!(found, Vacuity::Applies { .. }), "{found:?}");
             // An `eventually` with no scope to close is never due, so it
             // is vacuous within any bound; with a scope that can close, it
             // can apply.
             let eventually = formal(Some("E"), Timing::Eventually);
             assert_eq!(
-                vacuity(&eventually, &[], &[], 3, &mut brute),
+                vacuity(&eventually, &[], &[], &BTreeSet::new(), 3, &mut brute),
                 Ok(Vacuity::Vacuous)
             );
             let mut scoped = eventually.clone();
@@ -442,7 +449,7 @@ mod tests {
                 fact: on(),
                 held: 0,
             });
-            let found = vacuity(&scoped, &[], &[], 3, &mut brute).unwrap();
+            let found = vacuity(&scoped, &[], &[], &BTreeSet::new(), 3, &mut brute).unwrap();
             let Vacuity::Applies { trace } = found else {
                 panic!("{found:?}");
             };
@@ -452,11 +459,51 @@ mod tests {
     }
 
     #[test]
+    fn applies_only_in_a_product_with_its_features() {
+        let mut featured = formal(Some("E"), Timing::Immediately);
+        featured.features.push("D".to_string());
+        let with =
+            |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
+        for downward in [false, true] {
+            let mut brute = Brute { downward };
+            let found = vacuity(&featured, &[], &[], &with(&[]), 2, &mut brute);
+            assert_eq!(found, Ok(Vacuity::Vacuous));
+            let found = vacuity(&featured, &[], &[], &with(&["D"]), 2, &mut brute).unwrap();
+            let Vacuity::Applies { trace } = found else {
+                panic!("{found:?}");
+            };
+            assert_eq!(trace.features, with(&["D"]));
+            // `E` makes T On, and in a product with D, T is never On, so
+            // `E` never occurs there. Were features the solver's choice,
+            // it would turn D off and let `E` occur.
+            let mut on_e = formal(Some("E"), Timing::Immediately);
+            on_e.response = on();
+            let mut never_on = formal(None, Timing::Never);
+            never_on.response = on();
+            never_on.features.push("D".to_string());
+            let others = [on_e, never_on];
+            let plain = formal(Some("E"), Timing::Immediately);
+            let found = vacuity(&plain, &others, &[], &with(&["D"]), 2, &mut brute);
+            assert_eq!(found, Ok(Vacuity::Vacuous));
+            let found = vacuity(&plain, &others, &[], &with(&[]), 2, &mut brute).unwrap();
+            assert!(matches!(found, Vacuity::Applies { .. }), "{found:?}");
+        }
+    }
+
+    #[test]
     fn flags_a_model_that_does_not_show_it_applying() {
         let immediately = formal(Some("E"), Timing::Immediately);
         let never = [formal(None, Timing::Never)];
         let check = |others: &[Formal], named| {
-            let found = vacuity(&immediately, others, &[], 2, &mut Named(named)).unwrap();
+            let found = vacuity(
+                &immediately,
+                others,
+                &[],
+                &BTreeSet::new(),
+                2,
+                &mut Named(named),
+            )
+            .unwrap();
             matches!(found, Vacuity::Mismatch { .. })
         };
         // No trigger, so it does not apply.
@@ -473,20 +520,28 @@ mod tests {
             &held,
             &[],
             &[mode()],
+            &BTreeSet::new(),
             1,
             &mut Named(&["|E@0|", "|T=On@0|", "|T=Off@0|"]),
         );
         assert!(matches!(found, Ok(Vacuity::Mismatch { .. })), "{found:?}");
-        let found = vacuity(&held, &[], &[mode()], 1, &mut Named(&["|E@0|", "|T=On@0|"]));
+        let found = vacuity(
+            &held,
+            &[],
+            &[mode()],
+            &BTreeSet::new(),
+            1,
+            &mut Named(&["|E@0|", "|T=On@0|"]),
+        );
         assert!(matches!(found, Ok(Vacuity::Applies { .. })), "{found:?}");
         let mut unknown = Fixed(Ok(Answer::Unknown));
         assert_eq!(
-            vacuity(&immediately, &[], &[], 2, &mut unknown),
+            vacuity(&immediately, &[], &[], &BTreeSet::new(), 2, &mut unknown),
             Ok(Vacuity::Unknown)
         );
         let mut broken = Fixed(Err("no z3"));
         assert_eq!(
-            vacuity(&immediately, &[], &[], 2, &mut broken),
+            vacuity(&immediately, &[], &[], &BTreeSet::new(), 2, &mut broken),
             Err("no z3")
         );
     }
@@ -566,7 +621,7 @@ mod tests {
     }
 
     /// A solver that gives the same answer to every script.
-    struct Fixed(Result<Answer, &'static str>);
+    pub(crate) struct Fixed(pub(crate) Result<Answer, &'static str>);
 
     impl Solver for Fixed {
         type Error = &'static str;
@@ -586,7 +641,7 @@ mod tests {
     }
 
     /// A solver whose model makes the constants it names true.
-    struct Named(&'static [&'static str]);
+    pub(crate) struct Named(pub(crate) &'static [&'static str]);
 
     impl Solver for Named {
         type Error = ();

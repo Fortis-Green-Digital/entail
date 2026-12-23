@@ -65,6 +65,41 @@ pub struct Encoding {
     ticks: usize,
     nodes: Vec<Node>,
     atoms: BTreeMap<Atom, usize>,
+    /// The features of the one product the run is of, if fixed: each
+    /// feature is then a constant rather than the solver's choice.
+    product: Option<BTreeSet<String>>,
+    /// One side's facts, fixed to known values for the formulas built
+    /// while it is set.
+    pin: Option<Pin>,
+}
+
+/// Who decides a fact: the environment raises events and sets input
+/// states, and the system does actions and sets every other state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Environment,
+    System,
+}
+
+/// The side of `fact`, given each input state as `(subject, value)`.
+pub(crate) fn side(fact: &Fact, inputs: &BTreeSet<(String, String)>) -> Side {
+    match fact {
+        Fact::Event(_) => Side::Environment,
+        Fact::State { subject, value } if inputs.contains(&(subject.clone(), value.clone())) => {
+            Side::Environment
+        }
+        _ => Side::System,
+    }
+}
+
+/// One side of a run fixed to known values: each of its facts is true at
+/// the ticks `truths` lists and false at every other.
+#[derive(Debug, Clone)]
+pub(crate) struct Pin {
+    pub side: Side,
+    /// Each input state, as `(subject, value)`.
+    pub inputs: BTreeSet<(String, String)>,
+    pub truths: BTreeSet<(Fact, usize)>,
 }
 
 impl Encoding {
@@ -74,6 +109,37 @@ impl Encoding {
             ticks,
             nodes: Vec::new(),
             atoms: BTreeMap::new(),
+            product: None,
+            pin: None,
+        }
+    }
+
+    /// Makes every feature, in formulas built from now on, true exactly
+    /// when `features` has it.
+    pub(crate) fn fix_features(&mut self, features: &BTreeSet<String>) {
+        self.product = Some(features.clone());
+    }
+
+    /// Fixes one side's facts, in formulas built from now on, or with
+    /// `None` makes them the solver's choice again.
+    pub(crate) fn pin(&mut self, pin: Option<Pin>) {
+        self.pin = pin;
+    }
+
+    /// The conjunction of `terms`.
+    pub(crate) fn all(&mut self, terms: &[Term]) -> Term {
+        Term(self.and(terms.iter().map(|term| term.0).collect()))
+    }
+
+    /// The value `atom` is fixed to, if it is.
+    fn fixed(&self, atom: &Atom) -> Option<bool> {
+        match atom {
+            Atom::Feature(name) => self.product.as_ref().map(|p| p.contains(name)),
+            Atom::At(fact, t) => {
+                let pin = self.pin.as_ref()?;
+                let fixed = side(fact, &pin.inputs) == pin.side;
+                fixed.then(|| pin.truths.contains(&(fact.clone(), *t)))
+            }
         }
     }
 
@@ -83,6 +149,13 @@ impl Encoding {
     }
 
     fn atom(&mut self, atom: Atom) -> usize {
+        // A fixed fact is a constant, never a declared one, so the solver
+        // cannot choose it and the cache keeps only free ones.
+        match self.fixed(&atom) {
+            Some(true) => return self.and(Vec::new()),
+            Some(false) => return self.or(Vec::new()),
+            None => {}
+        }
         if let Some(&id) = self.atoms.get(&atom) {
             return id;
         }
