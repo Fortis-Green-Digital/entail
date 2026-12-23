@@ -82,6 +82,9 @@ pub struct Encoding {
     /// One side's facts, fixed to known values for the formulas built
     /// while it is set.
     pin: Option<Pin>,
+    /// The side whose facts [`Encoding::smt_lib`] binds by `forall`
+    /// rather than declares, if any.
+    bound: Option<Bound>,
 }
 
 /// Who decides a fact: the environment raises events and sets input
@@ -103,6 +106,16 @@ pub(crate) fn side(fact: &Fact, inputs: &BTreeSet<(String, String)>) -> Side {
     }
 }
 
+/// One side of a run bound by `forall`: a script then says that values of
+/// the other side's facts exist such that each assertion holds for every
+/// value of this side's.
+#[derive(Debug, Clone)]
+pub(crate) struct Bound {
+    pub side: Side,
+    /// Each input state, as `(subject, value)`.
+    pub inputs: BTreeSet<(String, String)>,
+}
+
 /// One side of a run fixed to known values: each of its facts is true at
 /// the ticks `truths` lists and false at every other.
 #[derive(Debug, Clone)]
@@ -122,6 +135,7 @@ impl Encoding {
             shared: BTreeMap::new(),
             product: None,
             pin: None,
+            bound: None,
         }
     }
 
@@ -135,6 +149,29 @@ impl Encoding {
     /// `None` makes them the solver's choice again.
     pub(crate) fn pin(&mut self, pin: Option<Pin>) {
         self.pin = pin;
+    }
+
+    /// Binds one side's facts by `forall` in the scripts printed from now
+    /// on, or with `None` declares every fact again.
+    pub(crate) fn bind(&mut self, bound: Option<Bound>) {
+        self.bound = bound;
+    }
+
+    /// Whether `atom` is a fact of the bound side.
+    fn is_bound(&self, atom: &Atom) -> bool {
+        match (&self.bound, atom) {
+            (Some(bound), Atom::At(fact, _)) => side(fact, &bound.inputs) == bound.side,
+            _ => false,
+        }
+    }
+
+    /// The encoding's free constants, in order: every atom not bound.
+    fn free(&self) -> impl Iterator<Item = &Atom> {
+        let atoms = self.nodes.iter().filter_map(|node| match node {
+            Node::Atom(atom) => Some(atom),
+            _ => None,
+        });
+        atoms.filter(|atom| !self.is_bound(atom))
     }
 
     /// The conjunction of `terms`.
@@ -332,14 +369,10 @@ impl Encoding {
         Term(self.and(Vec::from([features, body])))
     }
 
-    /// The names of the encoding's constants, as [`Encoding::smt_lib`]
-    /// declares them, bars included.
+    /// The names of the encoding's free constants, as
+    /// [`Encoding::smt_lib`] declares them, bars included.
     pub(crate) fn constants(&self) -> Vec<String> {
-        let atoms = self.nodes.iter().filter_map(|node| match node {
-            Node::Atom(atom) => Some(symbol(atom)),
-            _ => None,
-        });
-        atoms.collect()
+        self.free().map(symbol).collect()
     }
 
     /// The trace that gives each of [`Encoding::constants`], in order, its
@@ -350,11 +383,7 @@ impl Encoding {
             features: BTreeSet::new(),
             ticks: vec![BTreeSet::new(); n],
         };
-        let atoms = self.nodes.iter().filter_map(|node| match node {
-            Node::Atom(atom) => Some(atom),
-            _ => None,
-        });
-        for (atom, _) in atoms.zip(values).filter(|&(_, &value)| value) {
+        for (atom, _) in self.free().zip(values).filter(|&(_, &value)| value) {
             match atom {
                 Atom::At(fact, t) => trace.ticks[*t].insert(fact.clone()),
                 Atom::Feature(name) => trace.features.insert(name.clone()),
@@ -391,29 +420,42 @@ impl Encoding {
     /// `|`, and spaces out of entail names, so the names cannot clash.
     /// Nothing checks a [`Formal`] built by hand, and a name with one of
     /// those characters can print a clashing or invalid script.
+    ///
+    /// With a side bound, as [`Encoding::bind`] sets, its facts are not
+    /// declared: each assertion that reaches one holds for every value of
+    /// the bound facts it reaches, inside a `forall` whose body binds the
+    /// formulas over them with `let`, one depth at a time. Such a script
+    /// asks z3 to run `qe-light` first, which removes the bound facts the
+    /// formulas fix or leave free; without it, z3 often cannot prove that
+    /// no free values exist, even when one behaviour answers every one.
     pub fn smt_lib(&self, asserts: &[Term]) -> String {
-        let mut out = String::from("(set-logic QF_UF)\n");
+        let n = self.nodes.len();
+        let logic = if self.bound.is_some() { "UF" } else { "QF_UF" };
+        let mut out = format!("(set-logic {logic})\n");
         // What the assertions reach, found from the last node back, since
         // each refers only to nodes before it.
-        let mut live = vec![false; self.nodes.len()];
+        let mut live = vec![false; n];
         for term in asserts {
             live[term.0] = true;
         }
-        for id in (0..self.nodes.len()).rev() {
-            if !live[id] {
-                continue;
-            }
-            match &self.nodes[id] {
-                Node::Not(part) => live[*part] = true,
-                Node::And(parts) | Node::Or(parts) => {
-                    for &part in parts {
-                        live[part] = true;
-                    }
+        for id in (0..n).rev() {
+            if live[id] {
+                for &part in self.parts(id) {
+                    live[part] = true;
                 }
-                Node::Atom(_) => {}
             }
         }
-        let names: Vec<String> = (0..self.nodes.len())
+        // For each node over a bound fact, how deep it is above the bound
+        // facts, which are 0; `None` for every other node.
+        let mut depth: Vec<Option<usize>> = Vec::with_capacity(n);
+        for (id, node) in self.nodes.iter().enumerate() {
+            let below = self.parts(id).iter().filter_map(|&p| depth[p]).max();
+            depth.push(match node {
+                Node::Atom(atom) if self.is_bound(atom) => Some(0),
+                _ => below.map(|d| d + 1),
+            });
+        }
+        let names: Vec<String> = (0..n)
             .map(|id| match &self.nodes[id] {
                 Node::Atom(atom) => symbol(atom),
                 _ if id == TRUE => String::from("true"),
@@ -421,40 +463,111 @@ impl Encoding {
                 _ => format!("|#{id}|"),
             })
             .collect();
+        for (id, node) in self.nodes.iter().enumerate() {
+            // Every free constant is declared, reached or not, because
+            // [`Encoding::constants`] lists them all.
+            match node {
+                Node::Atom(atom) if !self.is_bound(atom) => {
+                    let name = &names[id];
+                    let _ = writeln!(out, "(declare-const {name} Bool)");
+                }
+                // `true`, `false`, and formulas over bound facts are not
+                // defined at the top.
+                _ if id <= FALSE || !live[id] || depth[id].is_some() => {}
+                _ => {
+                    let name = &names[id];
+                    let body = self.body(id, &names);
+                    let _ = writeln!(out, "(define-fun {name} () Bool {body})");
+                }
+            }
+        }
+        for term in asserts {
+            let name = &names[term.0];
+            let assertion = match depth[term.0] {
+                None => name.clone(),
+                Some(_) => self.forall(term.0, &depth, &names),
+            };
+            let _ = writeln!(out, "(assert {assertion})");
+        }
+        out.push_str(match self.bound {
+            Some(_) => "(check-sat-using (then qe-light smt))\n",
+            None => "(check-sat)\n",
+        });
+        out
+    }
+
+    /// The parts node `id` refers to.
+    fn parts(&self, id: usize) -> &[usize] {
+        match &self.nodes[id] {
+            Node::Not(part) => core::slice::from_ref(part),
+            Node::And(parts) | Node::Or(parts) => parts,
+            Node::Atom(_) => &[],
+        }
+    }
+
+    /// Node `id`'s formula over the `names` of its parts. Folding leaves
+    /// each `and` and `or` at least two parts, which SMT-LIB needs.
+    fn body(&self, id: usize, names: &[String]) -> String {
         let join = |op: &str, parts: &[usize]| {
             let args: Vec<&str> = parts.iter().map(|&p| names[p].as_str()).collect();
             let args = args.join(" ");
             format!("({op} {args})")
         };
-        for (id, node) in self.nodes.iter().enumerate() {
-            // Every constant is declared, reached or not, because
-            // [`Encoding::constants`] lists them all.
-            let body = match node {
-                Node::Atom(_) => {
-                    let name = &names[id];
-                    let _ = writeln!(out, "(declare-const {name} Bool)");
-                    continue;
-                }
-                // `true` and `false` need no definition.
-                _ if id <= FALSE || !live[id] => continue,
-                Node::Not(part) => {
-                    let part = &names[*part];
-                    format!("(not {part})")
-                }
-                // Folding leaves each `and` and `or` at least two parts,
-                // which SMT-LIB needs.
-                Node::And(parts) => join("and", parts),
-                Node::Or(parts) => join("or", parts),
-            };
-            let name = &names[id];
-            let _ = writeln!(out, "(define-fun {name} () Bool {body})");
+        match &self.nodes[id] {
+            Node::Not(part) => {
+                let part = &names[*part];
+                format!("(not {part})")
+            }
+            Node::And(parts) => join("and", parts),
+            Node::Or(parts) => join("or", parts),
+            Node::Atom(_) => names[id].clone(),
         }
-        for term in asserts {
-            let name = &names[term.0];
-            let _ = writeln!(out, "(assert {name})");
+    }
+
+    /// Node `root`, which is over bound facts, as a `forall` over the
+    /// bound facts it reaches, binding the formulas between with `let`.
+    fn forall(&self, root: usize, depth: &[Option<usize>], names: &[String]) -> String {
+        // What `root` reaches through formulas over bound facts.
+        let mut reach = vec![false; self.nodes.len()];
+        reach[root] = true;
+        for id in (0..=root).rev() {
+            if reach[id] {
+                for &part in self.parts(id) {
+                    reach[part] = depth[part].is_some();
+                }
+            }
         }
-        out.push_str("(check-sat)\n");
-        out
+        let mut levels: Vec<Vec<usize>> = vec![Vec::new(); depth[root].unwrap_or(0) + 1];
+        for id in (0..=root).filter(|&id| reach[id]) {
+            if let Some(d) = depth[id] {
+                levels[d].push(id);
+            }
+        }
+        let vars: Vec<String> = levels[0]
+            .iter()
+            .map(|&id| {
+                let name = &names[id];
+                format!("({name} Bool)")
+            })
+            .collect();
+        let vars = vars.join(" ");
+        let mut text = format!("(forall ({vars}) ");
+        for level in &levels[1..] {
+            let binds: Vec<String> = level
+                .iter()
+                .map(|&id| {
+                    let (name, body) = (&names[id], self.body(id, names));
+                    format!("({name} {body})")
+                })
+                .collect();
+            let binds = binds.join(" ");
+            let _ = write!(text, "(let ({binds}) ");
+        }
+        text.push_str(&names[root]);
+        for _ in 0..levels.len() {
+            text.push(')');
+        }
+        text
     }
 }
 
@@ -1288,6 +1401,41 @@ mod tests {
 (assert true)
 (assert false)
 (check-sat)
+";
+        assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn binds_one_side_by_forall() {
+        let formal = Formal {
+            features: Vec::new(),
+            scope: Vec::new(),
+            trigger: Some("E".to_string()),
+            timing: Timing::Within(1),
+            response: x(),
+        };
+        let mut encoding = Encoding::over(2);
+        let quiet = encoding.quiet(&formal);
+        let holds = encoding.holds(&formal);
+        let broken = encoding.not(holds);
+        encoding.bind(Some(Bound {
+            side: Side::System,
+            inputs: BTreeSet::new(),
+        }));
+        assert_eq!(encoding.constants(), ["|E@0|", "|E@1|"]);
+        let mut values = encoding.trace(&[false, true]).ticks;
+        assert_eq!(values.pop().unwrap(), BTreeSet::from([event("E")]));
+        let script = encoding.smt_lib(&[quiet, broken]);
+        let expected = "\
+(set-logic UF)
+(declare-const |E@0| Bool)
+(declare-const |E@1| Bool)
+(define-fun |#4| () Bool (and |E@0| |E@1|))
+(define-fun |#5| () Bool (not |#4|))
+(define-fun |#9| () Bool (not |E@0|))
+(assert |#5|)
+(assert (forall ((|T.x@0| Bool) (|T.x@1| Bool)) (let ((|#8| (or |T.x@0| |T.x@1|))) (let ((|#10| (or |#8| |#9|))) (let ((|#11| (not |#10|))) |#11|)))))
+(check-sat-using (then qe-light smt))
 ";
         assert_eq!(script, expected);
     }

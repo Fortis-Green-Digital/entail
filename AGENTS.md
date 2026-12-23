@@ -162,20 +162,24 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   features. A conflict is an environment the system cannot answer:
   events and input states are the environment's, actions and every
   other state the system's, and features are fixed to one product's.
-  `conflict` alternates two queries through the unchanged Solver port,
-  an environment that defeats every system behaviour found so far, then
-  a behaviour that meets every requirement under it, until there is no
-  behaviour (a conflict) or no environment (none). The system sees the
-  whole environment in advance, which is weaker than FRET's
+  `conflict` asks one query through the unchanged Solver port: whether
+  an environment exists such that every system behaviour breaks some
+  requirement. `Encoding::bind` makes `smt_lib` bind the system's facts
+  by `forall` instead of declaring them, and such a script runs z3's
+  `qe-light` before `smt`; without it z3 cannot prove even one
+  requirement free of conflict at the example's 42 ticks. The system
+  sees the whole environment in advance, which is weaker than FRET's
   realizability, so every conflict reported is real and some a reactive
-  system would meet go unreported. Every model is confirmed with
-  `evaluate`: the environment must keep its own assumptions and defeat
-  every behaviour found, and a behaviour must meet every requirement.
-  `rounds` caps each check, and there are up to one per requirement
-  while shrinking the set, each dropping one requirement and keeping it
-  if the rest no longer conflict. A check that cannot decide is retried
-  against the smaller set, and the requirement is reported as undecided
-  if it still cannot be. FRET's other scopes (`before`,
+  system would meet go unreported. A witness is confirmed twice:
+  `evaluate` checks that it keeps the environment's own assumptions, and
+  a plain query pinned to it must find no behaviour that meets every
+  requirement. Shrinking the set asks once per requirement, dropping it
+  and keeping it if the rest no longer conflict, or reporting it as
+  undecided if that check cannot decide; then each event of the witness
+  is dropped while no behaviour answers what is left. When the solver
+  cannot decide a product, no conflict was found but none was proven,
+  which is a warning, and its requirements are still asked whether they
+  can apply. FRET's other scopes (`before`,
   `after`, `only`) wait until a spec needs them. The SMT encoding
   (`Encoding`) is tested against `evaluate`, never ported from FRET's
   formulas: its tests compute every timing's formula on random traces
@@ -397,11 +401,12 @@ in its project.
 "products", "files"}`: the tick and spacing as durations such as `"500 ms"`
 (null when no requirement has a duration and there is no `event_gap`), each
 product's `name` (null for the one with every feature), sorted `features`,
-and `conflict` (`"none"`, `"found"`, `"unknown"`, or `"empty"` when it has
-no requirement to check), and each file with findings as `{"path",
+and `conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
+none proven, or `"empty"` when it has no requirement to check), and each file with findings as `{"path",
 "findings"}`, sorted by path. A finding is a diagnostic as above plus
 `severity` (`"error"` or `"warning"`) and `notes`, such as a conflict's
 events. A requirement can never apply when it cannot in any product that has
-it; that is asked only in products found free of conflict, and a
-requirement left unasked gets a warning unless it is in a conflict. If the project fails `entail check`, it prints the check JSON
+it; that is asked only in products with no conflict found, and a
+requirement left unasked gets a warning unless it is in a conflict. It
+exits 1 on a conflict or a requirement that can never apply. If the project fails `entail check`, it prints the check JSON
 instead and exits 1.

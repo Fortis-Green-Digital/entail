@@ -227,6 +227,86 @@ pub(crate) mod tests {
         tokens
     }
 
+    /// An SMT-LIB expression, for the `forall` assertions [`Brute`]
+    /// evaluates.
+    enum Sexp {
+        Word(String),
+        List(Vec<Sexp>),
+    }
+
+    impl Sexp {
+        /// The expression that starts at `tokens[*at]`, moving `at` past it.
+        fn read(tokens: &[String], at: &mut usize) -> Sexp {
+            let token = &tokens[*at];
+            *at += 1;
+            if token != "(" {
+                return Sexp::Word(token.clone());
+            }
+            let mut items = Vec::new();
+            while tokens[*at] != ")" {
+                items.push(Sexp::read(tokens, at));
+            }
+            *at += 1;
+            Sexp::List(items)
+        }
+
+        fn list(&self) -> &[Sexp] {
+            match self {
+                Sexp::List(items) => items,
+                Sexp::Word(word) => panic!("{word}"),
+            }
+        }
+
+        fn word(&self) -> &str {
+            match self {
+                Sexp::Word(word) => word,
+                Sexp::List(_) => panic!("a list"),
+            }
+        }
+
+        /// Its value with each name in `env` bound, trying every value of
+        /// the variables a `forall` binds.
+        fn value(&self, env: &BTreeMap<String, bool>) -> bool {
+            let items = match self {
+                Sexp::Word(word) => {
+                    return match word.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        name => env[name],
+                    };
+                }
+                Sexp::List(items) => items,
+            };
+            let args = &items[1..];
+            match items[0].word() {
+                "not" => !args[0].value(env),
+                "and" => args.iter().all(|a| a.value(env)),
+                "or" => args.iter().any(|a| a.value(env)),
+                "let" => {
+                    let mut inner = env.clone();
+                    for bind in args[0].list() {
+                        let bind = bind.list();
+                        inner.insert(bind[0].word().to_string(), bind[1].value(env));
+                    }
+                    args[1].value(&inner)
+                }
+                "forall" => {
+                    let vars: Vec<&str> =
+                        args[0].list().iter().map(|v| v.list()[0].word()).collect();
+                    assert!(vars.len() < 16, "{} bound", vars.len());
+                    (0u32..1 << vars.len()).all(|mask| {
+                        let mut inner = env.clone();
+                        for (i, var) in vars.iter().enumerate() {
+                            inner.insert(var.to_string(), mask >> i & 1 == 1);
+                        }
+                        args[1].value(&inner)
+                    })
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+
     /// A solver that reads the script itself, independently of the
     /// encoding's code, and tries every assignment of the constants in
     /// turn: from all false up, or with `downward` from all true down, so
@@ -240,7 +320,7 @@ pub(crate) mod tests {
 
         fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, ()> {
             let lines: Vec<Vec<String>> = script.lines().map(tokens).collect();
-            assert_eq!(lines.last().unwrap(), &["(", "check-sat", ")"]);
+            assert!(lines.last().unwrap()[1].starts_with("check-sat"));
             let k = constants.len();
             assert!(k < 20, "{k} constants");
             let masks = 0u32..1 << k;
@@ -258,7 +338,7 @@ pub(crate) mod tests {
                         name => env[name],
                     };
                     match line[1].as_str() {
-                        "set-logic" | "check-sat" => {}
+                        "set-logic" | "check-sat" | "check-sat-using" => {}
                         "declare-const" => {
                             let position = constants.iter().position(|c| *c == line[2]);
                             let i = position.expect("a constant the solver was not told of");
@@ -281,6 +361,15 @@ pub(crate) mod tests {
                                 other => panic!("{other:?}"),
                             };
                             env.insert(&line[2], result);
+                        }
+                        "assert" if line[2] == "(" => {
+                            let free: BTreeMap<String, bool> =
+                                env.iter().map(|(k, &v)| (k.to_string(), v)).collect();
+                            let mut at = 2;
+                            let tree = Sexp::read(line, &mut at);
+                            if !tree.value(&free) {
+                                continue 'masks;
+                            }
                         }
                         "assert" if !value(&line[2]) => continue 'masks,
                         "assert" => {}

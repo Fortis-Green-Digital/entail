@@ -18,9 +18,6 @@ use entail_verify::{Conflict, Formal, Solver, Timing, Trace, Vacuity, Verdict};
 use crate::config::Project;
 use crate::load::File;
 
-/// How many rounds of the conflict loop each check may run.
-pub const ROUNDS: usize = 50;
-
 /// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -51,7 +48,7 @@ pub enum Outcome {
     Clear,
     /// A conflict, which a finding describes.
     Conflict,
-    /// The solver could not decide.
+    /// The solver found no conflict, and could not prove there is none.
     Unknown,
     /// It has no requirement to check, so nothing was asked.
     Empty,
@@ -86,11 +83,11 @@ pub struct Verified {
 }
 
 impl Verified {
-    /// Whether anything should make the command fail: an error, or a
-    /// product whose check could not be decided.
+    /// Whether anything should make the command fail: an error. A product
+    /// whose check could not be decided has no conflict found, which does
+    /// not fail.
     pub fn failed(&self) -> bool {
-        let errors = self.findings.iter().any(|f| f.severity == Severity::Error);
-        errors || self.products.iter().any(|p| p.outcome == Outcome::Unknown)
+        self.findings.iter().any(|f| f.severity == Severity::Error)
     }
 }
 
@@ -184,14 +181,15 @@ where
     let mut done: BTreeMap<Vec<usize>, (Outcome, Vec<usize>)> = BTreeMap::new();
     // For each kept requirement, whether it applied in some product,
     // whether a product had it, whether a check could not decide, whether
-    // a product found it can never apply there, and each product with a
-    // conflict, or with a check that could not decide, that had it, where
-    // whether it can apply is not asked.
+    // a product found it can never apply there, whether one of those was
+    // not proven free of conflict, and each product with a conflict that
+    // had it, where whether it can apply is not asked.
     let mut applied = vec![false; kept.len()];
     let mut included = vec![false; kept.len()];
     let mut undecided = vec![false; kept.len()];
     let mut vacuous = vec![false; kept.len()];
-    let mut unasked: Vec<Vec<(Option<String>, Outcome)>> = vec![Vec::new(); kept.len()];
+    let mut doubtful = vec![false; kept.len()];
+    let mut unasked: Vec<Vec<Option<String>>> = vec![Vec::new(); kept.len()];
     let mut checked = Vec::new();
     for (name, features) in products {
         let members: Vec<usize> = (0..kept.len())
@@ -222,8 +220,8 @@ where
             continue;
         }
         let chosen: Vec<Formal> = members.iter().map(|&i| formals[i].clone()).collect();
-        let found = entail_verify::conflict(&chosen, &groups, &features, ticks, ROUNDS, solver)
-            .map_err(fail)?;
+        let found =
+            entail_verify::conflict(&chosen, &groups, &features, ticks, solver).map_err(fail)?;
         let (outcome, set) = match found {
             Conflict::None => (Outcome::Clear, Vec::new()),
             Conflict::Unknown => (Outcome::Unknown, Vec::new()),
@@ -244,16 +242,16 @@ where
             }
         };
         done.insert(members.clone(), (outcome, set));
-        // A conflict, or one that may be there, can keep a requirement's
-        // trigger from ever firing beside the others, so whether each can
-        // apply is asked only in a product without one.
-        let asked = if outcome == Outcome::Clear {
-            members.as_slice()
-        } else {
+        // A conflict can keep a requirement's trigger from ever firing
+        // beside the others, so whether each can apply is asked only in a
+        // product with none found.
+        let asked = if outcome == Outcome::Conflict {
             for &i in &members {
-                unasked[i].push((name.clone(), outcome));
+                unasked[i].push(name.clone());
             }
             &[]
+        } else {
+            members.as_slice()
         };
         for (position, &i) in asked.iter().enumerate() {
             // An `eventually` with no scope never applies, and has its own
@@ -284,7 +282,10 @@ where
                         }
                     }
                 }
-                Vacuity::Vacuous => vacuous[i] = true,
+                Vacuity::Vacuous => {
+                    vacuous[i] = true;
+                    doubtful[i] |= outcome == Outcome::Unknown;
+                }
                 Vacuity::Unknown => undecided[i] = true,
                 Vacuity::Mismatch { trace } => return Err(mismatch(&trace)),
             }
@@ -337,6 +338,13 @@ where
             );
             let mut finding = warning(k.file, &k.id, "can never apply", label);
             finding.severity = Severity::Error;
+            if doubtful[i] {
+                finding.notes.push(
+                    "no product with it was proven free of conflict, and a conflict among \
+                     the others whenever it triggers would also keep it from applying"
+                        .to_string(),
+                );
+            }
             finding
         };
         findings.push(finding);
@@ -376,27 +384,17 @@ fn products(
 }
 
 /// The label for a requirement that `products` had but did not ask about,
-/// because each had a conflict or could not decide whether it had one.
-fn unchecked(products: &[(Option<String>, Outcome)]) -> String {
+/// because each had a conflict.
+fn unchecked(products: &[Option<String>]) -> String {
     let names: Vec<String> = products
         .iter()
-        .map(|(name, _)| match name {
+        .map(|name| match name {
             Some(name) => format!("`{name}`"),
             None => "the product with every feature".to_string(),
         })
         .collect();
     let names = names.join(", ");
-    if products
-        .iter()
-        .any(|&(_, outcome)| outcome == Outcome::Conflict)
-    {
-        format!("it was not checked in {names}; resolve the conflict there and verify again")
-    } else {
-        format!(
-            "it was not checked in {names}, where the solver could not decide whether \
-             there is a conflict; a longer `--timeout` may let it"
-        )
-    }
+    format!("it was not checked in {names}; resolve the conflict there and verify again")
 }
 
 /// Whether `formal` is an `eventually` with no scope, which never applies.
@@ -805,6 +803,28 @@ mod tests {
              meets the others; check its `while` states, trigger, and `where` features"
         );
         assert!(verified.failed());
+        assert!(verified.findings[0].notes.is_empty());
+        // When the conflict check cannot decide, it is still asked, and a
+        // conflict the solver missed could be why it never applies.
+        let mut z3 = Counted(Z3::on_path(), 0, usize::MAX);
+        let verified = verify(
+            &files(reqs),
+            &project(256, None, &[]),
+            &mut Undecided(&mut z3),
+        )
+        .unwrap();
+        assert_eq!(verified.products[0].outcome, Outcome::Unknown);
+        assert_eq!(
+            shown(&verified),
+            [line(
+                Severity::Error,
+                "`C` can never apply",
+                &[
+                    "no product with it was proven free of conflict, and a conflict among the \
+                   others whenever it triggers would also keep it from applying"
+                ]
+            )]
+        );
         // With every requirement left out by the cap, nothing is asked.
         let mut z3 = counted();
         let reqs = "req A { when E the T shall x within 1 s }";
@@ -850,6 +870,21 @@ mod tests {
         fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, Self::Error> {
             self.1 += 1;
             if self.1 > self.2 {
+                return Ok(Answer::Unknown);
+            }
+            self.0.check(script, constants)
+        }
+    }
+
+    /// A solver that cannot decide any query with a `forall`, the conflict
+    /// checks, and passes every other to the one it wraps.
+    struct Undecided<'a>(&'a mut Counted);
+
+    impl Solver for Undecided<'_> {
+        type Error = entail_z3::Error;
+
+        fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, Self::Error> {
+            if script.contains("(forall ") {
                 return Ok(Answer::Unknown);
             }
             self.0.check(script, constants)
@@ -904,7 +939,7 @@ mod tests {
         let features = features.iter().map(|f| f.to_string()).collect();
         let mut z3 = counted();
         let ticks = usize::try_from(ticks).unwrap();
-        entail_verify::conflict(&formals, &groups, &features, ticks, ROUNDS, &mut z3).unwrap();
+        entail_verify::conflict(&formals, &groups, &features, ticks, &mut z3).unwrap();
         z3.1
     }
 
@@ -914,21 +949,14 @@ mod tests {
         let files = files(reqs);
         let project = project(256, None, &[]);
         let verified = verify(&files, &project, &mut Fixed(Ok(Answer::Unknown))).unwrap();
+        // No conflict found is not a failure, and the requirement is still
+        // asked about.
         assert_eq!(verified.products[0].outcome, Outcome::Unknown);
         assert_eq!(
             shown(&verified),
-            [line(
-                Severity::Warning,
-                "`A` was not checked for whether it can apply",
-                &[]
-            )]
+            [line(Severity::Warning, "`A` may never apply", &[])]
         );
-        assert_eq!(
-            verified.findings[0].diagnostic.label,
-            "it was not checked in the product with every feature, where the solver could \
-             not decide whether there is a conflict; a longer `--timeout` may let it"
-        );
-        assert!(verified.failed());
+        assert!(!verified.failed());
         // The conflict check takes its queries, and the next, whether `A`
         // can apply, is not decided: a warning, which does not fail.
         let limit = conflict_queries(reqs, &["D"]);

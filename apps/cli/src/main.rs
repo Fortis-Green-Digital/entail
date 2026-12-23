@@ -63,18 +63,19 @@ enum Command {
     /// out. A conflict is a sequence of events, and states of `input`
     /// groups, under which no behaviour of the system meets every
     /// requirement; it is looked for in each product `[products]` lists,
-    /// or in one with every feature. A requirement can never apply when,
-    /// in every product that has it, no run that meets the others lets it
+    /// or in one with every feature. Every conflict reported is real, but
+    /// where the system must react to events the solver often cannot prove
+    /// there is none, and says so. A requirement can never apply when, in
+    /// every product that has it, no run that meets the others lets it
     /// trigger in scope with time to respond; that is asked only in
-    /// products found free of conflict. Exits
-    /// non-zero on a conflict, a requirement that can never apply, or a
-    /// conflict check the solver could not decide. Needs `z3` on `PATH`.
+    /// products with no conflict found. Exits non-zero on a conflict or a
+    /// requirement that can never apply. Needs `z3` on `PATH`.
     Verify {
         /// How to print the results.
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
-        /// The most seconds z3 may take over one query, after which the
-        /// check counts as undecided; 0 means no limit.
+        /// The most seconds z3 may take over one query, after which its
+        /// question counts as undecided; 0 means no limit.
         #[arg(long, default_value_t = 60)]
         timeout: u32,
     },
@@ -122,7 +123,8 @@ struct JsonProduct {
     name: Option<String>,
     /// Its features, sorted.
     features: Vec<String>,
-    /// `"none"`, `"found"`, `"unknown"`, or `"empty"` when it has no
+    /// `"none"`, `"found"`, `"unknown"` when none was found but none
+    /// proven either, or `"empty"` when it has no
     /// requirement to check.
     conflict: &'static str,
 }
@@ -403,7 +405,7 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
         let found = match product.outcome {
             verify::Outcome::Clear => "no conflict",
             verify::Outcome::Conflict => "a conflict",
-            verify::Outcome::Unknown => "the solver could not decide whether there is a conflict",
+            verify::Outcome::Unknown => "no conflict found, but none proven",
             verify::Outcome::Empty => {
                 let _ = writeln!(err, "{name}: no requirement to check");
                 continue;
