@@ -12,7 +12,9 @@ The tree is organised by product area, not by language.
 
 ```text
 apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
-                reads `entail.toml`, finds files, loads imported modules
+                reads `entail.toml`, finds files, loads imported modules;
+                `entail verify` checks the whole project, then runs
+                conflict() per product and vacuity() with entail-z3
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
                 durations
 libs/check/     check_project(): parse + checks across files; the CLI calls
@@ -360,6 +362,8 @@ cargo xtask arch                        # hexagonal layers: crate graph + compil
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 (cd examples && cargo run -p entail -- check)   # the whole example project
 (cd examples && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
+(cd examples && cargo run --release -p entail -- verify)  # needs z3; minutes
+(cd examples && cargo run --release -p entail -- verify --format json --timeout 30)
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
 # for musl, so --target picks the gnu toolchain the orb has.
@@ -383,3 +387,16 @@ Each also has `related`, always present and often empty: places in any file
 that explain it, each with its own `path`, `label`, `span`, and the same line
 and column fields. When an `entail.toml` has a problem, it is the entry for every file
 in its project.
+
+`entail verify --format json` prints `{"tick", "ticks", "event_spacing",
+"products", "files"}`: the tick and spacing as durations such as `"500 ms"`
+(null when no requirement has a duration and there is no `event_gap`), each
+product's `name` (null for the one with every feature), sorted `features`,
+and `conflict` (`"none"`, `"found"`, `"unknown"`, or `"empty"` when it has
+no requirement to check), and each file with findings as `{"path",
+"findings"}`, sorted by path. A finding is a diagnostic as above plus
+`severity` (`"error"` or `"warning"`) and `notes`, such as a conflict's
+events. A requirement can never apply when it cannot in any product that has
+it; that is asked only in products found free of conflict, and a
+requirement left unasked gets a warning unless it is in a conflict. If the project fails `entail check`, it prints the check JSON
+instead and exits 1.

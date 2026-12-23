@@ -33,3 +33,4 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "parse"
 entail-check = { path = "libs/check" }
 entail-dsl = { path = "libs/dsl" }
 entail-verify = { path = "libs/verify" }
+entail-z3 = { path = "adapters/z3" }

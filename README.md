@@ -48,6 +48,8 @@ cargo build --workspace
 
 `entail check` with no files checks every file in the project around the current folder; with files, it checks those and the modules they import. It prints nothing and exits 0 when everything is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.
 
+`entail verify` checks the whole project, then uses z3 (on `PATH`) to look for requirements that conflict in each product and for requirements that can never apply in any product that has them. It asks whether a requirement can apply only in products found free of conflict. It exits 1 on a conflict, a requirement that can never apply, or a conflict check z3 could not decide within `--timeout` seconds (60 by default, 0 for no limit). Add `--format json` for machine-readable output.
+
 ## Running the checks
 
 The pre-push hook runs the first five checks below and the mutation run on changed code. Run them yourself to find problems before you push.

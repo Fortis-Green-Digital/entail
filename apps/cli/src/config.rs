@@ -20,11 +20,9 @@ pub struct Project {
     pub ontology: Vec<PathBuf>,
     /// The shortest time between two occurrences of one event, in
     /// nanoseconds, if the project sets one. The tick must fit twice into it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "`entail verify` will read it"))]
     pub event_gap: Option<NonZeroU64>,
     /// The most ticks a verification may run over; a requirement that needs
     /// more is left out.
-    #[cfg_attr(not(test), expect(dead_code, reason = "`entail verify` will read it"))]
     pub max_ticks: u64,
     /// The products `[products]` lists, sorted by name. With none listed,
     /// a conflict check takes one product with every feature.

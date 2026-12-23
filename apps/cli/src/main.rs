@@ -6,6 +6,7 @@
 
 mod config;
 mod load;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -16,7 +17,9 @@ use ariadne::{Color, Config, IndexType, Label, Report, ReportKind};
 use clap::{Parser, Subcommand, ValueEnum};
 use entail_check::{Role, Source};
 use entail_dsl::{Diagnostic, Span};
+use entail_verify::Solver;
 use serde::Serialize;
+use verify::{Severity, Verified};
 
 use load::{File, Group, Listed};
 
@@ -48,6 +51,33 @@ enum Command {
         /// Files to check, each ending in `.onto.entail` or `.spec.entail`.
         files: Vec<PathBuf>,
     },
+    /// Look for conflicts between requirements, and for requirements that
+    /// can never apply, with the z3 solver.
+    ///
+    /// Verifies the whole project around the current directory, after
+    /// checking it as `entail check` does; it stops if that finds a
+    /// problem. Time is counted in ticks, the longest length that divides
+    /// every duration and fits twice into `[time] event_gap`. Each check
+    /// runs over twice the longest requirement's duration plus two ticks,
+    /// and a requirement that needs more than `[verify] max_ticks` is left
+    /// out. A conflict is a sequence of events, and states of `input`
+    /// groups, under which no behaviour of the system meets every
+    /// requirement; it is looked for in each product `[products]` lists,
+    /// or in one with every feature. A requirement can never apply when,
+    /// in every product that has it, no run that meets the others lets it
+    /// trigger in scope with time to respond; that is asked only in
+    /// products found free of conflict. Exits
+    /// non-zero on a conflict, a requirement that can never apply, or a
+    /// conflict check the solver could not decide. Needs `z3` on `PATH`.
+    Verify {
+        /// How to print the results.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// The most seconds z3 may take over one query, after which the
+        /// check counts as undecided; 0 means no limit.
+        #[arg(long, default_value_t = 60)]
+        timeout: u32,
+    },
 }
 
 /// The ways `entail check` can print its results.
@@ -67,6 +97,55 @@ enum Format {
     /// `entail.toml` has a problem, it is the entry for every file in its
     /// project.
     Json,
+}
+
+/// The JSON output of `entail verify --format json`.
+#[derive(Serialize)]
+struct JsonVerified {
+    /// The tick, such as `"500 ms"`, or null when nothing sets one.
+    tick: Option<String>,
+    /// How many ticks each check ran over.
+    ticks: usize,
+    /// The shortest time between two occurrences of one event that the
+    /// checks assume, or null with no tick.
+    event_spacing: Option<String>,
+    /// Each product checked, in order.
+    products: Vec<JsonProduct>,
+    /// Each file with a finding, sorted by path.
+    files: Vec<JsonFindings>,
+}
+
+/// One product in [`JsonVerified`].
+#[derive(Serialize)]
+struct JsonProduct {
+    /// Its name in `[products]`, or null for the one with every feature.
+    name: Option<String>,
+    /// Its features, sorted.
+    features: Vec<String>,
+    /// `"none"`, `"found"`, `"unknown"`, or `"empty"` when it has no
+    /// requirement to check.
+    conflict: &'static str,
+}
+
+/// One file's findings in [`JsonVerified`].
+#[derive(Serialize)]
+struct JsonFindings {
+    /// The file's path.
+    path: String,
+    /// Its findings, in source order.
+    findings: Vec<JsonFinding>,
+}
+
+/// A finding: a diagnostic, how bad it is, and its notes.
+#[derive(Serialize)]
+struct JsonFinding {
+    /// `"error"` or `"warning"`.
+    severity: &'static str,
+    /// The diagnostic, as `entail check` prints one.
+    #[serde(flatten)]
+    diagnostic: JsonDiagnostic,
+    /// More to say, such as a conflict's events and products.
+    notes: Vec<String>,
 }
 
 /// The JSON output of `entail check --format json`.
@@ -183,7 +262,201 @@ fn main() -> ExitCode {
             let color = stderr.is_terminal();
             check(&cwd, &files, format, &mut stdout, &mut stderr.lock(), color)
         }
+        Command::Verify { format, timeout } => {
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    eprintln!("error: cannot read the current directory: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut z3 = entail_z3::Z3::on_path();
+            z3.timeout_secs = Some(timeout);
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            let stderr = std::io::stderr();
+            let color = stderr.is_terminal();
+            let mut err = stderr.lock();
+            let mut io = Io {
+                out: &mut stdout,
+                err: &mut err,
+                color,
+            };
+            verify(&cwd, format, &mut io, &mut z3)
+        }
     }
+}
+
+/// Where a command writes: JSON to `out`, the human report and errors to
+/// `err`, in colour if `color`.
+struct Io<'a, O, E> {
+    /// Standard output.
+    out: &'a mut O,
+    /// Standard error.
+    err: &'a mut E,
+    /// Whether to colour the human report.
+    color: bool,
+}
+
+/// Verifies the project around `cwd` with `solver`, printing in `format`.
+/// Checks it first, and prints the check's report instead if it finds a
+/// problem. Fails on a check problem, on what [`Verified::failed`] says,
+/// or when the solver cannot be run.
+fn verify<S: Solver>(
+    cwd: &Path,
+    format: Format,
+    io: &mut Io<impl Write, impl Write>,
+    solver: &mut S,
+) -> ExitCode
+where
+    S::Error: std::fmt::Display,
+{
+    let Some(toml) = config::find(cwd) else {
+        let _ = writeln!(
+            io.err,
+            "error: there is no `{}` in {} or its parents; `entail verify` checks a whole project",
+            config::FILE_NAME,
+            cwd.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    let found = match gather(cwd, &[]) {
+        Ok(found) => found,
+        Err(problem) => {
+            let _ = writeln!(io.err, "error: {problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if has_problems(&found) {
+        report_found(&found, format, io.out, io.err, io.color);
+        let _ = writeln!(io.err, "error: fix these problems before verifying");
+        return ExitCode::FAILURE;
+    }
+    // Checking read and parsed it already, so this fails only if it
+    // changed since.
+    let read = std::fs::read_to_string(&toml).map_err(|e| e.to_string());
+    let dir = toml.parent().unwrap_or(cwd);
+    let parsed = read.and_then(|text| {
+        config::parse(dir, &text).map_err(|_| "it changed while being read".to_string())
+    });
+    let project = match parsed {
+        Ok(project) => project,
+        Err(problem) => {
+            let _ = writeln!(
+                io.err,
+                "error: cannot read {}: {problem}",
+                load::shown(cwd, &toml)
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let verified = match verify::verify(&found.files, &project, solver) {
+        Ok(verified) => verified,
+        Err(problem) => {
+            let _ = writeln!(io.err, "error: {problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match format {
+        Format::Human => print_verified(&found.files, &verified, io.err, io.color),
+        Format::Json => {
+            let report = json_verified(&found.files, &verified);
+            if let Err(error) = write_json(io.out, &report) {
+                let _ = writeln!(io.err, "error: cannot write the report: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if verified.failed() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Writes each finding of `verified` to `err` with its source, in colour
+/// if `color`, and then a line on each product checked.
+fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, color: bool) {
+    let mut sources = ariadne::sources(files.iter().map(|f| (f.path.clone(), f.text.clone())));
+    for finding in &verified.findings {
+        let kind = match finding.severity {
+            Severity::Error => ReportKind::Error,
+            Severity::Warning => ReportKind::Warning,
+        };
+        let diagnostic = &finding.diagnostic;
+        write_report(files, finding.file, diagnostic, kind, &finding.notes, color)
+            .write(&mut sources, &mut *err)
+            .ok();
+    }
+    let at = verified.tick.map_or(String::new(), |tick| {
+        let tick = verify::duration(tick);
+        format!(" at a {tick} tick")
+    });
+    let spacing = verified.spacing.map_or(String::new(), |gap| {
+        let gap = verify::duration(gap);
+        format!(", assuming each event at least {gap} apart")
+    });
+    for product in &verified.products {
+        let name = match &product.name {
+            Some(name) => format!("product `{name}`"),
+            None => "the product with every feature".to_string(),
+        };
+        let found = match product.outcome {
+            verify::Outcome::Clear => "no conflict",
+            verify::Outcome::Conflict => "a conflict",
+            verify::Outcome::Unknown => "the solver could not decide whether there is a conflict",
+            verify::Outcome::Empty => {
+                let _ = writeln!(err, "{name}: no requirement to check");
+                continue;
+            }
+        };
+        let ticks = verified.ticks;
+        let _ = writeln!(err, "{name}: {found} within {ticks} ticks{at}{spacing}");
+    }
+}
+
+/// The report of `diagnostic` in `file`, as `kind`, with `notes`.
+fn write_report<'a>(
+    files: &'a [File],
+    file: usize,
+    diagnostic: &'a Diagnostic,
+    kind: ReportKind<'a>,
+    notes: &[String],
+    color: bool,
+) -> Report<'a, (String, Span)> {
+    let config = Config::new()
+        .with_index_type(IndexType::Byte)
+        .with_color(color);
+    // ariadne starts a new group, headed by the wrong line, for a label
+    // above the one before it, so order labels by place.
+    let order = |span: &Span| i32::try_from(span.start).unwrap_or(i32::MAX);
+    let path = &files[file].path;
+    let related = diagnostic.related.iter().map(|r| {
+        // ariadne heads a report with the file of its first label, so
+        // labels in other files come after this file's.
+        let at = if r.source == file {
+            order(&r.span)
+        } else {
+            i32::MAX
+        };
+        Label::new((files[r.source].path.clone(), r.span.clone()))
+            .with_message(&r.label)
+            .with_color(Color::Blue)
+            .with_order(at)
+    });
+    let mut report = Report::build(kind, (path.clone(), diagnostic.span.clone()))
+        .with_config(config)
+        .with_message(&diagnostic.message)
+        .with_label(
+            Label::new((path.clone(), diagnostic.span.clone()))
+                .with_message(&diagnostic.label)
+                .with_color(Color::Red)
+                .with_order(order(&diagnostic.span)),
+        )
+        .with_labels(related);
+    for note in notes {
+        report = report.with_note(note);
+    }
+    report.finish()
 }
 
 /// Checks `files`, relative to `cwd`, or the project around `cwd` when there
@@ -205,14 +478,31 @@ fn check(
             return ExitCode::FAILURE;
         }
     };
-    let failed = found.entries.iter().any(|entry| match &entry.outcome {
+    report_found(&found, format, out, err, color)
+}
+
+/// Whether any file reported on in `found` has a problem or cannot be read.
+fn has_problems(found: &Found) -> bool {
+    found.entries.iter().any(|entry| match &entry.outcome {
         Outcome::Checked { diagnostics, .. } => !diagnostics.is_empty(),
         Outcome::Unreadable(_) => true,
-    });
+    })
+}
+
+/// Prints what checking found in `format`, as [`check`] does, and fails if
+/// there is any problem.
+fn report_found(
+    found: &Found,
+    format: Format,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    color: bool,
+) -> ExitCode {
+    let failed = has_problems(found);
     match format {
-        Format::Human => print_human(&found, err, color),
+        Format::Human => print_human(found, err, color),
         Format::Json => {
-            if let Err(error) = write_json(out, &json_report(&found)) {
+            if let Err(error) = write_json(out, &json_report(found)) {
                 // Such as a broken pipe when the reader, like `head`, exits early.
                 let _ = writeln!(err, "error: cannot write the report: {error}");
                 return ExitCode::FAILURE;
@@ -428,18 +718,12 @@ fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Dia
 /// Writes every entry to `err`, with each problem's source, in colour if
 /// `color`.
 fn print_human(found: &Found, err: &mut impl Write, color: bool) {
-    let config = Config::new()
-        .with_index_type(IndexType::Byte)
-        .with_color(color);
     let mut sources = ariadne::sources(
         found
             .files
             .iter()
             .map(|file| (file.path.clone(), file.text.clone())),
     );
-    // ariadne starts a new group, headed by the wrong line, for a label
-    // above the one before it, so order labels by place.
-    let order = |span: &Span| i32::try_from(span.start).unwrap_or(i32::MAX);
     for entry in &found.entries {
         let (file, diagnostics) = match &entry.outcome {
             Outcome::Checked { file, diagnostics } => (*file, diagnostics),
@@ -448,35 +732,18 @@ fn print_human(found: &Found, err: &mut impl Write, color: bool) {
                 continue;
             }
         };
-        let path = &found.files[file].path;
         for diagnostic in diagnostics {
-            let related = diagnostic.related.iter().map(|r| {
-                // ariadne heads a report with the file of its first label,
-                // so labels in other files come after this file's.
-                let at = if r.source == file {
-                    order(&r.span)
-                } else {
-                    i32::MAX
-                };
-                Label::new((found.files[r.source].path.clone(), r.span.clone()))
-                    .with_message(&r.label)
-                    .with_color(Color::Blue)
-                    .with_order(at)
-            });
-            Report::build(ReportKind::Error, (path.clone(), diagnostic.span.clone()))
-                .with_config(config)
-                .with_message(&diagnostic.message)
-                .with_label(
-                    Label::new((path.clone(), diagnostic.span.clone()))
-                        .with_message(&diagnostic.label)
-                        .with_color(Color::Red)
-                        .with_order(order(&diagnostic.span)),
-                )
-                .with_labels(related)
-                .finish()
-                // Like `eprintln!`, carry on if standard error is gone.
-                .write(&mut sources, &mut *err)
-                .ok();
+            write_report(
+                &found.files,
+                file,
+                diagnostic,
+                ReportKind::Error,
+                &[],
+                color,
+            )
+            // Like `eprintln!`, carry on if standard error is gone.
+            .write(&mut sources, &mut *err)
+            .ok();
         }
     }
 }
@@ -487,21 +754,7 @@ fn json_report(found: &Found) -> JsonReport {
         path: entry.path.clone(),
         outcome: match &entry.outcome {
             Outcome::Checked { file, diagnostics } => {
-                let text = &found.files[*file].text;
-                let located = diagnostics.iter().map(|d| JsonDiagnostic {
-                    diagnostic: d.clone(),
-                    place: place(text, &d.span),
-                    related: d
-                        .related
-                        .iter()
-                        .map(|r| JsonRelated {
-                            path: found.files[r.source].path.clone(),
-                            label: r.label.clone(),
-                            span: r.span.clone(),
-                            place: place(&found.files[r.source].text, &r.span),
-                        })
-                        .collect(),
-                });
+                let located = diagnostics.iter().map(|d| located(&found.files, *file, d));
                 JsonOutcome::Diagnostics(located.collect())
             }
             Outcome::Unreadable(error) => JsonOutcome::Error(error.clone()),
@@ -512,8 +765,62 @@ fn json_report(found: &Found) -> JsonReport {
     }
 }
 
+/// `diagnostic`, in `file`, with the line and column of each span.
+fn located(files: &[File], file: usize, diagnostic: &Diagnostic) -> JsonDiagnostic {
+    JsonDiagnostic {
+        diagnostic: diagnostic.clone(),
+        place: place(&files[file].text, &diagnostic.span),
+        related: diagnostic
+            .related
+            .iter()
+            .map(|r| JsonRelated {
+                path: files[r.source].path.clone(),
+                label: r.label.clone(),
+                span: r.span.clone(),
+                place: place(&files[r.source].text, &r.span),
+            })
+            .collect(),
+    }
+}
+
+/// The JSON report of `verified`, whose findings are in `files`.
+fn json_verified(files: &[File], verified: &Verified) -> JsonVerified {
+    let mut by_path: BTreeMap<String, Vec<JsonFinding>> = BTreeMap::new();
+    for finding in &verified.findings {
+        let path = files[finding.file].path.clone();
+        by_path.entry(path).or_default().push(JsonFinding {
+            severity: match finding.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+            },
+            diagnostic: located(files, finding.file, &finding.diagnostic),
+            notes: finding.notes.clone(),
+        });
+    }
+    let products = verified.products.iter().map(|p| JsonProduct {
+        name: p.name.clone(),
+        features: p.features.iter().cloned().collect(),
+        conflict: match p.outcome {
+            verify::Outcome::Clear => "none",
+            verify::Outcome::Conflict => "found",
+            verify::Outcome::Unknown => "unknown",
+            verify::Outcome::Empty => "empty",
+        },
+    });
+    JsonVerified {
+        tick: verified.tick.map(verify::duration),
+        ticks: verified.ticks,
+        event_spacing: verified.spacing.map(verify::duration),
+        products: products.collect(),
+        files: by_path
+            .into_iter()
+            .map(|(path, findings)| JsonFindings { path, findings })
+            .collect(),
+    }
+}
+
 /// Writes `report` to `out` as pretty JSON with a final newline, and flushes.
-fn write_json(out: &mut impl Write, report: &JsonReport) -> std::io::Result<()> {
+fn write_json(out: &mut impl Write, report: &impl Serialize) -> std::io::Result<()> {
     serde_json::to_writer_pretty(&mut *out, report)?;
     writeln!(out)?;
     out.flush()
@@ -608,6 +915,203 @@ pub(crate) mod tests {
     fn entry(path: &str, messages: &[&str]) -> (String, Vec<String>) {
         let quoted = messages.iter().map(|m| serde_json::json!(m).to_string());
         (path.to_string(), quoted.collect())
+    }
+
+    /// Runs `entail verify` in `cwd` with `solver` and `format`, returning
+    /// its standard output and error.
+    fn verified<S: Solver>(cwd: &Path, format: Format, solver: &mut S) -> (ExitCode, String, String)
+    where
+        S::Error: std::fmt::Display,
+    {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+            color: false,
+        };
+        let code = verify(cwd, format, &mut io, solver);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err))
+    }
+
+    /// A project with one ontology file and a spec holding `reqs`.
+    fn verify_tree(name: &str, toml: &str, reqs: &str) -> PathBuf {
+        let spec = format!("import t\n{reqs}");
+        tree(
+            name,
+            &[
+                ("entail.toml", &format!("{}{toml}", TOML.1)),
+                (
+                    "ontology/t.onto.entail",
+                    "class T\nevent E\naction x\nfeature D",
+                ),
+                ("specs/a.spec.entail", &spec),
+            ],
+        )
+    }
+
+    /// A solver that fails every check.
+    struct Broken;
+
+    impl Solver for Broken {
+        type Error = &'static str;
+
+        fn check(&mut self, _: &str, _: &[String]) -> Result<entail_verify::Answer, &'static str> {
+            Err("no z3")
+        }
+    }
+
+    #[test]
+    fn verify_reports_conflicts_and_a_line_per_product() {
+        let reqs = "req A { when E the T shall x within 1 s }\nreq B { the T shall not x }";
+        let dir = verify_tree("verify-human", "[time]\nevent_gap = \"3 s\"\n", reqs);
+        let mut z3 = entail_z3::Z3::on_path();
+        let (code, out, err) = verified(&dir.join("specs"), Format::Human, &mut z3);
+        assert_eq!((code, out.as_str()), (ExitCode::FAILURE, ""));
+        assert!(err.contains("Error: `A` and `B` conflict"), "{err}");
+        assert!(err.contains("Note 1: events: at "), "{err}");
+        assert!(err.contains("Note 2: in every product"), "{err}");
+        let last = err.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "the product with every feature: a conflict within 4 ticks at a 1 s tick, \
+             assuming each event at least 3 s apart"
+        );
+        // Without `B`, it passes, and a listed product is named.
+        let toml = "[products]\nbasic = []\n";
+        let dir = verify_tree(
+            "verify-clean",
+            toml,
+            "req A { when E the T shall x within 1 s }",
+        );
+        let (code, _, err) = verified(&dir, Format::Human, &mut z3);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            err,
+            "product `basic`: no conflict within 4 ticks at a 1 s tick, assuming each event \
+             at least 2 s apart\n"
+        );
+        // With no durations, nothing sets a tick to show.
+        let dir = verify_tree(
+            "verify-untimed",
+            "",
+            "req A { when E the T shall x immediately }",
+        );
+        let (_, _, err) = verified(&dir, Format::Human, &mut z3);
+        assert_eq!(
+            err,
+            "the product with every feature: no conflict within 2 ticks\n"
+        );
+    }
+
+    #[test]
+    fn verify_prints_one_json_document() {
+        let reqs = "req A { when E the T shall x within 1 s }\nreq B { the T shall not x }\n\
+                    req C { when E the T shall x }";
+        let dir = verify_tree("verify-json", "", reqs);
+        let (code, out, err) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
+        assert_eq!((code, err.as_str()), (ExitCode::FAILURE, ""));
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["tick"], "1 s");
+        assert_eq!(json["ticks"], 4);
+        assert_eq!(json["event_spacing"], "2 s");
+        assert_eq!(
+            json["products"],
+            serde_json::json!([{"name": null, "features": ["D"], "conflict": "found"}])
+        );
+        let file = &json["files"][0];
+        assert_eq!(file["path"], "specs/a.spec.entail");
+        let findings = file["findings"].as_array().unwrap();
+        let kinds: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| {
+                (
+                    f["severity"].as_str().unwrap(),
+                    f["message"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("error", "`A` and `B` conflict"),
+                ("warning", "`C` cannot be checked within a bounded run"),
+            ]
+        );
+        let conflict = &findings[0];
+        assert_eq!(
+            (conflict["line"].clone(), conflict["column"].clone()),
+            (2.into(), 5.into())
+        );
+        assert_eq!(conflict["related"][0]["path"], "specs/a.spec.entail");
+        assert_eq!(conflict["related"][0]["line"], 3);
+        assert_eq!(conflict["notes"][1], "in every product");
+        assert_eq!(json.as_object().unwrap().len(), 5);
+        // A warning alone does not fail.
+        let dir = verify_tree("verify-warn", "", "req C { when E the T shall x }");
+        let (code, _, _) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
+        assert_eq!(code, ExitCode::SUCCESS);
+        // With every requirement left out, there is nothing to check, and
+        // nothing is asked of the solver.
+        let capped = "[verify]\nmax_ticks = 3\n";
+        let dir = verify_tree(
+            "verify-empty",
+            capped,
+            "req A { when E the T shall x within 1 s }",
+        );
+        let (code, out, _) = verified(&dir, Format::Json, &mut Broken);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["products"][0]["conflict"], "empty");
+        let (_, _, err) = verified(&dir, Format::Human, &mut Broken);
+        let last = err.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "the product with every feature: no requirement to check"
+        );
+    }
+
+    #[test]
+    fn verify_checks_first_and_needs_a_project() {
+        let dir = verify_tree("verify-bad", "", "req A { the T shall q every 1 s }");
+        for format in [Format::Human, Format::Json] {
+            let (code, out, err) = verified(&dir, format, &mut Broken);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(
+                err.ends_with("error: fix these problems before verifying\n"),
+                "{err}"
+            );
+            // The check's own report, and nothing from the solver.
+            let reported = match format {
+                Format::Human => err.contains("`q` is not defined"),
+                Format::Json => out.contains("`q` is not defined"),
+            };
+            assert!(reported, "{out}{err}");
+        }
+        let loose = tree("verify-loose", &[("a.spec.entail", "")]);
+        let (code, _, err) = verified(&loose, Format::Human, &mut Broken);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            err.contains("`entail verify` checks a whole project"),
+            "{err}"
+        );
+        let empty = tree("verify-empty", &[TOML]);
+        let (code, _, err) = verified(&empty, Format::Human, &mut Broken);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            err.starts_with("error: there are no `.entail` files"),
+            "{err}"
+        );
+        let dir = verify_tree(
+            "verify-broken",
+            "",
+            "req A { when E the T shall x within 1 s }",
+        );
+        let (code, _, err) = verified(&dir, Format::Human, &mut Broken);
+        assert_eq!(
+            (code, err.as_str()),
+            (ExitCode::FAILURE, "error: cannot verify: no z3\n")
+        );
     }
 
     #[test]

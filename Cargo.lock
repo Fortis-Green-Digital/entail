@@ -178,6 +178,8 @@ dependencies = [
  "clap",
  "entail-check",
  "entail-dsl",
+ "entail-verify",
+ "entail-z3",
  "serde",
  "serde_json",
  "toml",
