@@ -20,6 +20,8 @@ A response is an action, such as `shall log Reading`, or a state, such as `shall
 
 A state group's values exclude each other, and the system sets them unless the group starts with `input`, as in `input state Health of Device = Healthy | Faulted`, for a state the environment sets. A requirement cannot say the system `shall be`, or `shall not be`, in an input state.
 
+To colour `.entail` files in VS Code or a JetBrains IDE, install [editors/entail/](editors/entail).
+
 For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
 
 ## Prerequisites

@@ -48,6 +48,9 @@ fuzz/           `check_file` fuzz target: properties of check_source on one
 examples/       a small project: entail.toml, ontology/, specs/;
                 foresight/ is a second one, whose spec only a system
                 that knew the next events could meet
+editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
+                VS Code extension that JetBrains IDEs load as a TextMate
+                bundle; keep its keywords in step with the lexer
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into

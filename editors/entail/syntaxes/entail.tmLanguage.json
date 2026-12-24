@@ -1,0 +1,157 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "entail",
+  "scopeName": "source.entail",
+  "fileTypes": ["entail"],
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#import" },
+    { "include": "#requirement" },
+    { "include": "#class" },
+    { "include": "#state" },
+    { "include": "#action" },
+    { "include": "#event-or-feature" },
+    { "include": "#response" },
+    { "include": "#state-value" },
+    { "include": "#duration" },
+    { "include": "#number" },
+    { "include": "#keyword" },
+    { "include": "#name" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.double-slash.entail",
+      "match": "//.*$"
+    },
+    "string": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.entail",
+          "match": "\"[^\"\\n]*\""
+        },
+        {
+          "name": "invalid.illegal.unclosed-string.entail",
+          "match": "\"[^\"\\n]*$"
+        }
+      ]
+    },
+    "import": {
+      "match": "(?<![A-Za-z0-9_-])(import)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*(?:\\s*\\.\\s*[A-Za-z][A-Za-z0-9_-]*)*))?",
+      "captures": {
+        "1": { "name": "keyword.control.import.entail" },
+        "2": { "name": "entity.name.namespace.entail" }
+      }
+    },
+    "requirement": {
+      "match": "(?<![A-Za-z0-9_-])(req)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
+      "captures": {
+        "1": { "name": "storage.type.req.entail" },
+        "2": { "name": "entity.name.tag.requirement.entail" }
+      }
+    },
+    "class": {
+      "match": "(?<![A-Za-z0-9_-])(class)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s*(:)\\s*([A-Za-z][A-Za-z0-9_-]*))?)?",
+      "captures": {
+        "1": { "name": "storage.type.class.entail" },
+        "2": { "name": "entity.name.type.class.entail" },
+        "3": { "name": "punctuation.separator.inheritance.entail" },
+        "4": { "name": "entity.other.inherited-class.entail" }
+      }
+    },
+    "state": {
+      "match": "(?<![A-Za-z0-9_-])(?:(input)\\s+)?(state)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s+(of)\\s+([A-Za-z][A-Za-z0-9_-]*))?)?",
+      "captures": {
+        "1": { "name": "storage.modifier.input.entail" },
+        "2": { "name": "storage.type.state.entail" },
+        "3": { "name": "entity.name.type.enum.entail" },
+        "4": { "name": "keyword.other.word.entail" },
+        "5": { "name": "entity.name.type.class.entail" }
+      }
+    },
+    "action": {
+      "match": "(?<![A-Za-z0-9_-])(action)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s*(\\()\\s*([A-Za-z][A-Za-z0-9_-]*)\\s*(\\)))?)?",
+      "captures": {
+        "1": { "name": "storage.type.action.entail" },
+        "2": { "name": "entity.name.function.action.entail" },
+        "3": { "name": "punctuation.definition.parameters.begin.entail" },
+        "4": { "name": "entity.name.type.class.entail" },
+        "5": { "name": "punctuation.definition.parameters.end.entail" }
+      }
+    },
+    "event-or-feature": {
+      "match": "(?<![A-Za-z0-9_-])(event|feature)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
+      "captures": {
+        "1": { "name": "storage.type.$1.entail" },
+        "2": { "name": "entity.name.type.$1.entail" }
+      }
+    },
+    "response": {
+      "comment": "`shall log Reading` and `shall not heat` name an action; `shall be Off` names a state, which the keyword rule colours.",
+      "match": "(?<![A-Za-z0-9_-])(shall)(?![A-Za-z0-9_-])(?:\\s+(not)(?![A-Za-z0-9_-]))?(?:\\s+(?!(?:be|within|every|after|between|before|for|until|immediately|eventually|always)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*))?",
+      "captures": {
+        "1": { "name": "keyword.other.shall.entail" },
+        "2": { "name": "keyword.other.word.entail" },
+        "3": { "name": "entity.name.function.action.entail" }
+      }
+    },
+    "state-value": {
+      "comment": "The values of a state group follow `=` and `|`, as in `= Healthy | Faulted`.",
+      "match": "([=|])\\s*([A-Za-z][A-Za-z0-9_-]*)?",
+      "captures": {
+        "1": { "name": "punctuation.separator.entail" },
+        "2": { "name": "variable.other.enummember.entail" }
+      }
+    },
+    "duration": {
+      "match": "(?<![A-Za-z0-9_-])([0-9]+(?:\\.[0-9]+)?)\\s*(ms|s|min|h)(?![A-Za-z0-9_-])",
+      "captures": {
+        "1": { "name": "constant.numeric.entail" },
+        "2": { "name": "keyword.other.unit.entail" }
+      }
+    },
+    "number": {
+      "name": "constant.numeric.entail",
+      "match": "(?<![A-Za-z0-9_-])[0-9]+(?:\\.[0-9]+)?"
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "name": "keyword.control.conditional.entail",
+          "match": "(?<![A-Za-z0-9_-])(?:when|while|if|then|where)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "keyword.control.timing.entail",
+          "match": "(?<![A-Za-z0-9_-])(?:within|every|after|between|before|for|until|immediately|eventually|always)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "keyword.other.word.entail",
+          "match": "(?<![A-Za-z0-9_-])(?:and|or|not|is|of)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "keyword.other.entail",
+          "match": "(?<![A-Za-z0-9_-])(?:the|shall|be)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "storage.type.entail",
+          "match": "(?<![A-Za-z0-9_-])(?:req|import|class|action|state|event|feature|input)(?![A-Za-z0-9_-])"
+        }
+      ]
+    },
+    "name": {
+      "name": "variable.other.entail",
+      "match": "[A-Za-z][A-Za-z0-9_-]*"
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.section.block.begin.entail", "match": "\\{" },
+        { "name": "punctuation.section.block.end.entail", "match": "\\}" },
+        { "name": "punctuation.section.parens.begin.entail", "match": "\\(" },
+        { "name": "punctuation.section.parens.end.entail", "match": "\\)" },
+        { "name": "punctuation.separator.entail", "match": "[:,.]" },
+        { "name": "invalid.illegal.character.entail", "match": "[^\\s]" }
+      ]
+    }
+  }
+}
