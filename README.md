@@ -26,18 +26,7 @@ For the design decisions, layout, and the rules the checks enforce, read [AGENTS
 
 ## Prerequisites
 
-- **Git.**
-- **rustup.** Install it from [rustup.rs](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1 with clippy, rustfmt, and llvm-tools, and cargo installs that toolchain the first time you run it in this repository.
-- **A C and C++ compiler.** `cargo test --workspace` builds the fuzz crate, which compiles libFuzzer from C++. On macOS, install the Xcode Command Line Tools (`xcode-select --install`). On Debian or Ubuntu, install `build-essential`.
-- **Cargo tools at the pinned versions.** `cargo xtask mutants` refuses any cargo-mutants version other than 27.1.0, because another version produces a different set of mutants.
-
-```sh
-cargo install --locked cargo-mutants --version 27.1.0   # mutation ratchet (required for push)
-cargo install --locked cargo-llvm-cov --version 0.9.4   # coverage report
-cargo install --locked cargo-fuzz --version 0.13.2      # fuzzing
-```
-
-Amp orbs run `.agents/setup` instead, which installs the same versions.
+You need Git, rustup, a C and C++ compiler, the cargo tools cargo-mutants, cargo-llvm-cov, and cargo-fuzz, and the solvers z3 5.5.0 and Kind 2 4.0.0. [SETUP.md](SETUP.md) installs them on Linux and macOS at the pinned versions. Amp orbs run `.agents/setup` instead, which installs the same versions.
 
 ## Quickstart
 
