@@ -17,5 +17,7 @@ exports.activate = async function activate() {
 };
 
 exports.deactivate = function deactivate() {
-  return client?.stop();
+  // A client that failed to start, such as with no `entail` on `PATH`, has
+  // nothing to stop.
+  if (client?.isRunning()) return client.stop();
 };

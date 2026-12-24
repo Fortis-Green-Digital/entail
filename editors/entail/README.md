@@ -7,8 +7,10 @@ RustRover and IntelliJ IDEA.
 Colour comes from one TextMate grammar, `syntaxes/entail.tmLanguage.json`,
 which knows only the text. Problems and definitions come from `entail lsp`,
 a language server that checks each open file's whole project as `entail
-check` does, reading unsaved changes from the editor. A file in no project
-is checked with the modules it imports.
+check` does, reading unsaved changes from the editor, and checks again when
+a `.entail` file or `entail.toml` changes on disk. A file in no project is
+checked with the modules it imports. An open file the check skips, such as
+one outside the folders `entail.toml` lists, has a warning that says why.
 
 Install `entail` first, so that it is on `PATH`:
 
