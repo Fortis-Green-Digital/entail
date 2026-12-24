@@ -6,6 +6,7 @@
 
 mod config;
 mod load;
+mod lsp;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -15,13 +16,13 @@ use std::process::ExitCode;
 
 use ariadne::{Color, Config, IndexType, Label, Report, ReportKind};
 use clap::{Parser, Subcommand, ValueEnum};
-use entail_check::{Role, Source};
+use entail_check::{Link, Role, Source};
 use entail_dsl::{Diagnostic, Span};
 use entail_verify::{Realizer, Solver};
 use serde::Serialize;
 use verify::{Severity, Verified};
 
-use load::{File, Group, Listed};
+use load::{File, Group, Listed, Open};
 
 /// Specify, validate, and record project specifications.
 #[derive(Parser)]
@@ -87,6 +88,14 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         timeout: u32,
     },
+    /// Run a language server on standard input and output, for editors.
+    ///
+    /// It shows each problem `entail check` finds as the author types, in
+    /// every file of the project around each open file, and goes from a
+    /// name to where it is defined. Open files are read from the editor,
+    /// so unsaved changes count. A file in no project is checked with the
+    /// modules it imports, as `entail check` checks a named file.
+    Lsp,
 }
 
 /// The ways `entail check` can print its results.
@@ -248,13 +257,15 @@ struct Entry {
 
 /// What checking one file found.
 enum Outcome {
-    /// The file's diagnostics, whose related labels' `source` is an index
-    /// into [`Found::files`], like `file`.
+    /// The file's diagnostics and links, whose related labels' and links'
+    /// `source` is an index into [`Found::files`], like `file`.
     Checked {
         /// The file, as an index into [`Found::files`].
         file: usize,
         /// The file's problems.
         diagnostics: Vec<Diagnostic>,
+        /// Where each name in the file is defined, for the language server.
+        links: Vec<Link>,
     },
     /// Why the file could not be read.
     Unreadable(String),
@@ -301,6 +312,20 @@ fn main() -> ExitCode {
             };
             verify(&cwd, format, &mut io, &mut z3, &mut kind2)
         }
+        Command::Lsp => {
+            let (connection, threads) = lsp_server::Connection::stdio();
+            let served = lsp::serve(&connection);
+            // Dropped first, so the writer thread sees the channel close.
+            drop(connection);
+            let joined = threads.join().map_err(lsp::Failure::from);
+            match served.and(joined) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -339,7 +364,7 @@ where
         );
         return ExitCode::FAILURE;
     };
-    let found = match gather(cwd, &[]) {
+    let found = match gather(cwd, &[], &Open::new()) {
         Ok(found) => found,
         Err(problem) => {
             let _ = writeln!(io.err, "error: {problem}");
@@ -506,7 +531,7 @@ fn check(
     err: &mut impl Write,
     color: bool,
 ) -> ExitCode {
-    let found = match gather(cwd, files) {
+    let found = match gather(cwd, files, &Open::new()) {
         Ok(found) => found,
         Err(problem) => {
             let _ = writeln!(err, "error: {problem}");
@@ -562,9 +587,9 @@ enum Home {
 
 /// Reads and checks the files to report on: `files`, or with none, every
 /// file in the project around `cwd`. Each named file belongs to the project
-/// whose `entail.toml` is nearest above it, or to its own folder. Fails
-/// when there is nothing to check.
-fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
+/// whose `entail.toml` is nearest above it, or to its own folder. A file
+/// `open` holds is read from there. Fails when there is nothing to check.
+fn gather(cwd: &Path, files: &[PathBuf], open: &Open) -> Result<Found, String> {
     let mut found = Found {
         files: Vec::new(),
         entries: Vec::new(),
@@ -614,12 +639,18 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                         }
                         found.files.push(File {
                             path: path.clone(),
+                            real: toml.clone(),
                             text,
                             role: None,
                             module: None,
                             unnamed: None,
                         });
-                        let outcome = Outcome::Checked { file, diagnostics };
+                        let links = Vec::new();
+                        let outcome = Outcome::Checked {
+                            file,
+                            diagnostics,
+                            links,
+                        };
                         found.entries.push(Entry { path, outcome });
                         continue;
                     }
@@ -628,6 +659,7 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
                 // define every feature a product lists.
                 let products = (named.is_none() && !project.products.is_empty()).then(|| Listed {
                     path: path.clone(),
+                    real: toml.clone(),
                     text: text.clone(),
                     products: project.products,
                 });
@@ -662,15 +694,15 @@ fn gather(cwd: &Path, files: &[PathBuf]) -> Result<Found, String> {
         // Sorted, so the order files are named in cannot change which
         // spelling of a file named twice is shown.
         group.given.sort();
-        check_group(&group, cwd, &mut found);
+        check_group(&group, cwd, open, &mut found);
     }
     found.entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
 }
 
 /// Loads and checks one group, adding an entry for each file reported on.
-fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
-    let loaded = load::load(group, cwd, &mut found.files);
+fn check_group(group: &Group, cwd: &Path, open: &Open, found: &mut Found) {
+    let loaded = load::load(group, cwd, open, &mut found.files);
     for (path, error) in loaded.unreadable {
         let outcome = Outcome::Unreadable(error);
         found.entries.push(Entry { path, outcome });
@@ -684,7 +716,12 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
             span: 0..0,
             related: Vec::new(),
         }]);
-        let outcome = Outcome::Checked { file, diagnostics };
+        let links = Vec::new();
+        let outcome = Outcome::Checked {
+            file,
+            diagnostics,
+            links,
+        };
         found.entries.push(Entry { path, outcome });
     }
     let mut sources: Vec<Source> = loaded
@@ -707,27 +744,41 @@ fn check_group(group: &Group, cwd: &Path, found: &mut Found) {
     let listed = group.products.as_ref();
     let products = listed.map(|listed| product_problems(&sources, &listed.products));
     for member in loaded.reported {
-        let mut diagnostics = std::mem::take(&mut checked[member]);
+        let mut diagnostics = std::mem::take(&mut checked.diagnostics[member]);
+        let mut links = std::mem::take(&mut checked.links[member]);
         let file = loaded.members[member];
         diagnostics.splice(0..0, found.files[file].unnamed.clone());
         for related in diagnostics.iter_mut().flat_map(|d| &mut d.related) {
             related.source = loaded.members[related.source];
         }
+        for link in &mut links {
+            link.source = loaded.members[link.source];
+        }
         let path = found.files[file].path.clone();
-        let outcome = Outcome::Checked { file, diagnostics };
+        let outcome = Outcome::Checked {
+            file,
+            diagnostics,
+            links,
+        };
         found.entries.push(Entry { path, outcome });
     }
     if let (Some(listed), Some(diagnostics)) = (listed, products) {
         let file = found.files.len();
         found.files.push(File {
             path: listed.path.clone(),
+            real: listed.real.clone(),
             text: listed.text.clone(),
             role: None,
             module: None,
             unnamed: None,
         });
         let path = listed.path.clone();
-        let outcome = Outcome::Checked { file, diagnostics };
+        let links = Vec::new();
+        let outcome = Outcome::Checked {
+            file,
+            diagnostics,
+            links,
+        };
         found.entries.push(Entry { path, outcome });
     }
 }
@@ -761,7 +812,9 @@ fn print_human(found: &Found, err: &mut impl Write, color: bool) {
     );
     for entry in &found.entries {
         let (file, diagnostics) = match &entry.outcome {
-            Outcome::Checked { file, diagnostics } => (*file, diagnostics),
+            Outcome::Checked {
+                file, diagnostics, ..
+            } => (*file, diagnostics),
             Outcome::Unreadable(error) => {
                 let _ = writeln!(err, "error: cannot read {}: {error}", entry.path);
                 continue;
@@ -788,7 +841,9 @@ fn json_report(found: &Found) -> JsonReport {
     let files = found.entries.iter().map(|entry| JsonFile {
         path: entry.path.clone(),
         outcome: match &entry.outcome {
-            Outcome::Checked { file, diagnostics } => {
+            Outcome::Checked {
+                file, diagnostics, ..
+            } => {
                 let located = diagnostics.iter().map(|d| located(&found.files, *file, d));
                 JsonOutcome::Diagnostics(located.collect())
             }

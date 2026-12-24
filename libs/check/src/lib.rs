@@ -20,6 +20,28 @@ use entail_dsl::{Definition, Diagnostic, Related, Requirement, Response, Span, S
 
 mod ontology;
 
+/// A name in one source that names a definition, so an editor can go from
+/// one to the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The name, in the source it is in.
+    pub span: Span,
+    /// The index of the source that defines it.
+    pub source: usize,
+    /// The definition's name in that source, or `0..0`, the start of the
+    /// file, for an `import`, which names a whole module.
+    pub target: Span,
+}
+
+/// What [`check_project`] found, each at the same index as its source.
+#[derive(Debug, Clone, Default)]
+pub struct Checked {
+    /// Each source's diagnostics, in order of where they start.
+    pub diagnostics: Vec<Vec<Diagnostic>>,
+    /// Each source's links, in order of where they start.
+    pub links: Vec<Vec<Link>>,
+}
+
 /// What a file holds, which its extension decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -123,24 +145,30 @@ pub fn check_source(src: &str) -> Vec<Diagnostic> {
         role: Role::Spec,
         reported: true,
     };
-    check_sources(&[source], false).pop().unwrap_or_default()
+    check_sources(&[source], false)
+        .diagnostics
+        .pop()
+        .unwrap_or_default()
 }
 
-/// Parses and checks `sources` together, returning each one's diagnostics,
-/// in order of where they start, at the same index as the source. A
-/// [`Related`] label's `source` is an index into `sources`.
+/// Parses and checks `sources` together, returning each one's diagnostics
+/// and links, in order of where they start, at the same index as the
+/// source. A [`Related`] label's `source` and a [`Link`]'s are indices into
+/// `sources`. A name links to the definition it names wherever the checks
+/// find one, even when they flag the name, as one of the wrong kind or one
+/// from a module the file does not import.
 ///
 /// Imports resolve among the sources by module name, so the caller must
 /// pass every file the others import. Requirement IDs must be unique across
 /// all sources, and so are definition names; the first in `sources` order
 /// keeps its ID or name. A requirement in an ontology file, or a definition
 /// in a spec file, is an error.
-pub fn check_project(sources: &[Source]) -> Vec<Vec<Diagnostic>> {
+pub fn check_project(sources: &[Source]) -> Checked {
     check_sources(sources, true)
 }
 
 /// Checks `sources` together, holding each to its role if `roles`.
-fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
+fn check_sources(sources: &[Source], roles: bool) -> Checked {
     let mut specs = Vec::new();
     let mut diagnostics = Vec::new();
     for (i, source) in sources.iter().enumerate() {
@@ -185,8 +213,24 @@ fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
             }
         })
         .collect();
-    for (i, diagnostic) in ontology::check(&files) {
+    let mut links = vec![Vec::new(); sources.len()];
+    for ((spec, targets), links) in specs.iter().zip(&targets).zip(&mut links) {
+        for (import, target) in spec.imports.iter().zip(targets) {
+            if let Some(source) = *target {
+                links.push(Link {
+                    span: import.module.span.clone(),
+                    source,
+                    target: 0..0,
+                });
+            }
+        }
+    }
+    let (found, linked) = ontology::check(&files);
+    for (i, diagnostic) in found {
         diagnostics[i].push(diagnostic);
+    }
+    for (i, link) in linked {
+        links[i].push(link);
     }
     for (file, found) in files.iter().zip(&mut diagnostics) {
         for requirement in file.requirements {
@@ -197,7 +241,10 @@ fn check_sources(sources: &[Source], roles: bool) -> Vec<Vec<Diagnostic>> {
     for found in &mut diagnostics {
         found.sort_by_key(|d| d.span.start);
     }
-    diagnostics
+    for links in &mut links {
+        links.sort_by_key(|l| l.span.start);
+    }
+    Checked { diagnostics, links }
 }
 
 /// Maps each module name to the first ontology source with that name, and
@@ -656,7 +703,7 @@ mod tests {
             ontology("m", "class T\nevent E\nevent F\naction x"),
             spec("import m\nreq A { when E when F the T shall x }"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         let related = &found[1][0].related[0];
         assert_eq!(related.source, 1);
         assert_eq!(&sources[1].text[related.span.clone()], "when");
@@ -672,7 +719,7 @@ mod tests {
             spec("import h\nreq B-1 { the H shall z every 1 s }"),
             ontology("h", "class H\naction x\naction y\naction z"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, "A-1"), (2, "B-1")]);
         let related: Vec<(usize, usize)> = found
             .iter()
@@ -697,7 +744,7 @@ mod tests {
                 reported: true,
             },
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
             [(1, "hvac.sensors"), (1, "thermostat")]
@@ -722,7 +769,7 @@ mod tests {
             // Were imports of `b` to find this file, `a` would have no cycle.
             ontology("b", ""),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(0, "import b"), (2, "")]);
         let d = &found[2][0];
         assert_eq!(d.message, "two files are module `b`");
@@ -756,7 +803,7 @@ mod tests {
             ontology("c", "import d\nimport b\nimport c"),
             ontology("d", ""),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         // One cycle diagnostic, at its first file, and `c`'s self-import.
         // `c` imports `d`, outside the cycle, and the spec only uses it.
         assert_eq!(
@@ -784,7 +831,7 @@ mod tests {
             ontology("y", "import y\nimport z"),
             ontology("z", "import x"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         let x = &found[0][0];
         assert_eq!(x.message, "import cycle: `y` already depends on `x`");
         assert_eq!(
@@ -807,7 +854,7 @@ mod tests {
         ];
         sources[0].reported = false;
         sources[1].reported = false;
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(2, "import a")]);
         let d = &found[2][0];
         assert_eq!(d.message, "import cycle: `a` already depends on `c`");
@@ -821,14 +868,14 @@ mod tests {
         // Shown or not, a file before the one reported keeps its place.
         sources[1].reported = true;
         assert_eq!(
-            flagged(&sources, &check_project(&sources)),
+            flagged(&sources, &check_project(&sources).diagnostics),
             [(1, "import c")]
         );
         // With no member shown, the first one still holds the diagnostic.
         sources[1].reported = false;
         sources[2].reported = false;
         assert_eq!(
-            flagged(&sources, &check_project(&sources)),
+            flagged(&sources, &check_project(&sources).diagnostics),
             [(0, "import b")]
         );
     }
@@ -845,7 +892,7 @@ mod tests {
             ontology("y", "import z"),
             ontology("z", "import u"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(0, "import v")]);
         assert_eq!(
             steps(&sources, &found[0][0]),
@@ -865,7 +912,7 @@ mod tests {
             ontology("c", "import a"),
             ontology("b", "import c"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(0, "import b")]);
         assert_eq!(
             steps(&sources, &found[0][0]),
@@ -929,7 +976,7 @@ mod tests {
                     }
                 }
             }
-            let found = check_project(&sources);
+            let found = check_project(&sources).diagnostics;
             let mut actual = Vec::new();
             for (u, d) in found.iter().enumerate() {
                 let lines: Vec<usize> = texts[u].match_indices("import").map(|(i, _)| i).collect();
@@ -955,7 +1002,7 @@ mod tests {
         let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
         let texts: Vec<String> = (0..n).map(|i| format!("import m{}", (i + 1) % n)).collect();
         let sources: Vec<Source> = (0..n).map(|i| ontology(&names[i], &texts[i])).collect();
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert!(found[1..].iter().all(|d| d.is_empty()));
         let [d] = found[0].as_slice() else {
             panic!("expected one diagnostic");
@@ -975,7 +1022,7 @@ mod tests {
             // diagnostic.
             ontology("c", "req C { the Ghost shall x }"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
             [(0, "req"), (2, "A"), (3, "req")]
@@ -995,7 +1042,7 @@ mod tests {
         let text = "class A : Missing\naction go(Missing)\nstate Mode of Missing = On\n\
                     event E\nfeature F\nreq R { the A shall go A every 1 s }";
         let sources = [spec(text)];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
             [
@@ -1039,7 +1086,7 @@ mod tests {
             ),
             spec("import thermostat\nreq R { the Thermostat shall log Device every 1 s }"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         // The cycle runs through both modules and is reported once, in the
         // file of the class that comes first. `devices` names `Thermostat`,
         // and the spec `Device`, without importing the module that defines
@@ -1090,7 +1137,7 @@ mod tests {
                  req D { the Device shall log every 1 s }",
             ),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         // `devices` is told once, at its first term, though the file names
         // two of its terms, three times; `modes` is told at its value.
         assert_eq!(flagged(&sources, &found), [(4, "Idle"), (4, "Fault")]);
@@ -1139,7 +1186,7 @@ mod tests {
             },
             spec("import a\nreq Z { the C shall go every 1 s }"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
             [(2, "A"), (2, "B"), (3, "B"), (3, "go"), (5, "C")]
@@ -1169,7 +1216,7 @@ mod tests {
                 "import mid\nclass Top : Base\nstate S of Base = On\naction a(Mid)",
             ),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(2, "Base")]);
         assert_eq!(
             found[2][0].message,
@@ -1189,7 +1236,7 @@ mod tests {
             .map(|i| format!("req R{i} {{ the X shall go every 1 s }}\n"))
             .collect();
         let sources = [ontology(&module, "class X\naction go"), spec(&text)];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(found[1].len(), 1);
     }
 
@@ -1200,7 +1247,7 @@ mod tests {
             ontology("m", "class B"),
             spec("import m\nreq R { the B shall go every 1 s }"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, ""), (2, "B")]);
         assert_eq!(
             found[2][0].message,
@@ -1221,7 +1268,7 @@ mod tests {
             // With every import found, the same value is flagged.
             spec("import m\nreq C { while T is Heating the T shall go every 1 s }"),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, "modes"), (2, "Heating")]);
     }
 
@@ -1235,7 +1282,7 @@ mod tests {
                 "import n\nreq A { while X is Idle the X shall go every 1 s }\nreq B { the X shall go every 1 s }",
             ),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(2, "Idle")]);
         let d = &found[2][0];
         assert_eq!(d.message, "`Idle` is defined in `m`; add `import m`");
@@ -1254,7 +1301,92 @@ mod tests {
                 "import n\nreq B { the X shall go every 1 s }\nreq A { while X is Idle the X shall go every 1 s }",
             ),
         ];
-        let found = check_project(&sources);
+        let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(2, "go")]);
+    }
+
+    /// Each link in `file` as the text it is at, then the source it leads
+    /// to and the offset there.
+    fn links<'a>(sources: &[Source<'a>], file: usize) -> Vec<(&'a str, usize, usize)> {
+        let checked = check_project(sources);
+        checked.links[file]
+            .iter()
+            .map(|l| {
+                (
+                    &sources[file].text[l.span.clone()],
+                    l.source,
+                    l.target.start,
+                )
+            })
+            .collect()
+    }
+
+    /// The offset of the `nth` `word` in `text`, counting from 0, found
+    /// apart from the checks.
+    fn nth(text: &str, word: &str, nth: usize) -> usize {
+        text.match_indices(word).nth(nth).unwrap().0
+    }
+
+    #[test]
+    fn each_name_links_to_the_definition_it_names() {
+        // Door and Valve both have an `Idle`, so a value links to the one
+        // of its subject, and a link from the wrong place shows.
+        let shapes = "class Door\nclass Valve\nstate Mode of Door = Idle | Open\n\
+                      state Mode of Valve = Shut | Idle\nevent Knock\nfeature Bell\n\
+                      action open-up(Door)\naction ring";
+        let gates = "import shapes\nclass Gate : Door";
+        let extra = "event Thud";
+        let reqs = "import shapes\nimport gates\n\
+                    req A { where Bell while Valve is Idle when Knock the Gate shall open-up Gate within 1 s }\n\
+                    req B { when Bell the Door shall be Idle until Knock }\n\
+                    req C { if Open then the Door shall ring }\n\
+                    req D { when Thud the Door shall ring }";
+        let sources = [
+            ontology("shapes", shapes),
+            ontology("gates", gates),
+            ontology("extra", extra),
+            spec(reqs),
+        ];
+        let at = |word, n| nth(shapes, word, n);
+        let gate = nth(gates, "Gate", 0);
+        assert_eq!(
+            links(&sources, 3),
+            [
+                ("shapes", 0, 0),
+                ("gates", 1, 0),
+                ("Bell", 0, at("Bell", 0)),
+                ("Valve", 0, at("Valve", 0)),
+                ("Idle", 0, at("Idle", 1)),
+                ("Knock", 0, at("Knock", 0)),
+                ("Gate", 1, gate),
+                ("open-up", 0, at("open-up", 0)),
+                ("Gate", 1, gate),
+                // A feature where an event belongs still leads to it.
+                ("Bell", 0, at("Bell", 0)),
+                ("Door", 0, at("Door", 0)),
+                ("Idle", 0, at("Idle", 0)),
+                ("Knock", 0, at("Knock", 0)),
+                // So does a state value where an event belongs.
+                ("Open", 0, at("Open", 0)),
+                ("Door", 0, at("Door", 0)),
+                ("ring", 0, at("ring", 0)),
+                // A module the file does not import is flagged, and still
+                // leads to the definition.
+                ("Thud", 2, nth(extra, "Thud", 0)),
+                ("Door", 0, at("Door", 0)),
+                ("ring", 0, at("ring", 0)),
+            ]
+        );
+        assert_eq!(
+            links(&sources, 1),
+            [("shapes", 0, 0), ("Door", 0, at("Door", 0))]
+        );
+        // The owners of the state groups, and the class an action takes.
+        let door = at("Door", 0);
+        let valve = at("Valve", 0);
+        assert_eq!(
+            links(&sources, 0),
+            [("Door", 0, door), ("Valve", 0, valve), ("Door", 0, door)]
+        );
     }
 }

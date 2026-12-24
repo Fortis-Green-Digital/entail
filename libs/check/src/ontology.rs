@@ -30,6 +30,8 @@ use entail_dsl::{
     TimingKind, Trigger,
 };
 
+use crate::Link;
+
 /// One source as these checks see it, at the same index as the source.
 pub(crate) struct File<'a> {
     /// The name imports find it by, if any.
@@ -52,9 +54,13 @@ type Placed<'a> = (usize, &'a Definition);
 /// A diagnostic and the index of the source it belongs in.
 type Found = (usize, Diagnostic);
 
+/// A link and the index of the source its reference is in.
+type Linked = (usize, Link);
+
 /// Checks the definitions and requirements of `files`, in order. Returns
-/// each diagnostic with the index of the source it belongs in.
-pub(crate) fn check(files: &[File]) -> Vec<Found> {
+/// each diagnostic, and a link from each name that names a definition, with
+/// the index of the source it belongs in.
+pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
     let mut diagnostics = Vec::new();
     // The first definition of each name. Later ones are duplicates, and the
     // checks below skip them so one mistake gives one diagnostic.
@@ -131,6 +137,7 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
         value_names,
         told: BTreeMap::new(),
         found: diagnostics,
+        links: Vec::new(),
     };
     for &(source, definition) in &firsts {
         let (reference, label) = match definition {
@@ -163,7 +170,7 @@ pub(crate) fn check(files: &[File]) -> Vec<Found> {
     for query in &queries.objects {
         names.subclass(query, &enter, &leave);
     }
-    names.found
+    (names.found, names.links)
 }
 
 /// "a class", "an action", and so on.
@@ -206,6 +213,9 @@ struct Names<'a> {
     /// one module hears of it once, at the first of them.
     told: BTreeMap<(usize, usize), usize>,
     found: Vec<Found>,
+    /// A link from each reference to the definition it names, even one of
+    /// the wrong kind, so an editor can jump to what a name really is.
+    links: Vec<Linked>,
 }
 
 /// What [`Names::walk`] and [`Names::subclass`] check after the references.
@@ -245,6 +255,16 @@ struct ObjectQuery<'a> {
 }
 
 impl<'a> Names<'a> {
+    /// Links `reference`, in `file`, to `definition`, a name in `source`.
+    fn link(&mut self, file: usize, reference: &Text, source: usize, definition: &Text) {
+        let link = Link {
+            span: reference.span.clone(),
+            source,
+            target: definition.span.clone(),
+        };
+        self.links.push((file, link));
+    }
+
     /// Whether `file` can name what `source` defines.
     fn sees(&self, file: usize, source: usize) -> bool {
         file == source || self.files[file].imports.binary_search(&source).is_ok()
@@ -314,6 +334,7 @@ impl<'a> Names<'a> {
             // Names only the kind, never the value's owner, so many such
             // references keep memory linear.
             if let Some(&(source, value)) = self.value_names.get(name.as_str()) {
+                self.link(file, reference, source, value);
                 let message = format!("`{name}` is a state value, not {}", with_article(kind));
                 let defined_here = vec![related(source, value, "defined here")];
                 self.found
@@ -325,6 +346,7 @@ impl<'a> Names<'a> {
             }
             return None;
         };
+        self.link(file, reference, source, definition.name());
         if definition.kind() != kind {
             let message = format!(
                 "`{name}` is {}, not {}",
@@ -588,6 +610,7 @@ impl<'a> Names<'a> {
             value,
         } = *query;
         if let Some(&(source, defined, group)) = scope.values.get(value.text.as_str()) {
+            self.link(file, value, source, defined);
             self.imported(file, value, source, defined);
             // A response is the system's to meet, and the environment sets
             // an input group.
@@ -882,7 +905,7 @@ mod tests {
             imports: Vec::new(),
             incomplete: false,
         };
-        let found = check(&[file]);
+        let (found, _) = check(&[file]);
         assert!(found.iter().all(|&(source, _)| source == 0), "{found:?}");
         found.into_iter().map(|(_, d)| d).collect()
     }

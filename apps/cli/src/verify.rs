@@ -879,6 +879,7 @@ mod tests {
     fn files(reqs: &str) -> Vec<File> {
         let file = |path: &str, text: String, role| File {
             path: path.to_string(),
+            real: std::path::PathBuf::from(path),
             text,
             role: Some(role),
             module: None,

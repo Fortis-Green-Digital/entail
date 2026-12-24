@@ -16,10 +16,12 @@ const ONTOLOGY: &str = ".onto.entail";
 /// The extension of a spec file.
 const SPEC: &str = ".spec.entail";
 
-/// A file read from disk.
+/// A file read from disk, or from an editor's unsaved text.
 pub struct File {
     /// The path to show the author.
     pub path: String,
+    /// The file's real path, which the language server turns into a URI.
+    pub real: PathBuf,
     /// The file's text.
     pub text: String,
     /// What the file holds, or `None` when its name has no known extension.
@@ -47,6 +49,8 @@ pub struct Group {
 pub struct Listed {
     /// The file's path as shown.
     pub path: String,
+    /// The file's real path.
+    pub real: PathBuf,
     /// The file's text, which diagnostics' spans point into.
     pub text: String,
     /// Each product, as `entail.toml` lists it.
@@ -213,9 +217,23 @@ fn naming(canonical: &Path, roots: &[PathBuf]) -> Result<String, Diagnostic> {
     })
 }
 
+/// The text an editor holds for each open file, by real path, which
+/// [`load`] reads instead of the file on disk.
+pub type Open = HashMap<PathBuf, String>;
+
+/// The text of the file at the real path `canonical`: an editor's, if
+/// `open` holds it, else the file's on disk.
+fn read(open: &Open, canonical: &Path) -> std::io::Result<String> {
+    match open.get(canonical) {
+        Some(text) => Ok(text.clone()),
+        None => fs::read_to_string(canonical),
+    }
+}
+
 /// Reads `group`'s given files and every module they import into `files`,
-/// with paths shown from `cwd`.
-pub fn load(group: &Group, cwd: &Path, files: &mut Vec<File>) -> Loaded {
+/// with paths shown from `cwd`, taking a file's text from `open` when an
+/// editor holds it.
+pub fn load(group: &Group, cwd: &Path, open: &Open, files: &mut Vec<File>) -> Loaded {
     // Modules resolve under the roots as written, so their paths show
     // through a symlinked root as the author wrote it, but a given file's
     // module name comes from its real path.
@@ -245,7 +263,7 @@ pub fn load(group: &Group, cwd: &Path, files: &mut Vec<File>) -> Loaded {
         if seen.contains_key(&canonical) {
             continue;
         }
-        let text = match fs::read_to_string(&canonical) {
+        let text = match read(open, &canonical) {
             Ok(text) => text,
             Err(error) => {
                 loaded.unreadable.push((shown.clone(), error.to_string()));
@@ -262,12 +280,13 @@ pub fn load(group: &Group, cwd: &Path, files: &mut Vec<File>) -> Loaded {
         };
         seen.insert(canonical.clone(), files.len());
         if role.is_some() {
-            members.push((canonical, files.len(), true));
+            members.push((canonical.clone(), files.len(), true));
         } else {
             loaded.unknown.push(files.len());
         }
         files.push(File {
             path: shown.clone(),
+            real: canonical,
             text,
             role,
             module,
@@ -296,7 +315,7 @@ pub fn load(group: &Group, cwd: &Path, files: &mut Vec<File>) -> Loaded {
             if seen.contains_key(&canonical) {
                 continue;
             }
-            let text = match fs::read_to_string(&canonical) {
+            let text = match read(open, &canonical) {
                 Ok(text) => text,
                 Err(error) => {
                     loaded.unreadable.push((shown, error.to_string()));
@@ -305,9 +324,10 @@ pub fn load(group: &Group, cwd: &Path, files: &mut Vec<File>) -> Loaded {
             };
             seen.insert(canonical.clone(), files.len());
             queue.push_back(files.len());
-            members.push((canonical, files.len(), false));
+            members.push((canonical.clone(), files.len(), false));
             files.push(File {
                 path: shown,
+                real: canonical,
                 text,
                 role: Some(Role::Ontology),
                 module: Some(module),
@@ -537,12 +557,13 @@ mod tests {
         };
         let mut files = Vec::from([File {
             path: "earlier".into(),
+            real: PathBuf::new(),
             text: String::new(),
             role: None,
             module: None,
             unnamed: None,
         }]);
-        let loaded = load(&group, &dir, &mut files);
+        let loaded = load(&group, &dir, &Open::new(), &mut files);
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             paths,
@@ -594,7 +615,7 @@ mod tests {
             )]),
         };
         let mut files = Vec::new();
-        load(&group, &dir, &mut files);
+        load(&group, &dir, &Open::new(), &mut files);
         let shown: Vec<(&str, Option<&str>)> = files
             .iter()
             .map(|f| (f.path.as_str(), f.module.as_deref()))
