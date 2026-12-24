@@ -288,6 +288,8 @@ fn main() -> ExitCode {
             z3.timeout_secs = Some(timeout);
             let mut kind2 = entail_kind2::Kind2::on_path();
             kind2.timeout_secs = Some(timeout);
+            // Kind 2 runs the z3 that entail runs, whatever else is on PATH.
+            kind2.z3 = z3.program.clone();
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
             let stderr = std::io::stderr();
             let color = stderr.is_terminal();
