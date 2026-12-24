@@ -2,3 +2,4 @@
 /mutants.out*/
 /fuzz/corpus/
 /fuzz/artifacts/
+/editors/entail/node_modules/

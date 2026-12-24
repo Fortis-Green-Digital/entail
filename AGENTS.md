@@ -15,11 +15,15 @@ apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 reads `entail.toml`, finds files, loads imported modules;
                 `entail verify` checks the whole project, then runs
                 conflict() per product and vacuity() with entail-z3,
-                and realizable() with entail-kind2
+                and realizable() with entail-kind2; `entail lsp` is a
+                language server that publishes check's diagnostics
+                and answers go-to-definition from check's links
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
                 durations
-libs/check/     check_project(): parse + checks across files; the CLI calls
-                it, and imports() to learn which modules to load
+libs/check/     check_project(): parse + checks across files, returning
+                diagnostics and a link from each name to its definition;
+                the CLI calls it, and imports() to learn which modules
+                to load
 libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 evaluate() it on a finite trace, FRET's proven semantics;
                 Encoding unrolls it over N ticks and prints SMT-LIB;
@@ -50,7 +54,9 @@ examples/       a small project: entail.toml, ontology/, specs/;
                 that knew the next events could meet
 editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
                 VS Code extension that JetBrains IDEs load as a TextMate
-                bundle; keep its keywords in step with the lexer
+                bundle; keep its keywords in step with the lexer. The
+                extension also starts `entail lsp`; lsp4ij/ is the
+                template that JetBrains IDEs' LSP4IJ plugin imports
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into

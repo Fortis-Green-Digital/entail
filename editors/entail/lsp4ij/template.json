@@ -1,0 +1,15 @@
+{
+  "id": "entail",
+  "name": "entail",
+  "programArgs": {
+    "default": "entail lsp"
+  },
+  "fileTypeMappings": [
+    {
+      "fileType": {
+        "patterns": ["*.entail"]
+      },
+      "languageId": "entail"
+    }
+  ]
+}
