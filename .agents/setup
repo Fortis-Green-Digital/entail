@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepares a fresh Amp orb to build entail: the Rust toolchain pinned in
-# rust-toolchain.toml, pinned cargo-mutants, cargo-llvm-cov, and z3, the
+# rust-toolchain.toml, pinned cargo-mutants, cargo-llvm-cov, z3, and Kind 2, the
 # crates in Cargo.lock, and the repository's git hooks.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -59,6 +59,20 @@ if ! "$HOME/.local/bin/z3" --version 2>/dev/null | grep -q "^Z3 version $Z3_VERS
   echo "fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060  $tmp/z3.whl" | sha256sum --check --quiet
   unzip -q -j -d "$tmp" "$tmp/z3.whl" "z3_solver-$Z3_VERSION.0.data/data/bin/z3"
   install -m 755 "$tmp/z3" "$HOME/.local/bin/z3"
+  rm -rf "$tmp"
+fi
+
+step "kind2"
+# The realizability checker that adapters/kind2 runs. Its Linux release is
+# one statically linked binary, so it runs on any glibc.
+KIND2_VERSION=4.0.0
+if ! "$HOME/.local/bin/kind2" --version 2>/dev/null | grep -qx "kind2 v$KIND2_VERSION"; then
+  tmp=$(mktemp -d)
+  curl -fsSL -o "$tmp/kind2.tar.gz" \
+    "https://github.com/kind2-mc/kind2/releases/download/v$KIND2_VERSION/kind2-v$KIND2_VERSION-linux-x86_64.tar.gz"
+  echo "88a3e1dc553a466cf45406bb6e8863f66560aa46b903e546eb8297d19dc0bd59  $tmp/kind2.tar.gz" | sha256sum --check --quiet
+  tar xzf "$tmp/kind2.tar.gz" -C "$tmp" kind2
+  install -m 755 "$tmp/kind2" "$HOME/.local/bin/kind2"
   rm -rf "$tmp"
 fi
 

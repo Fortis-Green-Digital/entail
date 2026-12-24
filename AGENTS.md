@@ -14,7 +14,8 @@ The tree is organised by product area, not by language.
 apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 reads `entail.toml`, finds files, loads imported modules;
                 `entail verify` checks the whole project, then runs
-                conflict() per product and vacuity() with entail-z3
+                conflict() per product and vacuity() with entail-z3,
+                and realizable() with entail-kind2
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
                 durations
 libs/check/     check_project(): parse + checks across files; the CLI calls
@@ -29,14 +30,24 @@ libs/verify/    formalize() a checked requirement into FRET's form in ticks;
                 conflict() looks for events and input states the system
                 cannot answer, and the smallest set of requirements
                 that conflict under them;
+                contract() prints each requirement's monitor, a few
+                stream equations, as one Lustre contract per product;
+                realizable() asks the Realizer port whether a system
+                that sees only the past can meet them, confirms its
+                deadlock with evaluate(), and shrinks the set;
                 tick() derives the tick from every duration
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
                 its tests run the real z3 and stand-in scripts in fixtures/
+adapters/kind2/ Kind2, the Realizer that runs `kind2 -json` on its stdin
+                and reads the contract's check; its tests run the real
+                Kind 2 and a stand-in script in fixtures/
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
                 file, a counting allocator, committed seeds, a dictionary
-examples/       a small project: entail.toml, ontology/, specs/
+examples/       a small project: entail.toml, ontology/, specs/;
+                foresight/ is a second one, whose spec only a system
+                that knew the next events could meet
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
@@ -44,7 +55,9 @@ the DSL), `libs/ontology` (AST → RDF/OWL), `libs/codegen` (type emitters
 that return text; the CLI writes the files). `.agents/setup` installs z3
 5.5.0 into `~/.local/bin`, pinned by sha256, and `adapters/z3`'s tests
 need it on `PATH` to run it and kill their mutants. It takes the binary from the
-release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
+release's PyPI wheel, because Z3's own Linux build needs glibc 2.43. It also
+installs Kind 2 4.0.0, a statically linked binary pinned by sha256, which
+`adapters/kind2`'s tests and `apps/cli`'s need on `PATH`.
 
 ## Decisions
 
@@ -193,6 +206,37 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   query that pins one side of a run, as every conflict query does, keeps
   only the formula over the other side. Every constant is still declared,
   because the Solver port's values come back in `constants()` order.
+- **Realizability comes from Kind 2, as FRET's does.** `realizable` asks
+  whether a system that sees only the past and the current tick can meet
+  every requirement of a product, in runs of any length, so it covers
+  requirements `max_ticks` leaves out and catches conflicts the bounded
+  check misses, where meeting one requirement now needs the next tick's
+  events. `libs/verify/src/monitor.rs` turns each requirement into a few
+  stream equations, flags and capped counters, that are false at the tick
+  the run so far first fails; every timing is a safety property under
+  `evaluate`, the lenient `eventually` included, so none is left out.
+  `lustre.rs` prints them as one node per requirement and one imported
+  node, `System`, whose contract assumes the quiet ticks and the input
+  groups and guarantees the system groups and each monitor. The monitors
+  are tested against `evaluate` on random traces, never ported from FRET.
+  Kind 2's speed depends on the encoding more than on durations: a
+  counter's "none" is -1, below its range, not `cap + 1`; exactly one
+  value is Boolean, not a sum; a trigger is the event itself, which the
+  quiet-tick assumption allows; and a duty's state holds its starting
+  value out of scope instead of resetting at each interval's start. Each
+  of these took the example from a timeout to under 2 s. `realizable`
+  confirms a deadlock with `evaluate` on every tick before the stuck one,
+  and shrinks the set as `conflict` does, one question per requirement.
+  `entail verify` asks it only in products with no bounded conflict,
+  because a conflict for a system that sees every event in advance is one
+  for any system; there it asks Kind 2 once (`confirm`, no shrinking)
+  to confirm the conflicting set, checks its deadlock with `evaluate`, and
+  fails if Kind 2 can meet it; an undecided answer is noted on the
+  conflict. A requirement `max_ticks` leaves
+  out is "left out of the bounded checks" when Kind 2 judged a product
+  with it, and "left out of verification" when nothing did, as in a
+  product where Kind 2 only confirmed a conflict without it. Kind 2's deadlock shows where one
+  system gets stuck, not a play the environment can force.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `req`, and the ontology
@@ -371,8 +415,9 @@ cargo xtask arch                        # hexagonal layers: crate graph + compil
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 (cd examples && cargo run -p entail -- check)   # the whole example project
 (cd examples && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
-(cd examples && cargo run --release -p entail -- verify)  # needs z3; minutes
+(cd examples && cargo run --release -p entail -- verify)  # needs z3 and kind2
 (cd examples && cargo run --release -p entail -- verify --format json --timeout 30)
+(cd examples/foresight && cargo run --release -p entail -- verify)  # not realizable
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
 # for musl, so --target picks the gnu toolchain the orb has.
@@ -401,12 +446,14 @@ in its project.
 "products", "files"}`: the tick and spacing as durations such as `"500 ms"`
 (null when no requirement has a duration and there is no `event_gap`), each
 product's `name` (null for the one with every feature), sorted `features`,
-and `conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
-none proven, or `"empty"` when it has no requirement to check), and each file with findings as `{"path",
+`conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
+none proven, or `"empty"` when it has no requirement to check), and
+`realizable` (`"yes"`, `"no"`, `"unknown"`, or `"empty"`), and each file with findings as `{"path",
 "findings"}`, sorted by path. A finding is a diagnostic as above plus
 `severity` (`"error"` or `"warning"`) and `notes`, such as a conflict's
 events. A requirement can never apply when it cannot in any product that has
 it; that is asked only in products with no conflict found, and a
 requirement left unasked gets a warning unless it is in a conflict. It
-exits 1 on a conflict or a requirement that can never apply. If the project fails `entail check`, it prints the check JSON
+exits 1 on a conflict, requirements no reactive system can meet, or a
+requirement that can never apply. If the project fails `entail check`, it prints the check JSON
 instead and exits 1.

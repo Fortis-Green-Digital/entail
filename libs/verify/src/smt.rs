@@ -917,7 +917,7 @@ fn scope(encoding: &mut Encoding, formal: &Formal) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::eval::{Verdict, evaluate};
     use crate::formal::Mode;
@@ -1010,7 +1010,7 @@ mod tests {
     /// Every timing with and without a trigger, each scope, with and
     /// without a feature, and with an action response or the scope's own
     /// state as the response.
-    fn formals() -> Vec<Formal> {
+    pub(crate) fn formals() -> Vec<Formal> {
         let mut formals = Vec::new();
         for timing in timings() {
             for trigger in [None, Some("E".to_string())] {
@@ -1035,7 +1035,7 @@ mod tests {
     /// A random trace `n` ticks long. Each fact has its own chance per
     /// tick, so some traces are dense in it and others sparse. Events are
     /// rarer than states, so long traces are not mostly bursts.
-    fn random_trace(seed: &mut u64, n: usize) -> Trace {
+    pub(crate) fn random_trace(seed: &mut u64, n: usize) -> Trace {
         let facts = [
             (event("E"), 8),
             (event("S"), 8),

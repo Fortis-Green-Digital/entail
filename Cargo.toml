@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "adapters/kind2",
     "adapters/z3",
     "apps/cli",
     "fuzz",
@@ -32,5 +33,6 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "parse"
 
 entail-check = { path = "libs/check" }
 entail-dsl = { path = "libs/dsl" }
+entail-kind2 = { path = "adapters/kind2" }
 entail-verify = { path = "libs/verify" }
 entail-z3 = { path = "adapters/z3" }

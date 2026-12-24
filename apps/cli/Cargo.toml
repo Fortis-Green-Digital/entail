@@ -11,6 +11,7 @@ ariadne.workspace = true
 clap.workspace = true
 entail-check.workspace = true
 entail-dsl.workspace = true
+entail-kind2.workspace = true
 entail-verify.workspace = true
 entail-z3.workspace = true
 serde.workspace = true

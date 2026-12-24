@@ -32,7 +32,11 @@
 //! run that meets the others, in one product. [`conflict`] asks whether
 //! some environment, the events and input states, leaves the system no
 //! way to meet every requirement of a product, and names the smallest
-//! set of requirements that conflict.
+//! set of requirements that conflict. That system sees the whole
+//! environment in advance; [`realizable`] asks a [`Realizer`] instead
+//! whether one that sees only the past can meet them, in runs of any
+//! length, about the Lustre [`contract`] that each requirement's monitor
+//! goes into, and confirms any deadlock with [`evaluate`].
 //!
 //! The FRET mapping: a `while` clause is FRET's `in` scope over the
 //! conjunction of its states, and `while S is X for d` is FRET's
@@ -55,6 +59,9 @@ mod conflict;
 mod eval;
 mod formal;
 mod groups;
+mod lustre;
+mod monitor;
+mod realize;
 mod smt;
 mod solve;
 mod tick;
@@ -63,6 +70,8 @@ pub use conflict::{Conflict, conflict};
 pub use eval::{Trace, Verdict, applies, evaluate};
 pub use formal::{Fact, Formal, Mode, Timing, formalize};
 pub use groups::{Group, groups};
+pub use lustre::{Contract, NODE, contract};
+pub use realize::{Realizability, Realization, Realizer, confirm, realizable};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Search, Solver, Vacuity, search, vacuity};
 pub use tick::tick;

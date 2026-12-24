@@ -17,7 +17,7 @@ use ariadne::{Color, Config, IndexType, Label, Report, ReportKind};
 use clap::{Parser, Subcommand, ValueEnum};
 use entail_check::{Role, Source};
 use entail_dsl::{Diagnostic, Span};
-use entail_verify::Solver;
+use entail_verify::{Realizer, Solver};
 use serde::Serialize;
 use verify::{Severity, Verified};
 
@@ -52,7 +52,8 @@ enum Command {
         files: Vec<PathBuf>,
     },
     /// Look for conflicts between requirements, and for requirements that
-    /// can never apply, with the z3 solver.
+    /// can never apply, with the z3 solver, and check with Kind 2 that a
+    /// system reacting to events as they come can meet them all.
     ///
     /// Verifies the whole project around the current directory, after
     /// checking it as `entail check` does; it stops if that finds a
@@ -68,14 +69,21 @@ enum Command {
     /// there is none, and says so. A requirement can never apply when, in
     /// every product that has it, no run that meets the others lets it
     /// trigger in scope with time to respond; that is asked only in
-    /// products with no conflict found. Exits non-zero on a conflict or a
-    /// requirement that can never apply. Needs `z3` on `PATH`.
+    /// products with no conflict found. Then, in each product with no
+    /// conflict found, Kind 2 checks realizability: whether a system that
+    /// sees only the past and the current tick can meet every requirement,
+    /// those left out by `max_ticks` included, in runs of any length. It
+    /// catches what the bounded check cannot, requirements that only a
+    /// system knowing the next events could meet, and shows a run where a
+    /// system gets stuck. Exits non-zero on a conflict, requirements no
+    /// reactive system can meet, or a requirement that can never apply.
+    /// Needs `z3` and `kind2` on `PATH`.
     Verify {
         /// How to print the results.
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
-        /// The most seconds z3 may take over one query, after which its
-        /// question counts as undecided; 0 means no limit.
+        /// The most seconds z3 or Kind 2 may take over one query, after
+        /// which its question counts as undecided; 0 means no limit.
         #[arg(long, default_value_t = 60)]
         timeout: u32,
     },
@@ -127,6 +135,10 @@ struct JsonProduct {
     /// proven either, or `"empty"` when it has no
     /// requirement to check.
     conflict: &'static str,
+    /// Whether a system that reacts to events as they come can meet its
+    /// requirements: `"yes"`, `"no"`, `"unknown"` when Kind 2 could not
+    /// decide, or `"empty"` when it has none.
+    realizable: &'static str,
 }
 
 /// One file's findings in [`JsonVerified`].
@@ -274,6 +286,8 @@ fn main() -> ExitCode {
             };
             let mut z3 = entail_z3::Z3::on_path();
             z3.timeout_secs = Some(timeout);
+            let mut kind2 = entail_kind2::Kind2::on_path();
+            kind2.timeout_secs = Some(timeout);
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
             let stderr = std::io::stderr();
             let color = stderr.is_terminal();
@@ -283,7 +297,7 @@ fn main() -> ExitCode {
                 err: &mut err,
                 color,
             };
-            verify(&cwd, format, &mut io, &mut z3)
+            verify(&cwd, format, &mut io, &mut z3, &mut kind2)
         }
     }
 }
@@ -299,18 +313,20 @@ struct Io<'a, O, E> {
     color: bool,
 }
 
-/// Verifies the project around `cwd` with `solver`, printing in `format`.
-/// Checks it first, and prints the check's report instead if it finds a
-/// problem. Fails on a check problem, on what [`Verified::failed`] says,
-/// or when the solver cannot be run.
-fn verify<S: Solver>(
+/// Verifies the project around `cwd` with `solver` and `realizer`,
+/// printing in `format`. Checks it first, and prints the check's report
+/// instead if it finds a problem. Fails on a check problem, on what
+/// [`Verified::failed`] says, or when either cannot be run.
+fn verify<S: Solver, R: Realizer>(
     cwd: &Path,
     format: Format,
     io: &mut Io<impl Write, impl Write>,
     solver: &mut S,
+    realizer: &mut R,
 ) -> ExitCode
 where
     S::Error: std::fmt::Display,
+    R::Error: std::fmt::Display,
 {
     let Some(toml) = config::find(cwd) else {
         let _ = writeln!(
@@ -351,7 +367,7 @@ where
             return ExitCode::FAILURE;
         }
     };
-    let verified = match verify::verify(&found.files, &project, solver) {
+    let verified = match verify::verify(&found.files, &project, solver, realizer) {
         Ok(verified) => verified,
         Err(problem) => {
             let _ = writeln!(io.err, "error: {problem}");
@@ -402,17 +418,32 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
             Some(name) => format!("product `{name}`"),
             None => "the product with every feature".to_string(),
         };
+        let reactive = match product.reactive {
+            verify::Reactive::Realizable => "realizable",
+            verify::Reactive::Unrealizable => "not realizable",
+            verify::Reactive::Unknown => "realizability unknown",
+            verify::Reactive::Empty => {
+                let _ = writeln!(err, "{name}: no requirement to check");
+                continue;
+            }
+        };
         let found = match product.outcome {
             verify::Outcome::Clear => "no conflict",
             verify::Outcome::Conflict => "a conflict",
             verify::Outcome::Unknown => "no conflict found, but none proven",
             verify::Outcome::Empty => {
-                let _ = writeln!(err, "{name}: no requirement to check");
+                let _ = writeln!(
+                    err,
+                    "{name}: no requirement for the bounded checks; {reactive}"
+                );
                 continue;
             }
         };
         let ticks = verified.ticks;
-        let _ = writeln!(err, "{name}: {found} within {ticks} ticks{at}{spacing}");
+        let _ = writeln!(
+            err,
+            "{name}: {found} within {ticks} ticks{at}{spacing}; {reactive}"
+        );
     }
 }
 
@@ -808,6 +839,12 @@ fn json_verified(files: &[File], verified: &Verified) -> JsonVerified {
             verify::Outcome::Unknown => "unknown",
             verify::Outcome::Empty => "empty",
         },
+        realizable: match p.reactive {
+            verify::Reactive::Realizable => "yes",
+            verify::Reactive::Unrealizable => "no",
+            verify::Reactive::Unknown => "unknown",
+            verify::Reactive::Empty => "empty",
+        },
     });
     JsonVerified {
         tick: verified.tick.map(verify::duration),
@@ -931,7 +968,13 @@ pub(crate) mod tests {
             err: &mut err,
             color: false,
         };
-        let code = verify(cwd, format, &mut io, solver);
+        let code = verify(
+            cwd,
+            format,
+            &mut io,
+            solver,
+            &mut entail_kind2::Kind2::on_path(),
+        );
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (code, text(out), text(err))
     }
@@ -977,7 +1020,7 @@ pub(crate) mod tests {
         assert_eq!(
             last,
             "the product with every feature: a conflict within 4 ticks at a 1 s tick, \
-             assuming each event at least 3 s apart"
+             assuming each event at least 3 s apart; not realizable"
         );
         // Without `B`, it passes, and a listed product is named.
         let toml = "[products]\nbasic = []\n";
@@ -991,7 +1034,7 @@ pub(crate) mod tests {
         assert_eq!(
             err,
             "product `basic`: no conflict within 4 ticks at a 1 s tick, assuming each event \
-             at least 2 s apart\n"
+             at least 2 s apart; realizable\n"
         );
         // With no durations, nothing sets a tick to show.
         let dir = verify_tree(
@@ -1002,7 +1045,7 @@ pub(crate) mod tests {
         let (_, _, err) = verified(&dir, Format::Human, &mut z3);
         assert_eq!(
             err,
-            "the product with every feature: no conflict within 2 ticks\n"
+            "the product with every feature: no conflict within 2 ticks; realizable\n"
         );
     }
 
@@ -1019,7 +1062,9 @@ pub(crate) mod tests {
         assert_eq!(json["event_spacing"], "2 s");
         assert_eq!(
             json["products"],
-            serde_json::json!([{"name": null, "features": ["D"], "conflict": "found"}])
+            serde_json::json!([
+                {"name": null, "features": ["D"], "conflict": "found", "realizable": "no"}
+            ])
         );
         let file = &json["files"][0];
         assert_eq!(file["path"], "specs/a.spec.entail");
@@ -1053,8 +1098,9 @@ pub(crate) mod tests {
         let dir = verify_tree("verify-warn", "", "req C { when E the T shall x }");
         let (code, _, _) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
         assert_eq!(code, ExitCode::SUCCESS);
-        // With every requirement left out, there is nothing to check, and
-        // nothing is asked of the solver.
+        // With every requirement left out, the bounded checks have nothing
+        // to check, and nothing is asked of the solver, but Kind 2 still
+        // checks the requirement.
         let capped = "[verify]\nmax_ticks = 3\n";
         let dir = verify_tree(
             "verify-empty",
@@ -1065,11 +1111,12 @@ pub(crate) mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(json["products"][0]["conflict"], "empty");
+        assert_eq!(json["products"][0]["realizable"], "yes");
         let (_, _, err) = verified(&dir, Format::Human, &mut Broken);
         let last = err.lines().last().unwrap();
         assert_eq!(
             last,
-            "the product with every feature: no requirement to check"
+            "the product with every feature: no requirement for the bounded checks; realizable"
         );
     }
 
