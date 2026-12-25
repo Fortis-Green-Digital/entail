@@ -7,13 +7,9 @@
 //! 1 after `unsat` or `unknown`, because the `get-value` then has no model,
 //! so the status is ignored and the output decides.
 
-use std::env;
-use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 use entail_verify::{Answer, Solver};
@@ -30,29 +26,13 @@ pub struct Z3 {
 }
 
 impl Z3 {
-    /// The `z3` on `PATH`, with no time limit. It is looked up now, as an
-    /// absolute path, so another program that runs z3, such as Kind 2, can
-    /// be given the same binary. With no `z3` on `PATH` it stays `z3`, and
-    /// running it reports that.
+    /// The `z3` on `PATH`, with no time limit.
     pub fn on_path() -> Self {
-        let cwd = env::current_dir().unwrap_or_default();
-        let found = find(env::var_os("PATH").as_deref(), &cwd);
         Z3 {
-            program: found.unwrap_or_else(|| PathBuf::from("z3")),
+            program: PathBuf::from("z3"),
             timeout_secs: None,
         }
     }
-}
-
-/// The first executable file named `z3` in the folders of `path`, searched
-/// in order as `execvp` does, with relative folders taken from `cwd`.
-fn find(path: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
-    env::split_paths(path?)
-        .map(|dir| cwd.join(dir).join("z3"))
-        .find(|file| {
-            fs::metadata(file)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
 }
 
 /// Why z3 gave no answer.
@@ -410,40 +390,6 @@ mod tests {
             program: dir.join("fixtures").join(name),
             timeout_secs: None,
         }
-    }
-
-    #[test]
-    fn finds_the_first_executable_z3_on_the_path() {
-        let root = env::temp_dir().join(format!("entail-z3-find-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        // A folder named z3, a z3 that cannot run, then two that can, the
-        // first in a folder given relative to the working directory.
-        fs::create_dir_all(root.join("folder/z3")).unwrap();
-        for (dir, mode) in [("shut", 0o644), ("rel", 0o755), ("abs", 0o755)] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-            let file = root.join(dir).join("z3");
-            fs::write(&file, "").unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-        }
-        let path = env::join_paths([
-            root.join("missing"),
-            root.join("folder"),
-            root.join("shut"),
-            PathBuf::from("rel"),
-            root.join("abs"),
-        ])
-        .unwrap();
-        assert_eq!(find(Some(&path), &root), Some(root.join("rel/z3")));
-        let rest = env::join_paths([root.join("shut"), root.join("abs")]).unwrap();
-        assert_eq!(find(Some(&rest), Path::new("/")), Some(root.join("abs/z3")));
-        let none = env::join_paths([root.join("folder"), root.join("shut")]).unwrap();
-        assert_eq!(find(Some(&none), &root), None);
-        assert_eq!(find(None, &root), None);
-        fs::remove_dir_all(&root).unwrap();
-        // The orb's z3, from .agents/setup, is found by its full path.
-        let program = Z3::on_path().program;
-        assert!(program.is_absolute(), "{program:?}");
-        assert!(program.ends_with("z3"), "{program:?}");
     }
 
     #[test]

@@ -14,7 +14,7 @@ import thermostat
 req THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s }
 ```
 
-A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern and timing. [examples/foresight/](examples/foresight) is another, whose four requirements only a system that knew the next events could meet; `entail verify` there shows how it reports them.
+A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern and timing.
 
 A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. A timing after it says when: `immediately`, `eventually`, `within d`, `after d`, `before Event`, and, for actions, `every d`, or, for states, `always`, `for d`, and `until Event`. `shall not` means never. A `while` state can say how long it has held: `while Thermostat is Heating for 30 min`. A duration is a whole number and `ms`, `s`, `min`, or `h`, such as `500 ms`. The verifier counts time in ticks, each the longest length that divides every duration; set `[time] event_gap = "300 ms"` in `entail.toml` to say how close together one event can occur, and the tick fits into it twice.
 
@@ -26,7 +26,7 @@ For the design decisions, layout, and the rules the checks enforce, read [AGENTS
 
 ## Prerequisites
 
-You need Git, rustup, a C and C++ compiler, the cargo tools cargo-mutants, cargo-llvm-cov, and cargo-fuzz, and the solvers z3 5.5.0 and Kind 2 4.0.0. [SETUP.md](SETUP.md) installs them on Linux and macOS at the pinned versions. Amp orbs run `.agents/setup` instead, which installs the same versions.
+You need Git, rustup, a C and C++ compiler, the cargo tools cargo-mutants, cargo-llvm-cov, and cargo-fuzz, and the z3 5.5.0 solver. [SETUP.md](SETUP.md) installs them on Linux and macOS at the pinned versions. Amp orbs run `.agents/setup` instead, which installs the same versions.
 
 ## Quickstart
 
@@ -39,7 +39,7 @@ cargo build --workspace
 
 `entail check` with no files checks every file in the project around the current folder; with files, it checks those and the modules they import. It prints nothing and exits 0 when everything is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.
 
-`entail verify` checks the whole project, then uses z3 (on `PATH`) to look for requirements that conflict in each product and for requirements that can never apply in any product that has them. Every conflict it reports is real. When z3 cannot settle a product within `--timeout` seconds (60 by default, 0 for no limit), it says no conflict was found but none proven. It asks whether a requirement can apply only in products with no conflict found. In those products it then uses Kind 2 (on `PATH`) to check realizability: whether a system that reacts to each event as it comes can meet every requirement, in runs of any length. That catches requirements only a system that knew the next events could meet, and shows a run where a system gets stuck. It exits 1 on a conflict, on requirements no reactive system can meet, or on a requirement that can never apply. Add `--format json` for machine-readable output.
+`entail verify` checks the whole project, then uses z3 (on `PATH`) to look for requirements that conflict in each product and for requirements that can never apply in any product that has them. Every conflict it reports is real. When z3 cannot settle a product within `--timeout` seconds (60 by default, 0 for no limit), it says no conflict was found but none proven. It asks whether a requirement can apply only in products with no conflict found. It exits 1 on a conflict or on a requirement that can never apply. Add `--format json` for machine-readable output.
 
 ## Running the checks
 

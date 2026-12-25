@@ -210,7 +210,6 @@ dependencies = [
  "clap",
  "entail-check",
  "entail-dsl",
- "entail-kind2",
  "entail-verify",
  "entail-z3",
  "lsp-server",
@@ -244,15 +243,6 @@ dependencies = [
  "entail-check",
  "entail-dsl",
  "libfuzzer-sys",
-]
-
-[[package]]
-name = "entail-kind2"
-version = "0.1.0"
-dependencies = [
- "entail-dsl",
- "entail-verify",
- "serde_json",
 ]
 
 [[package]]

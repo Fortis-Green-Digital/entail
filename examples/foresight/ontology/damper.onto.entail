@@ -1,8 +1,0 @@
-// The module `damper`.
-class Damper "Air damper on a ventilation duct"
-// The system sets the damper's position.
-state Position of Damper = Open | Shut
-// The environment sets the window, which the system only reads.
-input state Window of Damper = Opened | Closed
-event Purge
-event Draft
