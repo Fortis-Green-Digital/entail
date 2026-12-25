@@ -14,27 +14,26 @@ The tree is organised by product area, not by language.
 apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 reads `entail.toml`, finds files, loads imported modules;
                 `entail verify` checks the whole project, then runs
-                conflict() per product and vacuity() with entail-z3;
+                contradiction(), conflict() per event, and vacuity()
+                in each product with entail-z3;
                 `entail lsp` is a
                 language server that publishes check's diagnostics
                 and answers go-to-definition from check's links
-libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic,
-                durations
+libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
 libs/check/     check_project(): parse + checks across files, returning
                 diagnostics and a link from each name to its definition;
                 the CLI calls it, and imports() to learn which modules
                 to load
-libs/verify/    formalize() a checked requirement into FRET's form in ticks;
-                evaluate() it on a finite trace, FRET's proven semantics;
-                Encoding unrolls it over N ticks and prints SMT-LIB;
-                groups() lists each subject's exclusive state groups;
-                search() asks the Solver port for a breaking trace and
-                confirms it with evaluate(); vacuity() asks whether a
-                requirement can apply beside the others in a product;
-                conflict() looks for events and input states the system
-                cannot answer, and the smallest set of requirements
-                that conflict under them;
-                tick() derives the tick from every duration
+libs/verify/    formalize() a checked requirement into what it reads in
+                one step; evaluate() it on a step, and moved() checks
+                the frame rule; Encoding builds the same over one step
+                and prints SMT-LIB; groups() lists each subject's
+                exclusive state groups; contradiction() asks the Solver
+                port whether some state meets every invariant;
+                conflict() whether some such state leaves the system no
+                answer to an event, and the smallest set of
+                requirements to blame; vacuity() whether a requirement
+                can apply beside the others in a product
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
                 its tests run the real z3 and stand-in scripts in fixtures/
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
@@ -121,90 +120,80 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   importer never guesses meaning: it emits prose, and the checker tells the
   author which terms to formalise. Conditions go in the order `where`,
   `while`, then one `when` or `if … then`, before `the S shall not?
-  (action Object? | be State) timing? "note"?`; the parser accepts any
+  (action Object? | be State) "note"?`; the parser accepts any
   order and reports what is wrong afterwards, so authors get a targeted
   message instead of a token list.
-- **Timings come from NASA's FRET, with FRET's semantics.** The timing
-  after a response is `immediately`, `eventually`, `always`, `within d`,
-  `after d`, `between d and d`, `for d`, `every d`, `before Event`, or
-  `until Event`; each means what FRETish's timing of that name means,
-  except three that are entail's own: `every` and `between`, which FRET
-  lacks, and `after d`, which only forbids the response before `d` and demands
-  nothing, so its real time never depends on the tick: it is FRET's
-  `for d - 1` on the negated response. `between lo and hi` adds FRET's
-  `within hi` to it, and the parser rejects a `lo` above `hi`. An action
-  happens at a moment, so `always`, `for`, and `until` need a state
-  response (`shall be Off`), and `every` needs an action. `shall not` is
-  FRET's `never` and takes no timing. An action with no trigger and no
-  timing is an error; with a trigger and no timing it happens eventually,
-  and a state response holds always. A `while` state takes only `for d`,
-  FRET's `persisted`. A duration is a whole
-  number and `ms`, `s`, `min`, or `h`, held in nanoseconds, so the
-  shortest is 1 ms. Time is discrete ticks, and the tick is always
-  derived: `libs/verify`'s `tick` takes the longest length that divides
-  every duration, which must also fit twice into the optional `[time]
-  event_gap`, the shortest time between two occurrences of one event. The
-  verifier will assume an event never fires on two adjacent ticks, so
-  every occurrence is its own rising edge and FRET's proven templates
-  apply unchanged. A check runs over twice a requirement's longest
-  duration in ticks plus two (`Formal::ticks`), and `[verify] max_ticks`,
-  256 by default, caps it: a requirement that needs more is left out.
-  `libs/verify`'s `evaluate` follows the denotational semantics of
-  Conrad et al., CPP 2022 (Definitions 4.5 to 4.9), and reports a trace
-  that breaks that assumption instead of judging it. Where FRET's
-  generated formula and that definition disagree, as for a `before` stop
-  on the trigger's own tick, the definition wins. Three choices come from
-  elsewhere. A scope that never opens holds vacuously, as FRET's formulas
-  and the paper's proof have it, although Definition 4.9 as printed
-  needs the scope to open. `persisted` looks back only to tick 0, as
-  FRET's generated `H[0, d]` does, although FRET's manual says it cannot
-  hold within `d` ticks of the start; the paper's scopes have no
-  `persisted`. And `eventually` is never due in a scope interval still
-  open at a trace's last tick, because a bounded trace is a prefix of a
-  run that may go on, and could otherwise fake a conflict; the paper
-  ends the interval with the trace. A requirement applies on a trace
-  (`applies`) when a trigger fires in scope with its whole window,
-  `within`'s or `between`'s deadline, `every`'s first window,
-  `before`'s stop, or for `eventually` the interval's end, inside the
-  trace, so an `eventually` with no scope never applies; `for` and
-  `after` apply on a window the trace cuts short, and `vacuity` asks the
-  solver whether it can in a run of one product that meets every other
-  requirement; if not, it holds only vacuously, or the product lacks its
-  features. A conflict is an environment the system cannot answer:
-  events and input states are the environment's, actions and every
-  other state the system's, and features are fixed to one product's.
-  `conflict` asks one query through the unchanged Solver port: whether
-  an environment exists such that every system behaviour breaks some
-  requirement. `Encoding::bind` makes `smt_lib` bind the system's facts
-  by `forall` instead of declaring them, and such a script runs z3's
-  `qe-light` before `smt`; without it z3 cannot prove even one
-  requirement free of conflict at the example's 42 ticks. The system
-  sees the whole environment in advance, which is weaker than FRET's
-  realizability, so every conflict reported is real and some a reactive
-  system would meet go unreported; entail does not check realizability.
-  A requirement `max_ticks` leaves out is "left out of verification". A witness is confirmed twice:
-  `evaluate` checks that it keeps the environment's own assumptions, and
-  a plain query pinned to it must find no behaviour that meets every
-  requirement. Shrinking the set asks once per requirement, dropping it
-  and keeping it if the rest no longer conflict, or reporting it as
-  undecided if that check cannot decide; then each event of the witness
-  is dropped while no behaviour answers what is left. When the solver
-  cannot decide a product, no conflict was found but none was proven,
-  which is a warning, and its requirements are still asked whether they
-  can apply. FRET's other scopes (`before`,
-  `after`, `only`) wait until a spec needs them. The SMT encoding
-  (`Encoding`) is tested against `evaluate`, never ported from FRET's
-  formulas: its tests compute every timing's formula on random traces
-  and compare. `Encoding::holds` relies on the quiet-tick assumption to
-  treat every occurrence as an edge, so every solver query must also
-  assert `Encoding::quiet`, and `Encoding::exclusive` so that no subject
-  holds two values of one group at once. Its size grows with the ticks times the
-  longest duration, so long durations at a fine tick make large scripts.
-  Equal nodes are built once, `and`, `or`, and `not` fold constants as they
-  are built, and `smt_lib` prints only what the assertions reach, so a
-  query that pins one side of a run, as every conflict query does, keeps
-  only the formula over the other side. Every constant is still declared,
-  because the Solver port's values come back in `constants()` order.
+- **Requirements read one step, with Event-B's frame rule.** A step is a
+  pre-state, exactly one event, the system's actions, and a post-state,
+  like one request to a web app; `libs/verify` holds it as a `Trace` of
+  two ticks, `PRE` (0) and `POST` (1, which also holds the event and the
+  actions). A triggered requirement reads its `while` states in the
+  pre-state and its response in the post-state, so `while S is X when E
+  the S shall be Y` is a state change. A requirement with no trigger and
+  a state response is an invariant, which both ticks must meet; an action
+  needs a trigger unless it is `shall not`, and an untriggered `shall
+  not` action reads its `while` states in the pre-state. A state keeps
+  its value through a step unless a triggered requirement that applies
+  in the step names its group, `shall not be` included, which leaves the
+  system the group's other values (`moved`, `Encoding::frame`).
+  Invariants never set a state; they only constrain it. `evaluate`
+  reports a step with two events (`TwoEvents`) or a group without exactly
+  one value at a tick (`NotOneValue`) instead of judging it. The model is
+  Event-B's, with three differences: a `while` that fails makes a
+  requirement not apply rather than disabling the event; a step needs
+  only some post-state and actions that meet every requirement, not every
+  one the requirements allow; and actions such as `shall log Reading`
+  have no Event-B counterpart. **entail does not check timings.** The
+  parser reports a timing before or among the conditions, after a
+  response or its note, or `for d` after a `while` state, with its span
+  and a label that suggests the trailing note, as in `shall log Reading
+  "within 1 s"`, or adding to the note the requirement has. A timing
+  alone does not drop the requirement, so the checks after parsing still
+  report its other problems in the same run. It reports an `input` state group the
+  same way and suggests an event. Under the frame rule the environment
+  could flip an input in any step, so every invariant that read one would
+  conflict. The tag `timing-verification` marks the last commit with
+  FRET's timings, the tick, and realizability with Kind 2.
+  `entail verify` asks three questions per product. `contradiction` asks
+  whether some state meets every invariant, with a step that no event
+  starts; with none, it drops each requirement in turn to find a smallest
+  set. `conflict`, once per event that triggers a requirement, asks
+  whether some pre-state that meets the invariants leaves every behaviour
+  of the system breaking a requirement. The pre-state and the event are
+  the environment's, and the post-state and actions the system's:
+  `Encoding::bind` binds the system's facts by `forall`, and such a
+  script runs z3's `qe-light` before `smt`. Together the two prove a
+  product for runs of any length, by induction: any state that meets the
+  invariants can start a run, and every step from one leads to another.
+  So every state that meets the invariants counts as reachable, which
+  makes every conflict real; an author fixes one by changing a
+  requirement or adding an invariant that rules its state out.
+  `initially` is reserved for start states, which would make some
+  conflicts unreachable. A witness is checked with `evaluate` to keep one
+  value per group, meet the invariants, and hold only its event, and a
+  query pinned to its pre-state and event must find no behaviour.
+  Shrinking pins the same step and drops each requirement in turn,
+  keeping it if the rest can be answered, or reporting it as undecided
+  if that check cannot decide; then each group is freed in turn, and the
+  finding names those whose frame blocks the step. `vacuity` asks
+  whether a requirement can apply in a step from a state that meets the
+  invariants, where every requirement holds; if not, it holds only
+  vacuously, or the product lacks its features. The CLI asks it in every
+  product, except for requirements in a conflict and in a product whose
+  invariants no state meets; a requirement whose own event conflicts in
+  a product, and that the solver finds can never apply there, is
+  reported as not checked, because the conflict may be why. When the
+  solver cannot decide, no conflict was found but none was proven, which
+  is a warning. The SMT encoding (`Encoding`) is tested against
+  `evaluate`, never ported from another formula: its tests enumerate
+  every step over two groups, two events, an action, and a feature, and
+  compare each requirement of a pool, and `conflict`'s tests compare it
+  with a brute-force search over the same steps. Equal nodes are built
+  once, `and`, `or`, and `not` fold constants as they are built, and
+  `smt_lib` prints only what the assertions reach, so a query that pins
+  one side of a step keeps only the formula over the other side. Every
+  constant is still declared, because the Solver port's values come back
+  in `constants()` order.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `req`, and the ontology
@@ -226,16 +215,11 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   name or value of a class above it. `while S is X` needs X to be a value
   of a group of S or of a class above S; an action's object is given
   exactly when the action takes one, and is that class or a subclass.
-  The system sets a state group unless it starts with `input`, as in
-  `input state Health of Device = Healthy | Faulted`, which the
-  environment sets for the owner and every class below it; so neither
-  `shall be` nor `shall not be` may name a value of an input group. Marking a group `input` by
-  mistake can invent conflicts, and leaving one unmarked can only hide
-  them, which is why the system is the default. In the verifier each
-  group holds exactly one value at every tick: `groups` collects a
+  The system sets every state group. In the verifier each group holds
+  exactly one value at both ticks of a step: `groups` collects a
   subject's groups and those above it, `Encoding::exclusive` asserts it,
-  and `evaluate` reports a trace that breaks it as `NotOneValue` instead
-  of judging it, as it does for a burst.
+  and `evaluate` reports a step that breaks it as `NotOneValue` instead
+  of judging it, as it does for two events.
   `libs/check/src/ontology.rs` finds cycles by walking up with one path and
   a visit mark per class, then walks down once from each class with no
   superclass, keeping the names of the classes above in scope and
@@ -247,11 +231,12 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   repeat per reference names only text at that reference, never an owner
   or class named elsewhere. Later walks must keep to the same rules.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
-  lexes every keyword the planned grammar needs, including the time words
-  (`within`, `every`, `after`, `between`, `before`, `for`, `until`,
-  `immediately`, `eventually`, `always`), `be`, `input`, and `not` and
-  `or`, so a later feature never turns a name some spec already uses into
-  a keyword.
+  lexes every keyword the planned grammar needs, including `initially`,
+  `be`, and `not` and `or`, so a later feature never turns a name some
+  spec already uses into a keyword. It keeps the time words (`within`,
+  `every`, `after`, `between`, `before`, `for`, `until`, `immediately`,
+  `eventually`, `always`) and `input`, so the parser can point at a
+  timing or an input group exactly, and no spec can use them as names.
   Reserve a new keyword as early as you know you need it.
 - **A project is `entail.toml` plus files whose extension gives their
   role.** `.onto.entail` files hold definitions and are modules named by
@@ -263,8 +248,6 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   folder or file name). `entail.toml` has `[project] base_iri` (absolute,
   ending in `#` or `/`, only IRI characters), `[paths] specs` and
   `ontology`, defaulting to `["specs"]` and `["ontology"]`, and an optional
-  `[time] event_gap`, a duration such as `"300 ms"`, an optional
-  `[verify] max_ticks`, at least 2, and an optional
   `[products]` table naming each product that ships with its features,
   such as `with-display = ["Display"]`; ontology roots may not overlap, so
   each file has one module name. Every feature a product lists must be a
@@ -383,7 +366,7 @@ cargo xtask arch                        # hexagonal layers: crate graph + compil
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
 (cd examples && cargo run -p entail -- check)   # the whole example project
 (cd examples && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
-(cd examples && cargo run --release -p entail -- verify)  # needs z3
+(cd examples && cargo run --release -p entail -- verify)  # needs z3 on PATH
 (cd examples && cargo run --release -p entail -- verify --format json --timeout 30)
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
@@ -409,17 +392,18 @@ that explain it, each with its own `path`, `label`, `span`, and the same line
 and column fields. When an `entail.toml` has a problem, it is the entry for every file
 in its project.
 
-`entail verify --format json` prints `{"tick", "ticks", "event_spacing",
-"products", "files"}`: the tick and spacing as durations such as `"500 ms"`
-(null when no requirement has a duration and there is no `event_gap`), each
+`entail verify --format json` prints `{"products", "files"}`: each
 product's `name` (null for the one with every feature), sorted `features`,
 `conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
 none proven, or `"empty"` when it has no requirement to check), and
 each file with findings as `{"path",
 "findings"}`, sorted by path. A finding is a diagnostic as above plus
-`severity` (`"error"` or `"warning"`) and `notes`, such as a conflict's
-events. A requirement can never apply when it cannot in any product that has
-it; that is asked only in products with no conflict found, and a
-requirement left unasked gets a warning unless it is in a conflict. It
+`severity` (`"error"` or `"warning"`) and `notes`, such as the state a
+conflict starts from and each state that keeps its value because no
+requirement that applies in the step sets it. A conflict's message names its event, as in "`A` and
+`B` conflict on `E`"; invariants no state meets "contradict". A
+requirement can never apply when it cannot in any product that has it;
+a requirement a conflict kept from being asked gets a warning unless it
+is in a conflict itself. It
 exits 1 on a conflict or a requirement that can never apply. If the project fails `entail check`, it prints the check JSON
 instead and exits 1.

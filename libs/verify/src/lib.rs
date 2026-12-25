@@ -1,47 +1,29 @@
-//! Verification of requirements against FRET's semantics.
+//! Verification of requirements, one step at a time.
 //!
-//! [`formalize`] turns a checked requirement into FRET's tuple of scope,
-//! condition, timing, and response, with durations counted in ticks.
-//! [`evaluate`] decides whether a recorded [`Trace`] satisfies it, following
-//! the denotational semantics that Conrad et al. proved in PVS ("A
-//! Compositional Proof Framework for FRETish Requirements", CPP 2022,
-//! Definitions 4.5 to 4.9). Two choices come from FRET's generated
-//! formulas instead: a scope that never opens holds vacuously, as the
-//! paper's proof also has it, although Definition 4.9 as printed needs the
-//! scope to open; and `persisted`, which the paper's scopes lack, looks
-//! back only to tick 0, although FRET's manual says it cannot hold that
-//! early. A third is entail's own: `eventually` is never due in a scope
-//! interval still open at the trace's last tick, since a bounded trace is
-//! only the start of a run, where the paper ends the interval with the
-//! trace. It is the reference that encodings are tested against, so it
-//! favours plain loops that read like the definitions over speed.
+//! [`formalize`] turns a checked requirement into what the verifier reads
+//! over one step: a pre-state, the one event that starts the step, the
+//! system's actions, and a post-state. A requirement with a trigger reads
+//! its `while` states in the pre-state and its response after the event;
+//! one with no trigger and a state response is an invariant, which holds
+//! in every state. A state keeps its value through a step unless a
+//! triggered requirement that applies sets its group, as Event-B's frame
+//! rule has it. [`evaluate`] decides whether a [`Trace`] of one step
+//! satisfies a requirement, and [`moved`] whether it keeps that frame;
+//! they are the reference the SMT [`Encoding`] is tested against, so they
+//! favour plain code that reads like the rules over speed.
 //!
-//! A run keeps two assumptions, and [`evaluate`] reports a trace that
-//! breaks one instead of judging it: no trigger or stop event occurs on two
-//! adjacent ticks ([`Verdict::Burst`]), and each state group that
-//! [`groups`] lists holds exactly one value at every tick
-//! ([`Verdict::NotOneValue`]). [`tick`] derives the length of a tick from
-//! the durations. [`Encoding`] unrolls requirements over a bounded number
-//! of ticks into Boolean formulas and prints them as SMT-LIB for a solver;
-//! its tests compute each formula on random traces and compare it with
-//! [`evaluate`]. [`search`] asks a [`Solver`], the port an adapter
-//! implements, for a trace that keeps both assumptions and breaks a
-//! requirement, and confirms any it gets with [`evaluate`]. [`applies`]
-//! says whether a trace tests a requirement rather than meeting it
-//! vacuously, and [`vacuity`] asks the solver whether one can apply in a
-//! run that meets the others, in one product. [`conflict`] asks whether
-//! some environment, the events and input states, leaves the system no
-//! way to meet every requirement of a product, and names the smallest
-//! set of requirements that conflict. That system sees the whole
-//! environment in advance.
-//!
-//! The FRET mapping: a `while` clause is FRET's `in` scope over the
-//! conjunction of its states, and `while S is X for d` is FRET's
-//! `persisted(d, S is X)`; `when E` and `if E then` are FRET's regular
-//! condition; `shall not` is FRET's `never`; and `where` features, which
-//! FRET lacks, are constant for the whole trace. `every d` and `between lo
-//! and hi` are entail's own, and so is `after d`, which only forbids the
-//! response before `d`: FRET's `for d - 1` on the negated response.
+//! A step keeps two assumptions, and [`evaluate`] reports one that breaks
+//! either instead of judging it: at most one event starts it
+//! ([`Verdict::TwoEvents`]), and each state group that [`groups`] lists
+//! holds exactly one value at each tick ([`Verdict::NotOneValue`]).
+//! [`contradiction`] asks a [`Solver`], the port an adapter implements,
+//! whether some state meets every invariant of a product, and
+//! [`conflict`], for one event at a time, whether some such state leaves
+//! the system no way to answer it. Together they prove a product's
+//! requirements can be met in runs of any length, since any state that
+//! meets the invariants can start one. [`applies`] says whether a step
+//! tests a requirement rather than meeting it vacuously, and [`vacuity`]
+//! asks the solver whether one can apply and hold beside the others.
 //!
 //! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 
@@ -58,12 +40,10 @@ mod formal;
 mod groups;
 mod smt;
 mod solve;
-mod tick;
 
-pub use conflict::{Conflict, conflict};
-pub use eval::{Trace, Verdict, applies, evaluate};
-pub use formal::{Fact, Formal, Mode, Timing, formalize};
+pub use conflict::{Conflict, Contradiction, conflict, contradiction};
+pub use eval::{Trace, Verdict, applies, evaluate, moved};
+pub use formal::{Fact, Formal, events, formalize};
 pub use groups::{Group, groups};
 pub use smt::{Encoding, Term};
-pub use solve::{Answer, Search, Solver, Vacuity, search, vacuity};
-pub use tick::tick;
+pub use solve::{Answer, Solver, Vacuity, vacuity};

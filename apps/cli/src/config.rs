@@ -1,7 +1,6 @@
 //! A project's `entail.toml`: finding it and reading it.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -18,12 +17,6 @@ pub struct Project {
     pub specs: Vec<PathBuf>,
     /// Folders that hold ontology files. Module names are paths under them.
     pub ontology: Vec<PathBuf>,
-    /// The shortest time between two occurrences of one event, in
-    /// nanoseconds, if the project sets one. The tick must fit twice into it.
-    pub event_gap: Option<NonZeroU64>,
-    /// The most ticks a verification may run over; a requirement that needs
-    /// more is left out.
-    pub max_ticks: u64,
     /// The products `[products]` lists, sorted by name. With none listed,
     /// a conflict check takes one product with every feature.
     pub products: Vec<Product>,
@@ -55,19 +48,10 @@ struct Config {
     /// `[paths]`, which may be left out.
     #[serde(default)]
     paths: Paths,
-    /// `[time]`, which may be left out.
-    #[serde(default)]
-    time: Time,
     /// `[products]`: each product's name, and the features it has. Left
     /// out, every feature is taken to ship together.
     products: Option<Spanned<ProductsTable>>,
-    /// `[verify]`, which may be left out.
-    #[serde(default)]
-    verify: Verify,
 }
-
-/// The most ticks a verification runs over when `[verify]` sets none.
-pub const MAX_TICKS: u64 = 256;
 
 /// The `[products]` table: each product's name and its features.
 type ProductsTable = BTreeMap<Spanned<String>, Vec<Spanned<String>>>;
@@ -88,25 +72,6 @@ struct Paths {
     specs: Option<Vec<Spanned<String>>>,
     /// Ontology roots; `["ontology"]` by default.
     ontology: Option<Vec<Spanned<String>>>,
-}
-
-/// The `[time]` table.
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Time {
-    /// The shortest time between two occurrences of one event, such as
-    /// `"300 ms"`. The tick is derived from the durations, and must also
-    /// fit twice into this.
-    event_gap: Option<Spanned<String>>,
-}
-
-/// The `[verify]` table.
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Verify {
-    /// The most ticks a verification may run over; [`MAX_TICKS`] when left
-    /// out.
-    max_ticks: Option<Spanned<i64>>,
 }
 
 /// Reads `text`, the `entail.toml` in `dir`, with roots relative to `dir`.
@@ -155,32 +120,6 @@ pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
     }
     let specs = roots(dir, config.paths.specs, "specs", false, &mut problems);
     let ontology = roots(dir, config.paths.ontology, "ontology", true, &mut problems);
-    // A duration is never zero.
-    let event_gap =
-        config
-            .time
-            .event_gap
-            .and_then(|gap| match entail_dsl::duration(gap.get_ref()) {
-                Ok(nanos) => NonZeroU64::new(nanos),
-                Err((message, label)) => {
-                    problems.push(missing(&message, label, gap.span()));
-                    None
-                }
-            });
-    let max_ticks = match config.verify.max_ticks {
-        None => MAX_TICKS,
-        Some(max) => u64::try_from(*max.get_ref())
-            .ok()
-            .filter(|&max| max >= 2)
-            .unwrap_or_else(|| {
-                problems.push(missing(
-                    "`max_ticks` must be at least 2",
-                    format!("write a whole number of at least 2, such as the default, {MAX_TICKS}"),
-                    max.span(),
-                ));
-                MAX_TICKS
-            }),
-    };
     let products = config
         .products
         .map(|table| products(table, &mut problems))
@@ -189,8 +128,6 @@ pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
         Ok(Project {
             specs,
             ontology,
-            event_gap,
-            max_ticks,
             products,
         })
     } else {
@@ -265,7 +202,6 @@ fn toml_problem(message: &str, table: &str) -> (String, String) {
     let plain = |kind: &str| match kind {
         "a sequence" | "sequence" => "a list".to_string(),
         "a map" | "map" => "a table".to_string(),
-        "i64" => "a whole number".to_string(),
         kind if kind.starts_with("struct ") => "a table".to_string(),
         kind => kind.to_string(),
     };
@@ -290,6 +226,18 @@ fn toml_problem(message: &str, table: &str) -> (String, String) {
         );
     }
     if let Some(key) = what.strip_prefix("unknown field ") {
+        // Tables that went with timings, which entail no longer checks.
+        let gone = match (table, key) {
+            ("", "`time`") => Some("`[time]`"),
+            ("", "`verify`") => Some("`[verify]`"),
+            _ => None,
+        };
+        if let Some(gone) = gone {
+            return (
+                format!("entail checks one step at a time, so it has no {gone} settings"),
+                format!("remove {gone}"),
+            );
+        }
         return (
             format!("entail has no setting {key}"),
             format!("expected {expected}"),
@@ -530,7 +478,7 @@ mod tests {
             (
                 format!("{base}[path]\n"),
                 "entail has no setting `path`",
-                "expected one of `project`, `paths`, `time`, `products`, `verify`",
+                "expected one of `project`, `paths`, `products`",
                 "path",
             ),
             (
@@ -598,91 +546,29 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_event_gap_as_a_duration() {
-        let dir = tree("config-gap", &[]);
+    fn the_settings_that_went_with_timings_say_so() {
+        let dir = tree("config-timings", &[]);
         let base = "[project]\nbase_iri = \"x:#\"\n";
-        let gap = |text: &str| {
-            parse(&dir, text)
-                .map(|p| p.event_gap)
-                .map_err(|d| d[0].message.clone())
-        };
-        assert_eq!(gap(base), Ok(None));
-        let with = |value: &str| format!("{base}[time]\nevent_gap = \"{value}\"\n");
-        assert_eq!(gap(&with("100 ms")), Ok(NonZeroU64::new(100_000_000)));
-        assert_eq!(gap(&with("15s")), Ok(NonZeroU64::new(15_000_000_000)));
-        for (value, message, label) in [
-            (
-                "fast",
-                "expected a duration, such as `100 ms`",
-                "write a whole number and then `ms`, `s`, `min`, or `h`",
-            ),
-            (
-                "0.5 s",
-                "a duration is a whole number",
-                "use a smaller unit, such as `500 ms` for half a second",
-            ),
-            (
-                "0 s",
-                "a duration must be longer than zero",
-                "write a length above zero",
-            ),
-            (
-                "1 sec",
-                "`sec` is not a unit of time",
-                "expected `ms`, `s`, `min`, or `h`",
-            ),
+        let time = (
+            "entail checks one step at a time, so it has no `[time]` settings".to_string(),
+            "remove `[time]`".to_string(),
+        );
+        let verify = (
+            "entail checks one step at a time, so it has no `[verify]` settings".to_string(),
+            "remove `[verify]`".to_string(),
+        );
+        for (text, expected, at) in [
+            ("[time]\nevent_gap = \"1 s\"\n", &time, "time"),
+            ("[verify]\nmax_ticks = 8\n", &verify, "verify"),
         ] {
-            let text = with(value);
-            let quoted = format!("\"{value}\"");
-            assert_eq!(
-                problems(&dir, &text),
-                [(message.to_string(), label.to_string(), quoted.as_str())],
-                "{value}"
-            );
-        }
-        let text = format!("{base}[time]\nevent_gap = 100\n");
-        assert_eq!(
-            problems(&dir, &text)[0].0,
-            "expected a string here, not an integer"
-        );
-        let text = format!("{base}[time]\ntick = \"1 s\"\n");
-        assert_eq!(
-            problems(&dir, &text),
-            [(
-                "entail has no setting `tick`".to_string(),
-                "expected `event_gap`".to_string(),
-                "tick"
-            )]
-        );
-    }
-
-    #[test]
-    fn reads_the_tick_cap_and_defaults_it_to_256() {
-        let dir = tree("config-max-ticks", &[]);
-        let base = "[project]\nbase_iri = \"x:#\"\n";
-        let max = |text: &str| parse(&dir, text).ok().map(|p| p.max_ticks);
-        assert_eq!(max(base), Some(256));
-        let with = |value: &str| format!("{base}[verify]\nmax_ticks = {value}\n");
-        assert_eq!(max(&with("2")), Some(2));
-        assert_eq!(max(&with("1000")), Some(1000));
-        let below = (
-            "`max_ticks` must be at least 2".to_string(),
-            "write a whole number of at least 2, such as the default, 256".to_string(),
-        );
-        for value in ["1", "0", "-3"] {
-            let text = with(value);
+            let text = format!("{base}{text}");
             let found = problems(&dir, &text);
             let found: Vec<_> = found.into_iter().map(|(m, l, a)| ((m, l), a)).collect();
-            assert_eq!(found, [(below.clone(), value)], "{value}");
+            assert_eq!(found, [(expected.clone(), at)], "{text}");
         }
-        assert_eq!(
-            problems(&dir, &with("\"256\"")),
-            [(
-                "expected a whole number here, not a string".to_string(),
-                "write a whole number".to_string(),
-                "\"256\""
-            )]
-        );
+        // Other tables keep the usual message.
+        let text = format!("{base}[paths]\ntime = 3\n");
+        assert_eq!(problems(&dir, &text)[0].0, "entail has no setting `time`");
     }
 
     #[test]

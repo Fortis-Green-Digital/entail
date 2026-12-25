@@ -209,7 +209,8 @@ fn tokens(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use entail_verify::{
-        Fact, Formal, Group, Mode, Search, Timing, Vacuity, applies, evaluate, search, vacuity,
+        Conflict, Contradiction, Fact, Formal, Group, Vacuity, Verdict, applies, conflict,
+        contradiction, evaluate, vacuity,
     };
     use std::collections::BTreeSet;
 
@@ -292,92 +293,122 @@ mod tests {
         }
     }
 
-    fn formal(timing: Timing) -> Formal {
+    fn state(value: &str) -> Fact {
+        Fact::State {
+            subject: "T".to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    /// `T`'s one group, `Mode`, On or Off.
+    fn mode() -> Group {
+        Group {
+            subject: "T".to_string(),
+            name: "Mode".to_string(),
+            values: Vec::from(["On".to_string(), "Off".to_string()]),
+        }
+    }
+
+    /// When `E`, `T` shall do `x`, in products with `Display`.
+    fn formal() -> Formal {
         Formal {
             features: Vec::from(["Display".to_string()]),
             scope: Vec::new(),
             trigger: Some("E".to_string()),
-            timing,
+            negated: false,
             response: x(),
         }
     }
 
     #[test]
-    fn z3_finds_a_breaking_trace_that_the_evaluator_confirms() {
+    fn z3_finds_a_conflict_that_the_evaluator_confirms() {
         let mut z3 = Z3::on_path();
-        let found = search(&formal(Timing::Within(1)), &[], 4, &mut z3).unwrap();
-        let Search::Breaks { trace, trigger, at } = found else {
+        let groups = [mode()];
+        let none = BTreeSet::new();
+        let mut on = formal();
+        on.features.clear();
+        on.response = state("On");
+        let mut off = on.clone();
+        off.response = state("Off");
+        let never_x = Formal {
+            negated: true,
+            trigger: None,
+            ..formal()
+        };
+        let formals = [on.clone(), never_x, off];
+        let found = conflict(&formals, &groups, &none, "E", &mut z3).unwrap();
+        let Conflict::Found {
+            requirements,
+            undecided,
+            witness,
+            ..
+        } = found
+        else {
             panic!("{found:?}");
         };
-        assert_eq!(trace.ticks.len(), 4);
-        assert!(trace.features.contains("Display"));
-        assert_eq!(at, trigger + 1);
-        assert!(matches!(
-            evaluate(&formal(Timing::Within(1)), &[], &trace),
-            entail_verify::Verdict::Fails { .. }
-        ));
-        // Due past the end of 2 ticks only from tick 1, and tick 0's
-        // deadline can be met, so a trigger at tick 0 is the only way.
-        let found = search(&formal(Timing::Within(1)), &[], 2, &mut z3).unwrap();
-        assert!(
-            matches!(
-                found,
-                Search::Breaks {
-                    trigger: 0,
-                    at: 1,
-                    ..
-                }
-            ),
-            "{found:?}"
-        );
+        assert_eq!((requirements, undecided), (vec![0, 2], vec![]));
+        assert!(witness.ticks[1].contains(&Fact::Event("E".to_string())));
+        // Alone, either can be met, and so can an event nobody reacts to.
+        let alone = conflict(&formals[..1], &groups, &none, "E", &mut z3).unwrap();
+        assert_eq!(alone, Conflict::None);
+        let other = conflict(&formals, &groups, &none, "F", &mut z3).unwrap();
+        assert_eq!(other, Conflict::None);
     }
 
     #[test]
-    fn z3_finds_nothing_to_break_when_nothing_falls_due() {
+    fn z3_finds_invariants_no_state_meets() {
         let mut z3 = Z3::on_path();
-        let never_due = formal(Timing::Within(5));
-        assert_eq!(search(&never_due, &[], 3, &mut z3).unwrap(), Search::Holds);
-        // With no ticks there are no constants, so no `get-value`.
+        let groups = [mode()];
+        let none = BTreeSet::new();
+        let always = |value: &str| Formal {
+            features: Vec::new(),
+            scope: Vec::new(),
+            trigger: None,
+            negated: false,
+            response: state(value),
+        };
+        let formals = [always("On"), formal(), always("Off")];
+        let found = contradiction(&formals, &groups, &none, &mut z3).unwrap();
         assert_eq!(
-            search(&formal(Timing::Always), &[], 0, &mut z3).unwrap(),
-            Search::Holds
+            found,
+            Contradiction::Found {
+                requirements: vec![0, 2],
+                undecided: vec![],
+            }
         );
+        let found = contradiction(&formals[..2], &groups, &none, &mut z3).unwrap();
+        let Contradiction::None { trace } = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(evaluate(&formals[0], &groups, &trace), Verdict::Holds);
     }
 
     #[test]
     fn z3_tells_a_requirement_that_can_apply_from_a_vacuous_one() {
         let mut z3 = Z3::on_path();
-        let state = |value: &str| Fact::State {
-            subject: "T".to_string(),
-            value: value.to_string(),
+        let mut on_x = formal();
+        on_x.scope.push(state("On"));
+        let off = Formal {
+            features: Vec::new(),
+            scope: Vec::new(),
+            trigger: None,
+            negated: false,
+            response: state("Off"),
         };
-        let mode = Group {
-            subject: "T".to_string(),
-            name: "Mode".to_string(),
-            values: Vec::from(["On".to_string(), "Off".to_string()]),
-            input: false,
-        };
-        let mut on_x = formal(Timing::Within(2));
-        on_x.scope.push(Mode {
-            fact: state("On"),
-            held: 0,
-        });
-        let mut off = formal(Timing::Always);
-        off.trigger = None;
-        off.response = state("Off");
-        let groups = [mode];
+        let groups = [mode()];
         // `formal` needs the feature `Display`, so it never applies in a
         // product without it.
         let display = BTreeSet::from(["Display".to_string()]);
         let none = BTreeSet::new();
-        let found = vacuity(&on_x, &[], &groups, &none, 8, &mut z3).unwrap();
+        let alone = [on_x.clone()];
+        let found = vacuity(&alone, 0, &groups, &none, &mut z3).unwrap();
         assert_eq!(found, Vacuity::Vacuous);
-        let found = vacuity(&on_x, &[], &groups, &display, 8, &mut z3).unwrap();
+        let found = vacuity(&alone, 0, &groups, &display, &mut z3).unwrap();
         let Vacuity::Applies { trace } = found else {
             panic!("{found:?}");
         };
         assert!(applies(&on_x, &trace));
-        let found = vacuity(&on_x, &[off], &groups, &display, 8, &mut z3).unwrap();
+        let found = vacuity(&[on_x, off], 0, &groups, &display, &mut z3).unwrap();
         assert_eq!(found, Vacuity::Vacuous);
     }
 

@@ -81,14 +81,9 @@ pub struct Action {
 }
 
 /// `state Mode of Owner = A | B`: one dimension of the owner class, whose
-/// values exclude each other. The system sets it, unless it starts with
-/// `input`, as `input state Health of Device = Healthy | Faulted`, which the
-/// environment sets.
+/// values exclude each other. The system sets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateGroup {
-    /// Whether it starts with `input`: the environment sets it, for the
-    /// owner and every class below it.
-    pub input: bool,
     pub name: Text,
     pub owner: Text,
     /// At least one value, in source order.
@@ -104,8 +99,7 @@ pub struct Term {
 }
 
 /// A requirement: optional conditions, in the order `where`, `while`, then
-/// `when` or `if … then`, before `the System shall not? response timing?
-/// "note"?`.
+/// `when` or `if … then`, before `the System shall not? response "note"?`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requirement {
     pub id: Text,
@@ -116,13 +110,9 @@ pub struct Requirement {
     /// Its `when` or `if … then` clause.
     pub trigger: Option<Trigger>,
     pub system: Text,
-    /// Whether it says `shall not`: the response never happens, so it has
-    /// no timing.
+    /// Whether it says `shall not`: the response does not happen.
     pub negated: bool,
     pub response: Response,
-    /// When the response happens. Without one, a requirement with a
-    /// trigger responds eventually, and a state response holds always.
-    pub timing: Option<Timing>,
     /// The unchecked note after the response, without its quotes.
     pub note: Option<Text>,
     pub span: Span,
@@ -137,14 +127,11 @@ pub enum Response {
     State(Text),
 }
 
-/// `[the] Subject is Value`, or `Subject is Value for d`, in a `while`
-/// clause.
+/// `[the] Subject is Value`, in a `while` clause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateCondition {
     pub subject: Text,
     pub value: Text,
-    /// With `for d`: the value has held for at least `d`.
-    pub held: Option<Duration>,
 }
 
 /// The event a requirement responds to.
@@ -154,50 +141,6 @@ pub enum Trigger {
     When(Text),
     /// `if Event then`: an unwanted-behaviour requirement.
     If(Text),
-}
-
-/// When a response happens, relative to its trigger or, without one, to
-/// the start of its `while` state or of the run. Each kind takes FRET's
-/// meaning except `every`, which FRET lacks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Timing {
-    pub kind: TimingKind,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TimingKind {
-    /// At the trigger's tick.
-    Immediately,
-    /// At least once, with no bound.
-    Eventually,
-    /// From the trigger on. A state response only.
-    Always,
-    /// At least once within the duration.
-    Within(Duration),
-    /// Not before the duration has passed. It need not happen at all, so
-    /// pair it with a deadline, or use `between`.
-    After(Duration),
-    /// Not before the first duration has passed, and at least once by the
-    /// second, both counted from the trigger.
-    Between(Duration, Duration),
-    /// Throughout the duration. A state response only.
-    For(Duration),
-    /// At least once in each window of the duration. An action only.
-    Every(Duration),
-    /// At least once strictly before the event.
-    Before(Text),
-    /// Until just before the event. A state response only.
-    Until(Text),
-}
-
-/// A length of time: a whole number and a unit, such as `500 ms`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Duration {
-    /// The length in nanoseconds, above zero.
-    pub nanos: u64,
-    /// The number and unit.
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

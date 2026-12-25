@@ -893,7 +893,7 @@ mod tests {
         // Unsaved: the disk's spec has no problem, the editor's has two,
         // one after a character that takes two UTF-16 units.
         let broken = "import doors\n// 😀\nreq A { when Bang the Door shall open-up }\n\
-                      req A { the Door shall open-up every 1 s }\n";
+                      req A { the Door shall not open-up }\n";
         client.open(&spec, broken);
         let published = client.published(&spec);
         assert_eq!(published.version, Some(1));
@@ -1073,7 +1073,7 @@ mod tests {
         let dir = tree("lsp-moves", &[("lone.spec.entail", "")]);
         let lone = uri_of(&dir.join("lone.spec.entail")).unwrap();
         let mut client = Client::start(true, false);
-        client.open(&lone, "req A { the Ghost shall go every 1 s }\n");
+        client.open(&lone, "req A { the Ghost shall not go }\n");
         assert_eq!(client.diagnostics(&lone)[0].2, "`Ghost` is not defined");
         std::fs::write(dir.join("entail.toml"), TOML).unwrap();
         std::fs::create_dir(dir.join("specs")).unwrap();
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn a_module_two_projects_share_is_reported_by_its_own_home() {
         let toml = format!("{TOML}[paths]\nontology = [\"../shared\"]\n");
-        let spec = "import m\nreq A { the T shall go every 1 s }\n";
+        let spec = "import m\nreq A { the T shall not go }\n";
         let dir = tree(
             "lsp-shared",
             &[
@@ -1135,7 +1135,7 @@ mod tests {
         let (dir, _, _) = project("lsp-unsaved-new");
         let new = uri_of(&dir.join("specs/new.spec.entail")).unwrap();
         let mut client = Client::start(true, false);
-        client.open(&new, "req Z { the Ghost shall go every 1 s }\n");
+        client.open(&new, "req Z { the Ghost shall not go }\n");
         let unsaved = "entail checks only files on disk; save this file to check it";
         let notice = &client.published(&new).diagnostics;
         let zero = json!({"line": 0, "character": 0});
@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn a_file_in_no_project_is_cleared_when_it_closes() {
         // On disk too, so a check after closing would find the problem.
-        let text = "req A { the Door shall open-up every 1 s }\n";
+        let text = "req A { the Door shall not open-up }\n";
         let dir = tree("lsp-alone", &[("a.spec.entail", text)]);
         let spec = uri_of(&dir.join("a.spec.entail")).unwrap();
         let mut client = Client::start(true, false);

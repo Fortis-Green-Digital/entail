@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 
 use entail_dsl::{
     Action, Class, Definition, Diagnostic, Related, Requirement, Response, StateGroup, Text,
-    TimingKind, Trigger,
+    Trigger,
 };
 
 use crate::Link;
@@ -406,10 +406,6 @@ impl<'a> Names<'a> {
         }
         let system = &requirement.system;
         let class = self.class(file, system, "the system must be a class", forest);
-        let timing = requirement.timing.as_ref().map(|t| &t.kind);
-        if let Some(TimingKind::Before(event) | TimingKind::Until(event)) = timing {
-            self.resolve(file, event, "event", "expected an event");
-        }
         let (action, object) = match &requirement.response {
             Response::Action { action, object } => (action, object),
             Response::State(value) => {
@@ -609,20 +605,9 @@ impl<'a> Names<'a> {
             response,
             value,
         } = *query;
-        if let Some(&(source, defined, group)) = scope.values.get(value.text.as_str()) {
+        if let Some(&(source, defined)) = scope.values.get(value.text.as_str()) {
             self.link(file, value, source, defined);
             self.imported(file, value, source, defined);
-            // A response is the system's to meet, and the environment sets
-            // an input group.
-            if group.input && response {
-                let message = format!(
-                    "`{}` is an input state, which the system cannot set",
-                    value.text
-                );
-                let label = "use it in a `while` condition, or remove `input` from its group";
-                let marked = vec![related(source, &group.name, "marked `input` here")];
-                self.found.push((file, at(value, message, label, marked)));
-            }
             return;
         }
         // The value may be in a module no import finds, which is flagged.
@@ -650,8 +635,7 @@ const UNSEEN: usize = usize::MAX;
 /// its source and where it is defined.
 struct Scope<'a> {
     groups: BTreeMap<&'a str, (usize, &'a Text)>,
-    /// Each value's group too, for whether it is an input.
-    values: BTreeMap<&'a str, (usize, &'a Text, &'a StateGroup)>,
+    values: BTreeMap<&'a str, (usize, &'a Text)>,
     /// Each name added, as whether it is a group's, and the name, so
     /// leaving a class can take its names out again.
     added: Vec<(bool, &'a str)>,
@@ -688,7 +672,7 @@ impl<'a> Scope<'a> {
                 if !own.insert(value.text.as_str()) {
                     continue;
                 }
-                let Some(&(at_source, first, _)) = self.values.get(value.text.as_str()) else {
+                let Some(&(at_source, first)) = self.values.get(value.text.as_str()) else {
                     continue;
                 };
                 let message = format!("`{}` is already a state of a superclass", value.text);
@@ -709,7 +693,7 @@ impl<'a> Scope<'a> {
             }
             for value in &group.values {
                 if !self.values.contains_key(value.text.as_str()) {
-                    self.values.insert(&value.text, (source, value, group));
+                    self.values.insert(&value.text, (source, value));
                     self.added.push((false, &value.text));
                 }
             }
@@ -1233,10 +1217,10 @@ mod tests {
 
     #[test]
     fn every_ears_pattern_with_good_terms_has_no_problems() {
-        let reqs = "req A { the Thermostat shall log Reading every 1 s }\n\
+        let reqs = "req A { the Thermostat shall not log Reading }\n\
                     req B { when Arrives the Probe shall log Fast \"note\" }\n\
                     req C { while the Probe is Hot and Probe is Heating and Probe is Faulted \
-                            the Device shall shut-down every 1 s }\n\
+                            the Device shall not shut-down }\n\
                     req D { if Arrives then the Thermostat shall shut-down }\n\
                     req E { where Display while Device is Healthy when Arrives \
                             the Thermostat shall log Reading }";
@@ -1248,7 +1232,7 @@ mod tests {
         let reqs = "req A { where Device while Mode is Idle when Display \
                             the Arrives shall Reading Error }\n\
                     req B { if Thermostat then the Ghost shall log Display }\n\
-                    req C { the Thermostat shall Nothing Error every 1 s }";
+                    req C { the Thermostat shall not Nothing Error }";
         assert_eq!(
             terms(reqs),
             [
@@ -1264,7 +1248,7 @@ mod tests {
             ]
         );
         // The action is wrong, so its object is only checked as a class.
-        let src = format!("{TERMS}req A {{ the Device shall Reading Error every 1 s }}");
+        let src = format!("{TERMS}req A {{ the Device shall not Reading Error }}");
         let diagnostics = checked(&src);
         assert_eq!(diagnostics[0].label, "expected an action");
         assert_eq!(&src[diagnostics[0].related[0].span.clone()], "Reading");
@@ -1277,23 +1261,18 @@ mod tests {
     }
 
     #[test]
-    fn a_state_response_is_its_systems_and_a_timing_names_an_event() {
-        let reqs = "req A { when Arrives the Probe shall be Faulted within 1 s }\n\
-                    req B { the Probe shall be Hot until Arrives }\n\
+    fn a_state_response_is_its_systems() {
+        let reqs = "req A { when Arrives the Probe shall be Faulted }\n\
+                    req B { the Probe shall be Hot }\n\
                     req C { the Device shall be Heating }\n\
-                    req D { when Arrives the Thermostat shall be Hot before Reading }\n\
-                    req E { the Thermostat shall log Reading before Ghost }\n\
+                    req D { when Arrives the Thermostat shall be Hot }\n\
                     req F { the Thermostat shall not be Idle }\n\
-                    req G { the Thermostat shall be Idle until Display }\n\
                     req H { the Arrives shall be Idle }";
         assert_eq!(
             terms(reqs),
             [
                 pair("`Heating` is not a state of `Device`", "Heating"),
                 pair("`Hot` is not a state of `Thermostat`", "Hot"),
-                pair("`Reading` is a class, not an event", "Reading"),
-                pair("`Ghost` is not defined", "Ghost"),
-                pair("`Display` is a feature, not an event", "Display"),
                 pair("`Arrives` is an event, not a class", "Arrives"),
             ]
         );
@@ -1311,29 +1290,6 @@ mod tests {
                     "expected a state of the system or of a class above it"
                 ),
                 line("", "Device", "the system is defined here"),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_system_cannot_be_made_to_hold_an_input_state() {
-        let src = "class Device\nclass Probe : Device\nevent E\n\
-                   input state Health of Device = Healthy | Faulted\n\
-                   state Mode of Probe = On | Off\n\
-                   req A { when E the Probe shall be Faulted within 1 s }\n\
-                   req B { the Device shall not be Healthy }\n\
-                   req C { while Probe is Faulted the Probe shall be Off }\n\
-                   req D { when E the Probe shall be On within 1 s }";
-        let input = "`Faulted` is an input state, which the system cannot set";
-        let label = "use it in a `while` condition, or remove `input` from its group";
-        let healthy = "`Healthy` is an input state, which the system cannot set";
-        assert_eq!(
-            shown(src, &checked(src)),
-            [
-                line(input, "Faulted", label),
-                line("", "Health", "marked `input` here"),
-                line(healthy, "Healthy", label),
-                line("", "Health", "marked `input` here"),
             ]
         );
     }
@@ -1366,8 +1322,8 @@ mod tests {
     #[test]
     fn an_object_is_given_exactly_when_the_action_takes_one() {
         let src = format!(
-            "{TERMS}req A {{ the Device shall shut-down Reading every 1 s }}\n\
-             req B {{ the Device shall log every 1 s }}"
+            "{TERMS}req A {{ the Device shall not shut-down Reading }}\n\
+             req B {{ the Device shall not log }}"
         );
         assert_eq!(
             shown(&src, &checked(&src)),
@@ -1401,8 +1357,8 @@ mod tests {
     fn an_object_is_the_class_the_action_takes_or_below_it() {
         // `Reading` itself and `Fast` below it are fine. `Error` is entered
         // just after `Fast`'s walk ends, and `Device` just before.
-        let reqs = "req A { the Device shall log Reading every 1 s }\nreq B { the Device shall log Fast every 1 s }\n\
-                    req C { the Device shall log Error every 1 s }\nreq D { the Device shall log Probe every 1 s }";
+        let reqs = "req A { the Device shall not log Reading }\nreq B { the Device shall not log Fast }\n\
+                    req C { the Device shall not log Error }\nreq D { the Device shall not log Probe }";
         let src = format!("{TERMS}{reqs}");
         let diagnostics = checked(&src);
         assert_eq!(
@@ -1427,7 +1383,7 @@ mod tests {
             src.find("Reading)").unwrap()
         );
         // A superclass of the class taken is not one.
-        let src = "class R\nclass S : R\naction go(S)\nreq A { the R shall go R every 1 s }";
+        let src = "class R\nclass S : R\naction go(S)\nreq A { the R shall not go R }";
         assert_eq!(
             checked(src)[0].message,
             "`R` is not the class `go` takes, or a subclass of it"
@@ -1439,8 +1395,8 @@ mod tests {
         // The cycle is flagged, and nothing about objects or states.
         let src = "class A : B\nclass B : A\nclass C : A\nclass R\nstate M of R = On\n\
                    action take-a(A)\naction take-r(R)\n\
-                   req X { the R shall take-a R every 1 s }\nreq Y { the R shall take-r C every 1 s }\n\
-                   req Z { while C is On the R shall take-r R every 1 s }";
+                   req X { the R shall not take-a R }\nreq Y { the R shall not take-r C }\n\
+                   req Z { while C is On the R shall not take-r R }";
         let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
         assert_eq!(messages, ["`A` is a subclass of itself"]);
     }
@@ -1449,7 +1405,7 @@ mod tests {
     fn a_state_is_its_subjects_or_a_superclasss() {
         let src = format!(
             "{TERMS}req A {{ while Device is Idle and Thermostat is Hot and Reading is Idle \
-             the Device shall shut-down every 1 s }}"
+             the Device shall not shut-down }}"
         );
         let diagnostics = checked(&src);
         let label = "expected a state of the subject or of a class above it";
@@ -1559,7 +1515,7 @@ mod tests {
         );
         for i in 0..n {
             src.push_str(&format!(
-                "req R{i} {{ while C is B the C shall go R every 1 s }}\nreq Q{i} {{ the R shall go every 1 s }}\n"
+                "req R{i} {{ while C is B the C shall not go R }}\nreq Q{i} {{ the R shall not go }}\n"
             ));
         }
         let diagnostics = checked(&src);
@@ -1597,8 +1553,8 @@ mod tests {
         // Each group is flagged once, and a `while` still finds its values.
         let src = "class Top\nstate Mode of Top = Idle\nclass Sub : Top\n\
                    state Mode of Sub = Fresh\nstate Lamp of Top = Lit\nstate Lamp of Top = Dim\n\
-                   action go\nreq A { while Sub is Fresh and Top is Dim the Sub shall go every 1 s }\n\
-                   req B { while Top is Fresh the Top shall go every 1 s }";
+                   action go\nreq A { while Sub is Fresh and Top is Dim the Sub shall not go }\n\
+                   req B { while Top is Fresh the Top shall not go }";
         let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
         assert_eq!(
             messages,
@@ -1657,7 +1613,8 @@ mod tests {
                 .all(|d| d.related[0].label == "defined here")
         );
         // A name that is a class as well as a value is the class.
-        let src = "class Idle\nclass T\nstate M of T = Idle\naction go\nreq A { the Idle shall go every 1 s }";
+        let src =
+            "class Idle\nclass T\nstate M of T = Idle\naction go\nreq A { the Idle shall not go }";
         assert_eq!(checked(src), []);
     }
 }

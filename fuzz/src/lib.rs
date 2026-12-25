@@ -5,7 +5,7 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Definition, Diagnostic, Response, Span, Spec, Text, TimingKind, Trigger};
+use entail_dsl::{Definition, Diagnostic, Response, Span, Spec, Text, Trigger};
 
 pub mod memory;
 
@@ -112,8 +112,8 @@ fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
 }
 
 /// Each of a requirement's terms is the source text at its span, its note
-/// is the text at its span without the quotes, and each, like its timing
-/// and durations, lies inside the requirement's span.
+/// is the text at its span without the quotes, and each lies inside the
+/// requirement's span.
 fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for r in &spec.requirements {
         let mut terms: Vec<&Text> = vec![&r.id, &r.system];
@@ -128,42 +128,12 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             }
             Response::State(value) => terms.push(value),
         }
-        // Spans with no text of their own to compare.
-        let mut spans: Vec<&Span> = r
-            .states
-            .iter()
-            .filter_map(|s| Some(&s.held.as_ref()?.span))
-            .collect();
-        if let Some(timing) = &r.timing {
-            spans.push(&timing.span);
-            match &timing.kind {
-                TimingKind::Before(event) | TimingKind::Until(event) => terms.push(event),
-                TimingKind::Within(d)
-                | TimingKind::After(d)
-                | TimingKind::For(d)
-                | TimingKind::Every(d) => spans.push(&d.span),
-                TimingKind::Between(lo, hi) => spans.extend([&lo.span, &hi.span]),
-                _ => {}
-            }
-        }
-        let mut texts: Vec<(&Span, Option<String>)> = terms
-            .iter()
-            .map(|t| (&t.span, Some(t.text.clone())))
-            .collect();
-        texts.extend(
-            r.note
-                .iter()
-                .map(|n| (&n.span, Some(format!("\"{}\"", n.text)))),
-        );
-        texts.extend(spans.into_iter().map(|span| (span, None)));
+        let mut texts: Vec<(&Span, String)> =
+            terms.iter().map(|t| (&t.span, t.text.clone())).collect();
+        texts.extend(r.note.iter().map(|n| (&n.span, format!("\"{}\"", n.text))));
         for (span, text) in texts {
             let inside = r.span.start <= span.start && span.end <= r.span.end;
-            let at = src.get(span.clone());
-            let matches = match &text {
-                Some(text) => at == Some(text.as_str()),
-                None => at.is_some(),
-            };
-            if !inside || !matches {
+            if !inside || src.get(span.clone()) != Some(text.as_str()) {
                 return Err(format!("this requirement does not match its source: {r:?}"));
             }
         }
@@ -199,8 +169,7 @@ fn recovery_reaches_the_sentinel(
 mod tests {
     use super::*;
     use entail_dsl::{
-        Action, Class, Duration, Import, Related, Requirement, StateCondition, StateGroup, Term,
-        Timing,
+        Action, Class, Import, Related, Requirement, StateCondition, StateGroup, Term,
     };
 
     fn diagnostic(span: Span) -> Diagnostic {
@@ -230,10 +199,6 @@ mod tests {
         }
     }
 
-    fn lasting(span: Span) -> Duration {
-        Duration { nanos: 1, span }
-    }
-
     /// The requirement in [`SRC`], with every kind of term.
     fn requirement() -> Requirement {
         let term = |word: &str| {
@@ -248,7 +213,6 @@ mod tests {
             states: vec![StateCondition {
                 subject: term("S"),
                 value: term("X"),
-                held: Some(lasting(term("2 s").span)),
             }],
             trigger: Some(Trigger::When(term("E"))),
             system: term("H"),
@@ -257,17 +221,12 @@ mod tests {
                 action: term("log"),
                 object: Some(term("R")),
             },
-            timing: Some(Timing {
-                kind: TimingKind::Before(term("Z")),
-                span: term("before Z").span,
-            }),
             note: Some(note),
             span: 0..SRC.len(),
         }
     }
 
-    const SRC: &str =
-        "req A-1 { where F while S is X for 2 s when E the H shall log R before Z \"on\" }";
+    const SRC: &str = "req A-1 { where F while S is X when E the H shall log R \"on\" }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -344,7 +303,6 @@ mod tests {
                 span: 16..27,
             }),
             Definition::State(StateGroup {
-                input: false,
                 name: text("S", 34..35),
                 owner: text("A", 39..40),
                 values: vec![text("X", 43..44), text("Y", 47..48)],
@@ -455,31 +413,6 @@ mod tests {
         let mut r = requirement();
         r.response = Response::State(text("log", 0..3));
         assert!(!matches(r), "state response span");
-        let mut r = requirement();
-        r.timing = Some(Timing {
-            kind: TimingKind::Until(text("Z", 0..1)),
-            span: r.timing.unwrap().span,
-        });
-        assert!(!matches(r), "timing event span");
-        let mut r = requirement();
-        r.timing.as_mut().unwrap().span.end = SRC.len() + 1;
-        assert!(!matches(r), "timing ends past the source");
-        let mut r = requirement();
-        let start = SRC.find("2 s").unwrap();
-        r.timing = Some(Timing {
-            kind: TimingKind::Within(lasting(start..SRC.len() + 2)),
-            span: start..start + 3,
-        });
-        assert!(!matches(r), "duration ends past the requirement");
-        let mut r = requirement();
-        r.timing = Some(Timing {
-            kind: TimingKind::Between(lasting(start..start + 3), lasting(0..SRC.len() + 2)),
-            span: start..start + 3,
-        });
-        assert!(!matches(r), "window ends past the requirement");
-        let mut r = requirement();
-        r.states[0].held = Some(lasting(0..SRC.len() + 2));
-        assert!(!matches(r), "held duration ends past the requirement");
         let mut r = requirement();
         shift(&mut r.features[0]);
         assert!(!matches(r), "feature span");

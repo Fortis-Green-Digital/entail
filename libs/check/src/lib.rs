@@ -234,7 +234,7 @@ fn check_sources(sources: &[Source], roles: bool) -> Checked {
     }
     for (file, found) in files.iter().zip(&mut diagnostics) {
         for requirement in file.requirements {
-            untimed(requirement, found);
+            untriggered(requirement, found);
         }
     }
     duplicate_ids(&specs, &mut diagnostics);
@@ -497,21 +497,21 @@ fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Di
     }
 }
 
-/// Flags an action that nothing says when to do: it has no trigger and no
-/// timing, and is not a `shall not`. A state holds always by default.
-fn untimed(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
+/// Flags an action that nothing says when to do: it has no trigger and is
+/// not a `shall not`. A state with no trigger holds at every moment.
+fn untriggered(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
     let Response::Action { action, .. } = &requirement.response else {
         return;
     };
-    if requirement.trigger.is_some() || requirement.timing.is_some() || requirement.negated {
+    if requirement.trigger.is_some() || requirement.negated {
         return;
     }
     found.push(Diagnostic {
         message: format!(
-            "`{}` needs a timing, because no `when` or `if` clause triggers it",
+            "`{}` needs a trigger, because an action happens in response to an event",
             action.text
         ),
-        label: "add a timing such as `every 10 s` or `within 1 s`".to_string(),
+        label: "add a `when` or `if` clause, such as `when Login`".to_string(),
         span: action.span.clone(),
         related: Vec::new(),
     });
@@ -582,10 +582,10 @@ mod tests {
             action turn-off
             action stay-on
             action stay-off
-            req A-1 { the Heater shall turn-on every 1 s }
-            req A-2 { the Heater shall turn-off every 1 s }
-            req A-1 { the Heater shall stay-on every 1 s }
-            req A-1 { the Heater shall stay-off every 1 s }
+            req A-1 { the Heater shall not turn-on }
+            req A-2 { the Heater shall not turn-off }
+            req A-1 { the Heater shall not stay-on }
+            req A-1 { the Heater shall not stay-off }
         "#;
         let diagnostics = check_source(src);
         let flagged: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
@@ -604,13 +604,13 @@ mod tests {
     }
 
     #[test]
-    fn an_action_needs_a_timing_unless_a_trigger_or_not_says_when() {
+    fn an_action_needs_a_trigger_unless_it_is_a_shall_not() {
         let src = "class T\nevent E\nstate M of T = On | Off\naction log\naction heat\n\
                    req A { the T shall log }\n\
                    req B { while T is On the T shall heat \"soon\" }\n\
                    req C { when E the T shall log }\n\
                    req D { if E then the T shall heat }\n\
-                   req F { the T shall log every 1 s }\n\
+                   req F { the T shall not log }\n\
                    req G { the T shall not heat }\n\
                    req H { while T is On the T shall be Off }";
         let diagnostics = check_source(src);
@@ -623,18 +623,18 @@ mod tests {
             [
                 (
                     "log",
-                    "`log` needs a timing, because no `when` or `if` clause triggers it"
+                    "`log` needs a trigger, because an action happens in response to an event"
                 ),
                 (
                     "heat",
-                    "`heat` needs a timing, because no `when` or `if` clause triggers it"
+                    "`heat` needs a trigger, because an action happens in response to an event"
                 ),
             ]
         );
         assert_eq!(diagnostics[0].span.start, src.find("log }").unwrap());
         assert_eq!(
             diagnostics[0].label,
-            "add a timing such as `every 10 s` or `within 1 s`"
+            "add a `when` or `if` clause, such as `when Login`"
         );
     }
 
@@ -686,8 +686,8 @@ mod tests {
             class Heater
             action turn-on
             action turn-off
-            req A-1 { the Heater shall turn-on every 1 s }
-            req A-1 { the Heater shall turn-off every 1 s }
+            req A-1 { the Heater shall not turn-on }
+            req A-1 { the Heater shall not turn-off }
             req A-2 { the Heater "broken" }
         "#;
         let messages: Vec<String> = check_source(src).into_iter().map(|d| d.message).collect();
@@ -712,11 +712,9 @@ mod tests {
     #[test]
     fn requirement_ids_are_unique_across_the_project() {
         let sources = [
-            spec("import h\nreq A-1 { the H shall x every 1 s }"),
-            spec(
-                "import h\nreq B-1 { the H shall x every 1 s }\nreq A-1 { the H shall y every 1 s }",
-            ),
-            spec("import h\nreq B-1 { the H shall z every 1 s }"),
+            spec("import h\nreq A-1 { the H shall not x }"),
+            spec("import h\nreq B-1 { the H shall not x }\nreq A-1 { the H shall not y }"),
+            spec("import h\nreq B-1 { the H shall not z }"),
             ontology("h", "class H\naction x\naction y\naction z"),
         ];
         let found = check_project(&sources).diagnostics;
@@ -734,7 +732,7 @@ mod tests {
         let sources = [
             ontology("devices", ""),
             spec(
-                "import devices\nimport hvac.sensors\nimport thermostat\nreq A { the H shall x every 1 s }",
+                "import devices\nimport hvac.sensors\nimport thermostat\nreq A { the H shall not x }",
             ),
             // A spec cannot be imported, whatever module it is given.
             Source {
@@ -1013,7 +1011,7 @@ mod tests {
 
     #[test]
     fn a_requirement_in_an_ontology_file_is_flagged_at_its_req() {
-        let text = "import b\nreq A { the H shall x every 1 s }";
+        let text = "import b\nreq A { the H shall not x }";
         let sources = [
             ontology("a", text),
             ontology("b", "class H\naction x"),
@@ -1040,7 +1038,7 @@ mod tests {
     #[test]
     fn a_definition_in_a_spec_file_is_flagged_at_its_keyword_and_nothing_else() {
         let text = "class A : Missing\naction go(Missing)\nstate Mode of Missing = On\n\
-                    event E\nfeature F\nreq R { the A shall go A every 1 s }";
+                    event E\nfeature F\nreq R { the A shall not go A }";
         let sources = [spec(text)];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
@@ -1084,7 +1082,7 @@ mod tests {
                 "thermostat",
                 "import devices\nclass Thermostat : Device\nclass E\naction log(Device)",
             ),
-            spec("import thermostat\nreq R { the Thermostat shall log Device every 1 s }"),
+            spec("import thermostat\nreq R { the Thermostat shall not log Device }"),
         ];
         let found = check_project(&sources).diagnostics;
         // The cycle runs through both modules and is reported once, in the
@@ -1134,7 +1132,7 @@ mod tests {
             spec(
                 "import thermostat\n\
                  req C { while Thermostat is Idle when Fault the Device shall log }\n\
-                 req D { the Device shall log every 1 s }",
+                 req D { the Device shall not log }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1175,8 +1173,8 @@ mod tests {
         let sources = [
             ontology("a", "class A\naction go"),
             ontology("b", "class B"),
-            spec("req X { the A shall go every 1 s }\nreq Y { the B shall go every 1 s }"),
-            spec("req X2 { the B shall go every 1 s }"),
+            spec("req X { the A shall not go }\nreq Y { the B shall not go }"),
+            spec("req X2 { the B shall not go }"),
             // Unnamed, as a file outside the ontology roots is.
             Source {
                 module: None,
@@ -1184,7 +1182,7 @@ mod tests {
                 role: Role::Ontology,
                 reported: true,
             },
-            spec("import a\nreq Z { the C shall go every 1 s }"),
+            spec("import a\nreq Z { the C shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
@@ -1233,7 +1231,7 @@ mod tests {
         let n = 2000;
         let module = "m".repeat(n);
         let text: String = (0..n)
-            .map(|i| format!("req R{i} {{ the X shall go every 1 s }}\n"))
+            .map(|i| format!("req R{i} {{ the X shall not go }}\n"))
             .collect();
         let sources = [ontology(&module, "class X\naction go"), spec(&text)];
         let found = check_project(&sources).diagnostics;
@@ -1245,7 +1243,7 @@ mod tests {
         let sources = [
             ontology("m", "class A\naction go"),
             ontology("m", "class B"),
-            spec("import m\nreq R { the B shall go every 1 s }"),
+            spec("import m\nreq R { the B shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, ""), (2, "B")]);
@@ -1262,11 +1260,11 @@ mod tests {
             ontology("m", "class T\nstate S of T = On\naction go"),
             spec(
                 "import m\nimport modes\n\
-                 req A { while T is Heating the T shall go every 1 s }\n\
-                 req B { while T is On and Ghost is On the T shall go every 1 s }",
+                 req A { while T is Heating the T shall not go }\n\
+                 req B { while T is On and Ghost is On the T shall not go }",
             ),
             // With every import found, the same value is flagged.
-            spec("import m\nreq C { while T is Heating the T shall go every 1 s }"),
+            spec("import m\nreq C { while T is Heating the T shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, "modes"), (2, "Heating")]);
@@ -1279,7 +1277,7 @@ mod tests {
             ontology("m", "class T\nstate S of T = Idle\naction go"),
             ontology("n", "import m\nclass X : T"),
             spec(
-                "import n\nreq A { while X is Idle the X shall go every 1 s }\nreq B { the X shall go every 1 s }",
+                "import n\nreq A { while X is Idle the X shall not go }\nreq B { the X shall not go }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1298,7 +1296,7 @@ mod tests {
             sources[0],
             sources[1],
             spec(
-                "import n\nreq B { the X shall go every 1 s }\nreq A { while X is Idle the X shall go every 1 s }",
+                "import n\nreq B { the X shall not go }\nreq A { while X is Idle the X shall not go }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1337,8 +1335,8 @@ mod tests {
         let gates = "import shapes\nclass Gate : Door";
         let extra = "event Thud";
         let reqs = "import shapes\nimport gates\n\
-                    req A { where Bell while Valve is Idle when Knock the Gate shall open-up Gate within 1 s }\n\
-                    req B { when Bell the Door shall be Idle until Knock }\n\
+                    req A { where Bell while Valve is Idle when Knock the Gate shall open-up Gate }\n\
+                    req B { when Bell the Door shall be Idle }\n\
                     req C { if Open then the Door shall ring }\n\
                     req D { when Thud the Door shall ring }";
         let sources = [
@@ -1365,7 +1363,6 @@ mod tests {
                 ("Bell", 0, at("Bell", 0)),
                 ("Door", 0, at("Door", 0)),
                 ("Idle", 0, at("Idle", 0)),
-                ("Knock", 0, at("Knock", 0)),
                 // So does a state value where an event belongs.
                 ("Open", 0, at("Open", 0)),
                 ("Door", 0, at("Door", 0)),

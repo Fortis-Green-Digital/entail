@@ -1,229 +1,224 @@
-//! Conflicts: environments in which the system cannot meet every
-//! requirement at once.
+//! Conflicts: steps the system cannot answer, and invariants no state can
+//! meet.
 //!
-//! Asking whether one run meets every requirement misses nearly every
-//! conflict, because the solver can simply leave out the events a
-//! requirement reacts to. The question is instead whether some
-//! environment, the events and input states, leaves the system no way to
-//! meet them all. [`conflict`] asks it in one query: whether there is an
-//! environment such that, for every system behaviour, its actions and
-//! other states, some requirement breaks. The system's facts are bound by
-//! `forall`, so the solver decides the whole question, and a second, plain
-//! query under the environment it names confirms that no behaviour
-//! answers it. The system sees the whole environment in advance, which is
-//! weaker than FRET's realizability check, so a conflict reported here is
-//! one no system could avoid, while some conflicts a reactive system would
-//! meet go unreported.
+//! Every requirement reads one step, so a spec can be met in runs of any
+//! length exactly when some state meets every invariant, which
+//! [`contradiction`] asks, and every step from such a state can be
+//! answered, which [`conflict`] asks once per event. A step from a state
+//! that meets the invariants is answered when some post-state and actions
+//! meet every requirement, keep one value of each group, and keep the
+//! value of each group no requirement that applies sets. That post-state
+//! meets the invariants too, so by induction a system that answers every
+//! step meets the spec forever. Any state that meets the invariants can
+//! start a run, so every conflict reported is real: no system can avoid
+//! it.
 //!
-//! Finding a conflict takes one environment, and solvers find one fast.
-//! Proving there is none means a behaviour for every environment, and
-//! where the system must react to each event, as `log Reading within 1 s`
-//! after every reading, the solver often cannot, and answers unknown.
+//! [`conflict`] asks one query for each event: whether some pre-state that
+//! meets the invariants leaves every behaviour of the system breaking some
+//! requirement. The system's facts are bound by `forall`, so the solver
+//! decides the whole question, and a plain query pinned to the pre-state
+//! it names confirms that no behaviour answers it. Shrinking pins the same
+//! step and drops one requirement at a time, so each of its queries has
+//! no `forall`.
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::eval::{Trace, Verdict, evaluate};
-use crate::formal::{Fact, Formal};
+use crate::eval::{Trace, Verdict, evaluate, holds_before, mixed, moved};
+use crate::formal::{Fact, Formal, POST, PRE, events};
 use crate::groups::Group;
 use crate::smt::{Bound, Encoding, Pin, Side, Term};
 use crate::solve::{Answer, Solver};
 
-/// What a conflict check found.
+/// What a conflict check of one event found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Conflict {
-    /// Within the bound, every environment that keeps the quiet-tick
-    /// assumption and one value of each input group leaves the system a
-    /// way to meet every requirement. A longer trace might not, and this
-    /// rests on the solver's word alone.
+    /// Every pre-state that meets the invariants leaves the system a way
+    /// to answer the event. This rests on the solver's word alone.
     None,
-    /// Under `witness`, the environment's events and input states, no
-    /// system behaviour meets the requirements at `requirements`, their
+    /// In `witness`, a pre-state that meets the invariants and the event,
+    /// no behaviour meets the requirements at `requirements`, their
     /// indices in the order given. Leaving out any one of them would let
-    /// the system meet the rest under every environment, except those at
-    /// `undecided`, a subset of `requirements` whose check could not
-    /// decide. That no behaviour exists rests on the solver's word;
-    /// `witness` is checked to keep the quiet-tick assumption and the
-    /// input groups, and holds only the events the conflict needs: without
-    /// any one of them, a behaviour answers it, or the solver could not
-    /// say.
+    /// the system answer that step, except those at `undecided`, a subset
+    /// of `requirements` whose check could not decide. `framed` lists the
+    /// indices of the groups that keeping their value, because no
+    /// requirement that applies sets them, makes the step unanswerable:
+    /// freed, the system could answer. That no behaviour exists rests on
+    /// the solver's word; `witness` is checked to keep one value of each
+    /// group, meet the invariants, and hold only the event.
     Found {
         requirements: Vec<usize>,
         undecided: Vec<usize>,
+        framed: Vec<usize>,
         witness: Trace,
     },
     /// The solver could not decide.
     Unknown,
-    /// The solver's models disagree: an environment it says defeats every
-    /// behaviour, which [`evaluate`] shows breaks the quiet-tick
-    /// assumption or an input group, or which a behaviour it then finds
-    /// answers, so the solver, its adapter, or the encoding has a bug.
+    /// The solver's models disagree: a pre-state it says defeats every
+    /// behaviour, which [`evaluate`] shows breaks an invariant, a group,
+    /// or the event, or which a behaviour it then finds answers, so the
+    /// solver, its adapter, or the encoding has a bug.
     Mismatch { trace: Trace },
 }
 
-/// Checks `formals` for a conflict in a product with `features`, over
-/// runs `ticks` ticks long, in which each of `groups` holds exactly one
-/// value at every tick. Events and the states of input groups are the
-/// environment's; actions and every other state are the system's. On a
+/// Checks whether some pre-state that meets the invariants of `formals`
+/// leaves the system no answer to `event`, in a product with `features`,
+/// in which each of `groups` holds exactly one value at each tick. On a
 /// conflict it drops each requirement in turn, keeping it only if the
-/// conflict goes away without it, or if that check cannot decide, when it
-/// is reported as undecided. It then drops each event of the witness in
-/// turn while no behaviour answers what is left.
+/// system could then answer the same step, or if that check cannot
+/// decide, when it is reported as undecided. The frame always comes from
+/// every one of `formals`, since it is the spec's, not one requirement's.
 pub fn conflict<S: Solver>(
     formals: &[Formal],
     groups: &[Group],
     features: &BTreeSet<String>,
-    ticks: usize,
+    event: &str,
     solver: &mut S,
 ) -> Result<Conflict, S::Error> {
-    let inputs: Vec<Group> = groups.iter().filter(|g| g.input).cloned().collect();
     let check = Check {
+        formals,
         groups,
-        values: inputs
-            .iter()
-            .flat_map(|g| g.values.iter().map(|v| (g.subject.clone(), v.clone())))
-            .collect(),
-        inputs,
         features,
-        ticks,
     };
-    let mut kept: Vec<usize> = (0..formals.len()).collect();
-    let mut witness = match check.defeat(formals, &kept, solver)? {
-        Conflict::Found { witness, .. } => witness,
-        other => return Ok(other),
+    let mut env = Encoding::step();
+    env.fix_features(features);
+    let mut asserts = Vec::from([env.exclusive_at(groups, PRE)]);
+    asserts.extend(formals.iter().map(|f| env.holds_before(f)));
+    // The step's one event is `event`.
+    asserts.push(env.event(event));
+    for other in events(formals).iter().filter(|e| *e != event) {
+        let fired = env.event(other);
+        asserts.push(env.not(fired));
+    }
+    // For every behaviour, some requirement breaks.
+    let met = check.met(&mut env, formals, groups);
+    asserts.push(env.not(met));
+    env.bind(Some(Bound { side: Side::System }));
+    let script = env.smt_lib(&asserts);
+    let mut witness = match solver.check(&script, &env.constants())? {
+        Answer::Sat(values) => env.trace(&values),
+        Answer::Unsat => return Ok(Conflict::None),
+        Answer::Unknown => return Ok(Conflict::Unknown),
     };
+    witness.features = features.clone();
+    let events: Vec<&Fact> = witness.ticks[POST].iter().collect();
+    let valid = mixed(groups, &witness, PRE).is_none()
+        && formals.iter().all(|f| holds_before(f, &witness))
+        && events == [&Fact::Event(String::from(event))];
+    if !valid {
+        return Ok(Conflict::Mismatch { trace: witness });
+    }
+    let everyone: Vec<usize> = (0..formals.len()).collect();
+    match check.respond(&everyone, &witness, None, solver)? {
+        Reply::None => {}
+        Reply::Unknown => return Ok(Conflict::Unknown),
+        // A behaviour that answers the step the first query said none
+        // could.
+        Reply::Behaviour(run) => return Ok(Conflict::Mismatch { trace: run }),
+    }
+    // A requirement that holds in every behaviour from the witness, such
+    // as one another event triggers, never takes part, and a group whose
+    // frame holds in every one, because a requirement that applies sets
+    // it, never blocks the step; neither needs a query.
+    let mut sys = check.pinned(&witness);
+    let mut kept = everyone;
     let mut undecided = Vec::new();
-    for dropped in 0..formals.len() {
+    for (dropped, formal) in formals.iter().enumerate() {
         let rest: Vec<usize> = kept.iter().copied().filter(|&i| i != dropped).collect();
-        match check.defeat(formals, &rest, solver)? {
-            Conflict::Found {
-                witness: smaller, ..
-            } => {
-                kept = rest;
-                witness = smaller;
-            }
-            Conflict::Mismatch { trace } => return Ok(Conflict::Mismatch { trace }),
-            Conflict::Unknown => undecided.push(dropped),
-            Conflict::None => {}
+        if sys.holds(formal).is_true() {
+            kept = rest;
+            continue;
+        }
+        match check.respond(&rest, &witness, None, solver)? {
+            Reply::None => kept = rest,
+            Reply::Unknown => undecided.push(dropped),
+            Reply::Behaviour(_) => {}
         }
     }
-    let chosen: Vec<&Formal> = kept.iter().map(|&i| &formals[i]).collect();
-    let events: Vec<(Fact, usize)> = facts(&witness)
-        .into_iter()
-        .filter(|(fact, _)| matches!(fact, Fact::Event(_)))
-        .collect();
-    for (event, t) in events {
-        let mut fewer = witness.clone();
-        fewer.ticks[t].remove(&event);
-        if check.respond(&chosen, &fewer, solver)? == Reply::None {
-            witness = fewer;
+    let mut framed = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        if sys.frame(formals, core::slice::from_ref(group)).is_true() {
+            continue;
+        }
+        if let Reply::Behaviour(_) = check.respond(&kept, &witness, Some(g), solver)? {
+            framed.push(g);
         }
     }
     Ok(Conflict::Found {
         requirements: kept,
         undecided,
+        framed,
         witness,
     })
 }
 
-/// What the system can do under one environment.
+/// What the system can do in one step.
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
     /// No behaviour meets every requirement.
     None,
     /// The solver could not decide.
     Unknown,
-    /// This run, the environment's facts with a behaviour's, meets them.
+    /// This step, the environment's facts with a behaviour's, meets them.
     Behaviour(Trace),
 }
 
 /// What every query of one conflict check shares.
 struct Check<'a> {
+    formals: &'a [Formal],
     groups: &'a [Group],
-    /// The input groups, which the environment sets.
-    inputs: Vec<Group>,
-    /// Their values, as `(subject, value)`.
-    values: BTreeSet<(String, String)>,
     features: &'a BTreeSet<String>,
-    ticks: usize,
 }
 
 impl Check<'_> {
-    /// Looks for an environment that defeats every system behaviour under
-    /// the requirements at `chosen`. A conflict comes back with `chosen` as
-    /// its requirements.
-    fn defeat<S: Solver>(
-        &self,
-        formals: &[Formal],
-        chosen: &[usize],
-        solver: &mut S,
-    ) -> Result<Conflict, S::Error> {
-        let requirements = chosen.to_vec();
-        let chosen: Vec<&Formal> = chosen.iter().map(|&i| &formals[i]).collect();
-        let mut env = Encoding::over(self.ticks);
-        env.fix_features(self.features);
-        let mut asserts: Vec<Term> = chosen.iter().map(|f| env.quiet(f)).collect();
-        asserts.push(env.exclusive(&self.inputs));
-        // For every behaviour that keeps one value of each group, some
-        // requirement breaks.
-        let mut met: Vec<Term> = chosen.iter().map(|f| env.holds(f)).collect();
-        met.push(env.exclusive(self.groups));
-        let met = env.all(&met);
-        asserts.push(env.not(met));
-        env.bind(Some(Bound {
-            side: Side::System,
-            inputs: self.values.clone(),
-        }));
-        let script = env.smt_lib(&asserts);
-        let mut witness = match solver.check(&script, &env.constants())? {
-            Answer::Sat(values) => env.trace(&values),
-            Answer::Unsat => return Ok(Conflict::None),
-            Answer::Unknown => return Ok(Conflict::Unknown),
-        };
-        witness.features = self.features.clone();
-        // The evaluator checks the environment's own assumptions before it
-        // judges anything else.
-        let broken = chosen.iter().any(|f| {
-            let verdict = evaluate(f, &self.inputs, &witness);
-            matches!(verdict, Verdict::Burst { .. } | Verdict::NotOneValue { .. })
-        });
-        if broken {
-            return Ok(Conflict::Mismatch { trace: witness });
-        }
-        match self.respond(&chosen, &witness, solver)? {
-            Reply::None => Ok(Conflict::Found {
-                requirements,
-                undecided: Vec::new(),
-                witness,
-            }),
-            Reply::Unknown => Ok(Conflict::Unknown),
-            // A behaviour that answers the environment the first query
-            // said none could.
-            Reply::Behaviour(run) => Ok(Conflict::Mismatch { trace: run }),
-        }
+    /// That the step meets every one of `chosen`, keeps one value of each
+    /// group in the post-state, and keeps the frame of `framed`, from
+    /// every requirement of the check.
+    fn met(&self, encoding: &mut Encoding, chosen: &[Formal], framed: &[Group]) -> Term {
+        let mut met: Vec<Term> = chosen.iter().map(|f| encoding.holds(f)).collect();
+        met.push(encoding.exclusive_at(self.groups, POST));
+        met.push(encoding.frame(self.formals, framed));
+        encoding.all(&met)
     }
 
-    /// Whether some behaviour meets every one of `chosen` under `witness`,
-    /// an environment that keeps the quiet-tick assumption.
-    fn respond<S: Solver>(
-        &self,
-        chosen: &[&Formal],
-        witness: &Trace,
-        solver: &mut S,
-    ) -> Result<Reply, S::Error> {
-        let mut sys = Encoding::over(self.ticks);
+    /// An encoding of the product with the environment's facts, the
+    /// pre-state and the event, pinned to `witness`'s.
+    fn pinned(&self, witness: &Trace) -> Encoding {
+        let mut sys = Encoding::step();
         sys.fix_features(self.features);
+        let ticks = witness.ticks.iter().enumerate();
+        let truths = ticks
+            .flat_map(|(t, facts)| facts.iter().map(move |fact| (fact.clone(), t)))
+            .collect();
         sys.pin(Some(Pin {
             side: Side::Environment,
-            inputs: self.values.clone(),
-            truths: facts(witness),
+            truths,
         }));
-        // The events are pinned to the witness, which keeps the quiet-tick
-        // assumption, so `quiet` would add nothing here.
-        let mut asserts: Vec<Term> = chosen.iter().map(|f| sys.holds(f)).collect();
-        asserts.push(sys.exclusive(self.groups));
-        let script = sys.smt_lib(&asserts);
+        sys
+    }
+
+    /// Whether some behaviour meets every requirement at `chosen` in
+    /// `witness`, a pre-state and an event, with every group's frame but
+    /// that of the group at `free`, if any.
+    fn respond<S: Solver>(
+        &self,
+        chosen: &[usize],
+        witness: &Trace,
+        free: Option<usize>,
+        solver: &mut S,
+    ) -> Result<Reply, S::Error> {
+        let mut sys = self.pinned(witness);
+        let chosen: Vec<Formal> = chosen.iter().map(|&i| self.formals[i].clone()).collect();
+        let framed: Vec<Group> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|&(g, _)| Some(g) != free)
+            .map(|(_, group)| group.clone())
+            .collect();
+        let met = self.met(&mut sys, &chosen, &framed);
+        let script = sys.smt_lib(&[met]);
         Ok(match solver.check(&script, &sys.constants())? {
             Answer::Unsat => Reply::None,
             Answer::Unknown => Reply::Unknown,
@@ -239,326 +234,566 @@ impl Check<'_> {
     }
 }
 
-/// Each fact of `trace` with a tick it is true at.
-fn facts(trace: &Trace) -> BTreeSet<(Fact, usize)> {
-    let ticks = trace.ticks.iter().enumerate();
-    ticks
-        .flat_map(|(t, facts)| facts.iter().map(move |fact| (fact.clone(), t)))
-        .collect()
+/// What a check that the invariants can hold found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Contradiction {
+    /// This step, with no event, meets every requirement: its state meets
+    /// every invariant.
+    None { trace: Trace },
+    /// No state meets the requirements at `requirements`, their indices in
+    /// the order given, so no run can start. Leaving out any one of them
+    /// would let one, except those at `undecided`, whose check could not
+    /// decide. This rests on the solver's word alone.
+    Found {
+        requirements: Vec<usize>,
+        undecided: Vec<usize>,
+    },
+    /// The solver could not decide.
+    Unknown,
+    /// The solver's model is a step that [`evaluate`] or [`moved`] rejects,
+    /// so the solver, its adapter, or the encoding has a bug.
+    Mismatch { trace: Trace },
+}
+
+/// Checks whether some state meets every invariant of `formals` in a
+/// product with `features`, in which each of `groups` holds exactly one
+/// value. It asks for a step that no event starts, which leaves every
+/// state as it was, so only the invariants constrain it. With none, it
+/// drops each requirement in turn as [`conflict`] does.
+pub fn contradiction<S: Solver>(
+    formals: &[Formal],
+    groups: &[Group],
+    features: &BTreeSet<String>,
+    solver: &mut S,
+) -> Result<Contradiction, S::Error> {
+    let everyone: Vec<usize> = (0..formals.len()).collect();
+    match still(formals, &everyone, groups, features, solver)? {
+        Still::Unknown => return Ok(Contradiction::Unknown),
+        Still::Step(trace) => {
+            let held = formals
+                .iter()
+                .all(|f| evaluate(f, groups, &trace) == Verdict::Holds);
+            let kept = moved(formals, groups, &trace).is_none();
+            return Ok(if held && kept {
+                Contradiction::None { trace }
+            } else {
+                Contradiction::Mismatch { trace }
+            });
+        }
+        Still::None => {}
+    }
+    // A step with no event meets every requirement but an invariant
+    // whatever its state, by doing nothing, so only invariants need a
+    // query.
+    let mut kept = everyone;
+    let mut undecided = Vec::new();
+    for dropped in 0..formals.len() {
+        let rest: Vec<usize> = kept.iter().copied().filter(|&i| i != dropped).collect();
+        if !formals[dropped].invariant() {
+            kept = rest;
+            continue;
+        }
+        match still(formals, &rest, groups, features, solver)? {
+            Still::None => kept = rest,
+            Still::Unknown => undecided.push(dropped),
+            Still::Step(_) => {}
+        }
+    }
+    Ok(Contradiction::Found {
+        requirements: kept,
+        undecided,
+    })
+}
+
+/// Whether a step with no event can meet requirements.
+enum Still {
+    None,
+    Unknown,
+    Step(Trace),
+}
+
+/// Whether a step that none of the events of `formals` starts can meet
+/// every requirement at `chosen`, with one value of each of `groups` and
+/// the frame of every one of `formals`.
+fn still<S: Solver>(
+    formals: &[Formal],
+    chosen: &[usize],
+    groups: &[Group],
+    features: &BTreeSet<String>,
+    solver: &mut S,
+) -> Result<Still, S::Error> {
+    let mut encoding = Encoding::step();
+    encoding.fix_features(features);
+    let mut asserts = Vec::from([encoding.exclusive(groups), encoding.frame(formals, groups)]);
+    for event in events(formals) {
+        let fired = encoding.event(&event);
+        asserts.push(encoding.not(fired));
+    }
+    asserts.extend(chosen.iter().map(|&i| encoding.holds(&formals[i])));
+    let script = encoding.smt_lib(&asserts);
+    Ok(match solver.check(&script, &encoding.constants())? {
+        Answer::Sat(values) => {
+            let mut trace = encoding.trace(&values);
+            trace.features = features.clone();
+            Still::Step(trace)
+        }
+        Answer::Unsat => Still::None,
+        Answer::Unknown => Still::Unknown,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formal::{Mode, Timing};
+    use crate::smt::tests::{event, groups, judged, pool, state, universe, x};
     use crate::solve::tests::{Brute, Fixed, Named};
     use alloc::string::ToString;
+    use alloc::vec;
 
-    fn action(name: &str) -> Fact {
-        Fact::Action {
-            system: "T".to_string(),
-            action: name.to_string(),
-            object: None,
-        }
+    /// Whether, by the evaluator alone, some step of `universe` that
+    /// shares `witness`'s pre-state and event meets every one of `chosen`,
+    /// keeps one value of each group, and keeps the frame of `formals` on
+    /// every group but `free`.
+    fn answered(
+        steps: &[Trace],
+        formals: &[Formal],
+        chosen: &[&Formal],
+        witness: &Trace,
+        free: Option<usize>,
+    ) -> bool {
+        let groups = groups();
+        let framed: Vec<Group> = groups
+            .iter()
+            .enumerate()
+            .filter(|&(g, _)| Some(g) != free)
+            .map(|(_, group)| group.clone())
+            .collect();
+        let event = |trace: &Trace| -> BTreeSet<Fact> {
+            let events = trace.ticks[POST]
+                .iter()
+                .filter(|f| matches!(f, Fact::Event(_)));
+            events.cloned().collect()
+        };
+        steps.iter().any(|trace| {
+            trace.features == witness.features
+                && trace.ticks[PRE] == witness.ticks[PRE]
+                && event(trace) == event(witness)
+                && chosen
+                    .iter()
+                    .all(|f| evaluate(f, &groups, trace) == Verdict::Holds)
+                && moved(formals, &framed, trace).is_none()
+        })
     }
 
-    fn on() -> Fact {
-        Fact::State {
-            subject: "T".to_string(),
-            value: "On".to_string(),
-        }
+    /// Each pre-state and event of `universe`, with no post-state, that
+    /// meets the invariants of `formals` and that no behaviour in `steps`
+    /// answers, by the evaluator alone.
+    fn defeats(
+        universe: &[Trace],
+        steps: &[Trace],
+        formals: &[Formal],
+        event_name: &str,
+        features: &BTreeSet<String>,
+    ) -> Vec<Trace> {
+        let groups = groups();
+        let all: Vec<&Formal> = formals.iter().collect();
+        let fact = event(event_name);
+        universe
+            .iter()
+            .filter(|trace| {
+                trace.features == *features
+                    && trace.ticks[POST] == BTreeSet::from([fact.clone()])
+                    && mixed(&groups, trace, PRE).is_none()
+                    && formals.iter().all(|f| holds_before(f, trace))
+                    && !answered(steps, formals, &all, trace, None)
+            })
+            .cloned()
+            .collect()
     }
 
-    fn formal(trigger: Option<&str>, timing: Timing, response: Fact) -> Formal {
+    #[test]
+    fn finds_a_conflict_exactly_when_one_exists_and_shrinks_it() {
+        let groups = groups();
+        let pool = pool();
+        // Built once, with the steps the evaluator judges.
+        let universe = universe();
+        let steps: Vec<Trace> = universe
+            .iter()
+            .filter(|t| judged(&groups, t))
+            .cloned()
+            .collect();
+        let mut found = 0;
+        for (i, a) in pool.iter().enumerate().step_by(3) {
+            for b in pool[i..].iter().step_by(7) {
+                let formals = [a.clone(), b.clone()];
+                for features in [BTreeSet::new(), BTreeSet::from(["D".to_string()])] {
+                    let mut brute = Brute {
+                        downward: found % 2 == 0,
+                    };
+                    let result = conflict(&formals, &groups, &features, "E", &mut brute).unwrap();
+                    let defeated = defeats(&universe, &steps, &formals, "E", &features);
+                    let Conflict::Found {
+                        requirements,
+                        undecided,
+                        framed,
+                        witness,
+                    } = result
+                    else {
+                        assert_eq!(result, Conflict::None, "{formals:?}");
+                        assert!(defeated.is_empty(), "{formals:?} {defeated:?}");
+                        continue;
+                    };
+                    found += 1;
+                    assert!(defeated.contains(&witness), "{formals:?} {witness:?}");
+                    assert!(undecided.is_empty());
+                    // The set alone cannot be answered, and without any
+                    // one of it, it can.
+                    let chosen: Vec<&Formal> = requirements.iter().map(|&i| &formals[i]).collect();
+                    assert!(!answered(&steps, &formals, &chosen, &witness, None));
+                    for k in 0..chosen.len() {
+                        let mut rest = chosen.clone();
+                        rest.remove(k);
+                        assert!(
+                            answered(&steps, &formals, &rest, &witness, None),
+                            "{formals:?}"
+                        );
+                    }
+                    // Each group named as framed answers the step once freed.
+                    for g in 0..groups.len() {
+                        let freed = answered(&steps, &formals, &chosen, &witness, Some(g));
+                        assert_eq!(framed.contains(&g), freed, "{formals:?}");
+                    }
+                }
+            }
+        }
+        assert!(found > 20, "{found}");
+    }
+
+    fn s(text: &str) -> String {
+        text.to_string()
+    }
+
+    fn formal(trigger: Option<&str>, scope: &[Fact], negated: bool, response: Fact) -> Formal {
         Formal {
             features: Vec::new(),
-            scope: Vec::new(),
-            trigger: trigger.map(str::to_string),
-            timing,
+            scope: scope.to_vec(),
+            trigger: trigger.map(s),
+            negated,
             response,
         }
     }
 
-    fn mode(input: bool) -> Group {
-        Group {
-            subject: "T".to_string(),
-            name: "Mode".to_string(),
-            values: Vec::from(["On".to_string(), "Off".to_string()]),
-            input,
+    #[test]
+    fn a_change_nobody_wrote_down_is_named() {
+        // While Off, on E, be Hot; an invariant: while Hot, be On. Mode
+        // keeps Off, because no requirement on E sets it.
+        let groups = groups();
+        let heat = formal(Some("E"), &[state("Off")], false, state("Hot"));
+        let rule = formal(None, &[state("Hot")], false, state("On"));
+        let formals = [heat.clone(), rule.clone()];
+        let found = conflict(
+            &formals,
+            &groups,
+            &BTreeSet::new(),
+            "E",
+            &mut Brute { downward: false },
+        );
+        let Ok(Conflict::Found {
+            requirements,
+            framed,
+            witness,
+            ..
+        }) = found
+        else {
+            panic!("{found:?}");
+        };
+        assert_eq!((requirements, framed), (vec![0, 1], vec![0]));
+        // One that does not apply on `E` is dropped, wherever it is.
+        let other = formal(Some("F"), &[], false, x());
+        let three = [other, heat.clone(), rule.clone()];
+        let found = conflict(
+            &three,
+            &groups,
+            &BTreeSet::new(),
+            "E",
+            &mut Brute { downward: true },
+        );
+        let Ok(Conflict::Found { requirements, .. }) = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(requirements, [1, 2]);
+        assert_eq!(
+            witness.ticks,
+            [
+                BTreeSet::from([state("Off"), state("Cold")]),
+                BTreeSet::from([event("E")])
+            ]
+        );
+        // Setting Mode on E too answers it.
+        let on = formal(Some("E"), &[state("Off")], false, state("On"));
+        let fixed = [heat, rule, on];
+        let found = conflict(
+            &fixed,
+            &groups,
+            &BTreeSet::new(),
+            "E",
+            &mut Brute { downward: true },
+        );
+        assert_eq!(found, Ok(Conflict::None));
+        // So does an event no requirement here reacts to: nothing changes.
+        let found = conflict(
+            &formals,
+            &groups,
+            &BTreeSet::new(),
+            "F",
+            &mut Brute { downward: true },
+        );
+        assert_eq!(found, Ok(Conflict::None));
+    }
+
+    #[test]
+    fn passes_on_what_the_solver_cannot_do_and_flags_a_wrong_model() {
+        let groups = groups();
+        let none = BTreeSet::new();
+        let formals = [formal(Some("E"), &[], false, x())];
+        let unknown = conflict(
+            &formals,
+            &groups,
+            &none,
+            "E",
+            &mut Fixed(Ok(Answer::Unknown)),
+        );
+        assert_eq!(unknown, Ok(Conflict::Unknown));
+        let failed = conflict(&formals, &groups, &none, "E", &mut Fixed(Err("no z3")));
+        assert_eq!(failed, Err("no z3"));
+        // A witness with no states, two events, a broken invariant, or a
+        // step the solver then answers.
+        let invariant = formal(None, &[], true, state("Off"));
+        let both = [formals[0].clone(), invariant];
+        let two = [formals[0].clone(), formal(Some("F"), &[], false, x())];
+        // Each but the last is wrong in one way only, and the solver then
+        // finds no behaviour, so only the check of the witness flags it.
+        for (formals, named) in [
+            (
+                &formals[..],
+                &["|E@1|", "|T=On@0|", "|T=Off@0|", "|T=Hot@0|"][..],
+            ),
+            (&formals[..], &["|E@1|", "|T=On@0|"]),
+            (&two[..], &["|E@1|", "|F@1|", "|T=On@0|", "|T=Hot@0|"]),
+            (&formals[..], &["|T=On@0|", "|T=Hot@0|"]),
+            (&both[..], &["|E@1|", "|T=Off@0|", "|T=Hot@0|"]),
+        ] {
+            let mut first = First(Some(Named(named)));
+            let found = conflict(formals, &groups, &none, "E", &mut first).unwrap();
+            assert!(matches!(found, Conflict::Mismatch { .. }), "{named:?}");
+        }
+        // The same witness, valid, which the solver then answers.
+        let named = &["|E@1|", "|T=On@0|", "|T=Hot@0|"];
+        let found = conflict(&formals, &groups, &none, "E", &mut Named(named)).unwrap();
+        assert!(matches!(found, Conflict::Mismatch { .. }), "{found:?}");
+        let mut first = First(Some(Named(named)));
+        let found = conflict(&formals, &groups, &none, "E", &mut first).unwrap();
+        assert!(matches!(found, Conflict::Found { .. }), "{found:?}");
+        // One that defeats every behaviour, then an undecided check.
+        let defeated = Answers(vec![
+            Answer::Sat(vec![true, false, true, false, true]),
+            Answer::Unsat,
+            Answer::Unknown,
+        ]);
+        let mut answers = defeated;
+        let found = conflict(&formals, &groups, &none, "E", &mut answers).unwrap();
+        let Conflict::Found { undecided, .. } = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(undecided, [0]);
+        // Or an undecided confirmation.
+        let mut answers = Answers(vec![
+            Answer::Sat(vec![true, false, true, false, true]),
+            Answer::Unknown,
+        ]);
+        let found = conflict(&formals, &groups, &none, "E", &mut answers);
+        assert_eq!(found, Ok(Conflict::Unknown));
+    }
+
+    /// A solver that counts the scripts it passes to the one it wraps.
+    struct Counting<S>(S, usize);
+
+    impl<S: Solver> Solver for Counting<S> {
+        type Error = S::Error;
+
+        fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, S::Error> {
+            self.1 += 1;
+            self.0.check(script, constants)
         }
     }
 
-    /// A solver that answers each script in turn from `answers`: the
-    /// names a model makes true, or `None` for no model, then no model.
-    struct Scripted(Vec<Option<&'static [&'static str]>>);
+    #[test]
+    fn asks_only_what_could_change_the_answer() {
+        // `heat` and `rule` conflict on `E` from Off and Cold. The two on
+        // `F` hold whatever the system does on `E`, and `heat` sets Heat,
+        // so only Mode's frame is asked about: the conflict query, its
+        // confirmation, one query for each of `heat` and `rule`, and one
+        // for Mode.
+        let groups = groups();
+        let heat = formal(Some("E"), &[state("Off")], false, state("Hot"));
+        let rule = formal(None, &[state("Hot")], false, state("On"));
+        let on_f = formal(Some("F"), &[], false, x());
+        let off_f = formal(Some("F"), &[], false, state("Off"));
+        let formals = [on_f, heat, off_f, rule];
+        let mut counting = Counting(Brute { downward: true }, 0);
+        let found = conflict(&formals, &groups, &BTreeSet::new(), "E", &mut counting);
+        let Ok(Conflict::Found {
+            requirements,
+            framed,
+            ..
+        }) = found
+        else {
+            panic!("{found:?}");
+        };
+        assert_eq!((requirements, framed, counting.1), (vec![1, 3], vec![0], 5));
+        // No state meets `on` and `off` together; the two that are not
+        // invariants need no query to drop.
+        let on = formal(None, &[], false, state("On"));
+        let off = formal(None, &[], false, state("Off"));
+        let act = formal(Some("E"), &[], false, x());
+        let hot = formal(Some("E"), &[], false, state("Hot"));
+        let mut counting = Counting(Brute { downward: true }, 0);
+        let found = contradiction(
+            &[act, on, hot, off],
+            &groups,
+            &BTreeSet::new(),
+            &mut counting,
+        );
+        assert_eq!(
+            (found, counting.1),
+            (
+                Ok(Contradiction::Found {
+                    requirements: vec![1, 3],
+                    undecided: Vec::new(),
+                }),
+                3
+            )
+        );
+    }
 
-    impl Solver for Scripted {
+    /// A solver that answers its first query as `Named` does, then `Unsat`.
+    struct First(Option<Named>);
+
+    impl Solver for First {
         type Error = ();
 
-        fn check(&mut self, _: &str, constants: &[String]) -> Result<Answer, ()> {
-            if self.0.is_empty() {
-                return Ok(Answer::Unsat);
+        fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, ()> {
+            match self.0.take() {
+                Some(mut named) => named.check(script, constants),
+                None => Ok(Answer::Unsat),
             }
-            Ok(match self.0.remove(0) {
-                Some(named) => {
-                    let values = constants.iter().map(|c| named.contains(&c.as_str()));
-                    Answer::Sat(values.collect())
-                }
-                None => Answer::Unsat,
+        }
+    }
+
+    /// A solver that gives its answers in turn, then `Unsat`.
+    struct Answers(Vec<Answer>);
+
+    impl Solver for Answers {
+        type Error = &'static str;
+
+        fn check(&mut self, _: &str, _: &[String]) -> Result<Answer, &'static str> {
+            Ok(if self.0.is_empty() {
+                Answer::Unsat
+            } else {
+                self.0.remove(0)
             })
         }
     }
 
-    /// Brute force, except that it cannot decide the first `unknowns`
-    /// scripts that name `E` but not `F`: the check without requirement 1
-    /// of `independent`.
-    struct Flaky {
-        unknowns: usize,
-        brute: Brute,
-    }
-
-    impl Solver for Flaky {
-        type Error = ();
-
-        fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, ()> {
-            let without_f = script.contains("|E@") && !script.contains("|F@");
-            if without_f && self.unknowns > 0 {
-                self.unknowns -= 1;
-                return Ok(Answer::Unknown);
-            }
-            self.brute.check(script, constants)
-        }
-    }
-
-    /// Three requirements of which the first and last conflict.
-    fn independent() -> [Formal; 3] {
-        [
-            formal(Some("E"), Timing::Immediately, action("x")),
-            formal(Some("F"), Timing::Immediately, action("y")),
-            formal(None, Timing::Never, action("x")),
-        ]
-    }
-
-    /// The check with no features, over 2 ticks.
-    fn check<S: Solver>(formals: &[Formal], groups: &[Group], solver: &mut S) -> Conflict {
-        let found = conflict(formals, groups, &BTreeSet::new(), 2, solver);
-        found.ok().unwrap()
-    }
-
-    fn requirements(found: &Conflict) -> &[usize] {
-        let Conflict::Found { requirements, .. } = found else {
-            panic!("{found:?}");
-        };
-        requirements
-    }
-
     #[test]
-    fn finds_an_event_the_system_cannot_answer_and_the_requirements_it_needs() {
-        // Any run without `E` meets all three, so asking for one run
-        // would find none; the environment raises `E` instead.
-        let formals = independent();
-        for downward in [false, true] {
-            let found = check(&formals, &[], &mut Brute { downward });
-            assert_eq!(requirements(&found), [0, 2], "{downward}");
-            let Conflict::Found { witness, .. } = found else {
-                unreachable!()
-            };
-            let e = Fact::Event("E".to_string());
-            assert!(witness.ticks.iter().any(|t| t.contains(&e)), "{witness:?}");
-            assert!(
-                witness
-                    .ticks
-                    .iter()
-                    .flatten()
-                    .all(|f| matches!(f, Fact::Event(_)))
-            );
-            // Without the ban, the system answers every `E`, which takes a
-            // behaviour that depends on the events.
-            let found = check(&formals[..2], &[], &mut Brute { downward });
-            assert_eq!(found, Conflict::None);
-        }
-    }
-
-    #[test]
-    fn keeps_only_the_events_a_conflict_needs() {
-        // From all true down, the first environment that keeps the
-        // quiet-tick assumption raises `E` at ticks 0 and 2, and one `E`
-        // is enough for `E`'s duty to meet `never x`.
-        let formals = [
-            formal(Some("E"), Timing::Immediately, action("x")),
-            formal(None, Timing::Never, action("x")),
-        ];
-        let mut brute = Brute { downward: true };
-        let found = conflict(&formals, &[], &BTreeSet::new(), 3, &mut brute);
-        let Ok(Conflict::Found { witness, .. }) = found else {
-            panic!("{found:?}");
-        };
-        let e = Fact::Event("E".to_string());
-        let at: Vec<usize> = (0..3).filter(|&t| witness.ticks[t].contains(&e)).collect();
-        assert_eq!(at, [2]);
-    }
-
-    #[test]
-    fn a_state_conflicts_only_when_the_environment_sets_it() {
-        // `while T is On the T shall x immediately` beside `the T shall not
-        // x`: the system keeps T Off, unless T's mode is an input.
-        let mut on_x = formal(None, Timing::Immediately, action("x"));
-        on_x.scope.push(Mode {
-            fact: on(),
-            held: 0,
-        });
-        let formals = [on_x, formal(None, Timing::Never, action("x"))];
-        for downward in [false, true] {
-            let found = check(&formals, &[mode(false)], &mut Brute { downward });
-            assert_eq!(found, Conflict::None);
-            let found = check(&formals, &[mode(true)], &mut Brute { downward });
-            assert_eq!(requirements(&found), [0, 1]);
-            let Conflict::Found { witness, .. } = found else {
-                unreachable!()
-            };
-            assert!(
-                witness.ticks.iter().any(|t| t.contains(&on())),
-                "{witness:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn checks_one_product_and_its_features() {
-        let mut featured = formal(Some("E"), Timing::Immediately, action("x"));
-        featured.features.push("D".to_string());
-        let formals = [featured, formal(None, Timing::Never, action("x"))];
-        let mut brute = Brute { downward: false };
-        let run = |features: &[&str], brute: &mut Brute| {
-            let features = features.iter().map(|f| f.to_string()).collect();
-            conflict(&formals, &[], &features, 2, brute).ok().unwrap()
-        };
-        assert_eq!(run(&[], &mut brute), Conflict::None);
-        assert_eq!(run(&["Other"], &mut brute), Conflict::None);
-        let found = run(&["D"], &mut brute);
-        assert_eq!(requirements(&found), [0, 1]);
-        let Conflict::Found { witness, .. } = found else {
-            unreachable!()
-        };
-        assert!(witness.features.contains("D"));
-    }
-
-    #[test]
-    fn keeps_one_conflicting_set_when_there_are_two() {
-        let formals = [
-            formal(Some("E"), Timing::Immediately, action("x")),
-            formal(None, Timing::Always, on()),
-            formal(None, Timing::Never, action("x")),
-            formal(None, Timing::Never, on()),
-        ];
-        let found = check(&formals, &[mode(false)], &mut Brute { downward: false });
-        // `E` with `never x` conflict, and so do `always On` with `never
-        // On`. Each is dropped while the rest still conflict, and without
-        // `always On` the system stays Off, so that pair is the one left.
-        assert_eq!(requirements(&found), [1, 3]);
-    }
-
-    #[test]
-    fn keeps_a_requirement_whose_check_could_not_decide() {
-        let formals = independent();
-        let mut flaky = Flaky {
-            unknowns: usize::MAX,
-            brute: Brute { downward: false },
-        };
-        let found = check(&formals, &[], &mut flaky);
-        let Conflict::Found {
-            requirements,
-            undecided,
-            ..
-        } = found
-        else {
-            panic!("{found:?}");
+    fn finds_invariants_no_state_meets_and_shrinks_them() {
+        let groups = groups();
+        let none = BTreeSet::new();
+        let on = formal(None, &[], false, state("On"));
+        let off = formal(None, &[], false, state("Off"));
+        let hot = formal(None, &[state("On")], false, state("Hot"));
+        let act = formal(Some("E"), &[], false, x());
+        let met = contradiction(
+            &[on.clone(), hot.clone(), act.clone()],
+            &groups,
+            &none,
+            &mut Brute { downward: true },
+        );
+        let Ok(Contradiction::None { trace }) = met else {
+            panic!("{met:?}");
         };
         assert_eq!(
-            (requirements, undecided),
-            (Vec::from([0, 1, 2]), Vec::from([1]))
+            trace.ticks[PRE],
+            BTreeSet::from([state("On"), state("Hot")])
         );
-        // Asked once, and never again.
-        assert_eq!(usize::MAX - flaky.unknowns, 1);
-    }
-
-    #[test]
-    fn an_environment_that_breaks_its_own_assumptions_is_no_witness() {
-        // The query offers a burst of `E`, or `T` both On and Off with
-        // `Mode` an input; the behaviour query then has no model, which
-        // without the check would report a conflict.
-        let triggered = [formal(Some("E"), Timing::Immediately, action("x"))];
-        let found = check(
-            &triggered,
-            &[],
-            &mut Scripted(Vec::from([Some(&["|E@0|", "|E@1|"][..]), None])),
-        );
-        assert!(matches!(found, Conflict::Mismatch { .. }), "{found:?}");
-        let held = [formal(None, Timing::Always, on())];
-        let both: &[&str] = &["|T=On@0|", "|T=Off@0|", "|T=On@1|"];
-        let found = check(
-            &held,
-            &[mode(true)],
-            &mut Scripted(Vec::from([Some(both), None])),
-        );
-        assert!(matches!(found, Conflict::Mismatch { .. }), "{found:?}");
-        // A sound environment with no answer is a conflict.
-        let found = check(
-            &triggered,
-            &[],
-            &mut Scripted(Vec::from([Some(&["|E@0|"][..]), None])),
-        );
-        assert_eq!(requirements(&found), [0]);
-    }
-
-    #[test]
-    fn flags_an_environment_a_behaviour_answers() {
-        // Every script has a model with exactly the facts named: first an
-        // environment with `E`, then a behaviour that answers it with `x`.
-        let triggered = [formal(Some("E"), Timing::Immediately, action("x"))];
-        let found = check(&triggered, &[], &mut Named(&["|E@0|", "|T.x@0|"]));
-        let Conflict::Mismatch { trace } = found else {
-            panic!("{found:?}");
-        };
-        assert!(trace.ticks[0].contains(&Fact::Event("E".to_string())));
-        assert!(trace.ticks[0].contains(&action("x")));
-        // A burst of `E` breaks the environment's own assumption.
-        let found = check(&triggered, &[], &mut Named(&["|E@0|", "|E@1|"]));
-        let Conflict::Mismatch { trace } = found else {
-            panic!("{found:?}");
-        };
-        assert!(trace.ticks[1].contains(&Fact::Event("E".to_string())));
-        let held = [formal(None, Timing::Always, on())];
-        assert_eq!(
-            check(&held, &[], &mut Fixed(Ok(Answer::Unsat))),
-            Conflict::None
+        // No event starts it, so the states stay.
+        let states: BTreeSet<Fact> = trace.ticks[POST]
+            .iter()
+            .filter(|f| matches!(f, Fact::State { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(trace.ticks[PRE], states);
+        assert!(!trace.ticks[POST].contains(&event("E")));
+        let found = contradiction(
+            &[act, on, hot, off],
+            &groups,
+            &none,
+            &mut Brute { downward: false },
         );
         assert_eq!(
-            check(&held, &[], &mut Fixed(Ok(Answer::Unknown))),
-            Conflict::Unknown
+            found,
+            Ok(Contradiction::Found {
+                requirements: vec![1, 3],
+                undecided: Vec::new(),
+            })
         );
-        // An environment the behaviour query cannot decide.
-        let found = check(
-            &triggered,
-            &[],
-            &mut Scripted2(Vec::from([Answer::Sat(Vec::new()), Answer::Unknown])),
+        // Only in a product with the feature.
+        let mut featured = formal(None, &[], false, state("Off"));
+        featured.features = vec![s("D")];
+        let pair = [formal(None, &[], false, state("On")), featured];
+        let met = contradiction(&pair, &groups, &none, &mut Brute { downward: false });
+        assert!(matches!(met, Ok(Contradiction::None { .. })), "{met:?}");
+        let with = BTreeSet::from([s("D")]);
+        let found = contradiction(&pair, &groups, &with, &mut Brute { downward: false });
+        assert!(
+            matches!(found, Ok(Contradiction::Found { .. })),
+            "{found:?}"
         );
-        assert_eq!(found, Conflict::Unknown);
-        let failed = conflict(&held, &[], &BTreeSet::new(), 2, &mut Fixed(Err("no z3")));
-        assert_eq!(failed, Err("no z3"));
-    }
-
-    /// A solver that gives each answer in turn, then no model.
-    struct Scripted2(Vec<Answer>);
-
-    impl Solver for Scripted2 {
-        type Error = ();
-
-        fn check(&mut self, _: &str, _: &[String]) -> Result<Answer, ()> {
-            if self.0.is_empty() {
-                return Ok(Answer::Unsat);
-            }
-            Ok(self.0.remove(0))
-        }
+        // What the solver cannot do, and a model that breaks one.
+        let found = contradiction(&pair, &groups, &none, &mut Fixed(Ok(Answer::Unknown)));
+        assert_eq!(found, Ok(Contradiction::Unknown));
+        let found = contradiction(&pair, &groups, &none, &mut Fixed(Err("no z3")));
+        assert_eq!(found, Err("no z3"));
+        let wrong = contradiction(
+            &pair,
+            &groups,
+            &none,
+            &mut Named(&["|T=Off@0|", "|T=Off@1|", "|T=Hot@0|", "|T=Hot@1|"]),
+        );
+        assert!(
+            matches!(wrong, Ok(Contradiction::Mismatch { .. })),
+            "{wrong:?}"
+        );
+        let moving = contradiction(
+            &pair,
+            &groups,
+            &none,
+            &mut Named(&["|T=On@0|", "|T=On@1|", "|T=Hot@0|", "|T=Cold@1|"]),
+        );
+        assert!(
+            matches!(moving, Ok(Contradiction::Mismatch { .. })),
+            "{moving:?}"
+        );
+        // Dropping the first cannot be decided, so it stays; dropping the
+        // second leaves no state either, so it goes.
+        let mut answers = Answers(vec![Answer::Unsat, Answer::Unknown]);
+        let found = contradiction(&pair, &groups, &none, &mut answers);
+        assert_eq!(
+            found,
+            Ok(Contradiction::Found {
+                requirements: vec![0],
+                undecided: vec![0],
+            })
+        );
     }
 }

@@ -7,18 +7,6 @@ base_iri = "https://example.com/thermostat#"
 specs = ["specs"]
 ontology = ["ontology"]
 
-# The tick is the longest length that divides every duration in the
-# specs: 500 ms here. `event_gap` is the shortest time between two
-# occurrences of one event, and the tick must fit into it twice.
-[time]
-event_gap = "1 s"
-
-# The most ticks a verification runs over, which is the default. A
-# requirement that needs more is left out with a warning: at a 500 ms tick,
-# THERM-008's `for 30 min` needs 7202 ticks, so `entail verify` skips it.
-[verify]
-max_ticks = 256
-
 # The products that ship, by name, with their features. Left out, every
 # feature counts as shipping together.
 [products]

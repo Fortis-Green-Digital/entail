@@ -11,11 +11,10 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Action, Class, Definition, Diagnostic, Duration, Import, Related, Requirement, Response, Span,
-    Spec, StateCondition, StateGroup, Term, Text, Timing, TimingKind, Trigger,
+    Action, Class, Definition, Diagnostic, Import, Related, Requirement, Response, Span, Spec,
+    StateCondition, StateGroup, Term, Text, Trigger,
 };
 use crate::lexer::{Keyword, Token};
-use crate::time::{self, UNITS};
 
 // What the parser expects at each name. A keyword found where one of these
 // is expected gets its own message, because a reserved word is a likely name.
@@ -55,10 +54,6 @@ const NAMES: [&str; 15] = [
 ];
 /// Stands for the four clause keywords, so a broken body does not list each.
 const CONDITION: &str = "a `where`, `while`, `when`, or `if` clause";
-/// What may follow a response, such as `within 1 s`.
-const TIMING: &str = "timing";
-/// The number after a timing keyword, such as the `1` in `within 1 s`.
-const DURATION: &str = "duration";
 /// The label of tokens that parse only so a diagnostic can name a mistake,
 /// which a label must not suggest.
 const UNLISTED: &str = "unlisted";
@@ -161,24 +156,40 @@ struct Draft {
     /// The span of `not` after `shall`.
     not: Option<Span>,
     response: Response,
-    /// The timing before the note.
-    time: Option<RawTiming>,
+    /// Each timing, which entail does not check: before the conditions or
+    /// among them, after the response, or after the note.
+    times: Vec<RawTiming>,
     note: Option<Text>,
     span: Span,
 }
 
-/// A timing as written: its keyword, then a number and a name if any,
-/// and `and` with a second number and name, before [`timing`] checks
-/// which of them the keyword takes.
+/// A timing as written, such as `within 1 s`: its keyword, then a
+/// number and a name if any, and `and` with a second number and name.
+/// entail does not check timings; it parses them only so that
+/// [`untimed`] can say so at the timing and offer it as a note.
 #[derive(Clone)]
 struct RawTiming {
     word: Keyword,
     number: Option<Text>,
     name: Option<Text>,
-    /// The second duration of `between lo and hi`, from its number to the
-    /// end of the timing.
-    upper: Option<(Text, Option<Text>, Span)>,
+    /// The second number and name of `between lo and hi`.
+    upper: Option<(Text, Option<Text>)>,
     span: Span,
+}
+
+impl RawTiming {
+    /// The timing as its words, one space apart, such as `within 1 s`.
+    fn written(&self) -> String {
+        let mut words = Vec::from([self.word.text().to_string()]);
+        words.extend(self.number.iter().map(|n| n.text.clone()));
+        words.extend(self.name.iter().map(|n| n.text.clone()));
+        if let Some((number, name)) = &self.upper {
+            words.push("and".to_string());
+            words.push(number.text.clone());
+            words.extend(name.iter().map(|n| n.text.clone()));
+        }
+        words.join(" ")
+    }
 }
 
 /// One condition clause, at its keyword's span.
@@ -191,7 +202,7 @@ struct Condition {
 #[derive(Clone)]
 enum Clause {
     Where(Vec<Text>),
-    /// Each state, with the timing after it.
+    /// Each state, with any timing after it.
     While(Vec<(StateCondition, Option<RawTiming>)>),
     When(Text),
     /// The event, and whether `then` follows it.
@@ -215,6 +226,8 @@ impl Clause {
 /// requirement, or `None` after adding a diagnostic for each problem.
 fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requirement> {
     let reported = diagnostics.len();
+    // What it says about timings, which does not drop it.
+    let mut timings = Vec::new();
     let mut features = Vec::new();
     let mut states = Vec::new();
     let mut trigger = None;
@@ -255,14 +268,15 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
             latest = Some((word, place, keyword));
         }
         // A misplaced clause still gets its own checks, so moving it does
-        // not reveal new errors. Any diagnostic drops the requirement, so
-        // what it stores here does not matter then.
+        // not reveal new errors. Any diagnostic but a timing's drops the
+        // requirement, so what it stores here does not matter then.
         match clause {
             Clause::Where(names) => features = names,
             Clause::While(timed) => {
-                for (mut state, time) in timed {
+                for (state, time) in timed {
                     if let Some(time) = time {
-                        state.held = held(time, diagnostics);
+                        let message = "entail does not check how long a state has held";
+                        timings.push(untimed(&time, message, draft.note.as_ref()));
                     }
                     states.push(state);
                 }
@@ -281,11 +295,15 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
             }
         }
     }
-    let timing = draft.time.and_then(|time| timing(time, diagnostics));
-    if let Some(timing) = &timing {
-        fits(timing, draft.not.as_ref(), &draft.response, diagnostics);
+    // A timing is reported, but leaves the requirement to the checks after
+    // parsing, so that removing it reveals nothing new.
+    let broken = diagnostics.len() > reported;
+    for time in &draft.times {
+        let message = "entail does not check timings";
+        timings.push(untimed(time, message, draft.note.as_ref()));
     }
-    if diagnostics.len() > reported {
+    diagnostics.extend(timings);
+    if broken {
         return None;
     }
     Some(Requirement {
@@ -296,7 +314,6 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
         system: draft.system,
         negated: draft.not.is_some(),
         response: draft.response,
-        timing,
         note: draft.note,
         span: draft.span,
     })
@@ -312,237 +329,20 @@ fn problem(span: Span, message: String, label: String) -> Diagnostic {
     }
 }
 
-/// The duration a `while` state has held for, from `time`, which may only
-/// be `for` and a duration.
-fn held(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duration> {
-    if time.word != Keyword::For {
-        diagnostics.push(problem(
-            time.span,
-            "a state condition takes only `for` and a duration".to_string(),
-            "write `for` and a duration, such as `for 30 s`".to_string(),
-        ));
-        return None;
-    }
-    if let Some((_, _, span)) = &time.upper {
-        diagnostics.push(problem(
-            span.clone(),
-            "`for` takes one duration".to_string(),
-            "remove this".to_string(),
-        ));
-        return None;
-    }
-    length(&time, diagnostics)
-}
-
-/// Checks that `time` has what its keyword takes, and nothing else.
-fn timing(time: RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Timing> {
-    if time.word == Keyword::Between {
-        let kind = window(&time, diagnostics)?;
-        return Some(Timing {
-            kind,
-            span: time.span,
-        });
-    }
-    if let Some((_, _, span)) = &time.upper {
-        let word = time.word.text();
-        let (message, label) = match time.word {
-            Keyword::Within | Keyword::After | Keyword::For | Keyword::Every => (
-                format!("`{word}` takes one duration"),
-                "remove this, or write `between` and two durations",
-            ),
-            Keyword::Before | Keyword::Until => (
-                format!("`{word}` takes an event, not a duration"),
-                "remove this",
-            ),
-            _ => (
-                format!("`{word}` takes no duration or event"),
-                "remove this",
-            ),
-        };
-        diagnostics.push(problem(span.clone(), message, label.to_string()));
-        return None;
-    }
-    let kind = match time.word {
-        Keyword::Within => TimingKind::Within(length(&time, diagnostics)?),
-        Keyword::After => TimingKind::After(length(&time, diagnostics)?),
-        Keyword::For => TimingKind::For(length(&time, diagnostics)?),
-        Keyword::Every => TimingKind::Every(length(&time, diagnostics)?),
-        Keyword::Before => TimingKind::Before(event(&time, diagnostics)?),
-        Keyword::Until => TimingKind::Until(event(&time, diagnostics)?),
-        Keyword::Immediately => bare(&time, TimingKind::Immediately, diagnostics)?,
-        Keyword::Eventually => bare(&time, TimingKind::Eventually, diagnostics)?,
-        // The parser takes no other keyword here.
-        _ => bare(&time, TimingKind::Always, diagnostics)?,
-    };
-    Some(Timing {
-        kind,
-        span: time.span,
-    })
-}
-
-/// The duration after `time`'s keyword.
-fn length(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Duration> {
-    let word = time.word.text();
-    let Some(number) = &time.number else {
-        let example = if time.word == Keyword::Between {
-            "between 2 s and 5 s"
-        } else {
-            &format!("{word} 1 s")
-        };
-        diagnostics.push(problem(
-            time.span.clone(),
-            format!("`{word}` needs a duration, such as `{example}`"),
-            format!("write a whole number and then {UNITS}"),
-        ));
-        return None;
-    };
-    let Some(unit) = &time.name else {
-        diagnostics.push(problem(
-            number.span.clone(),
-            format!("`{word}` needs a unit after its number"),
-            format!("add {UNITS}"),
-        ));
-        return None;
-    };
-    let span = number.span.start..unit.span.end;
-    match time::nanos(&number.text, &unit.text) {
-        Ok(nanos) => Some(Duration { nanos, span }),
-        Err(found) => {
-            let at = if found == time::Problem::Unit {
-                unit.span.clone()
-            } else {
-                span
-            };
-            let (message, label) = found.describe(&unit.text);
-            diagnostics.push(problem(at, message, label));
-            None
+/// The diagnostic for `time`, a timing entail does not check, with
+/// `message`, in a requirement whose note is `note`, if it has one. Its
+/// label offers the timing as a note, which entail keeps unchecked: the
+/// note it already has, or a new one after the response.
+fn untimed(time: &RawTiming, message: &str, note: Option<&Text>) -> Diagnostic {
+    let written = time.written();
+    let label = match note {
+        Some(note) => {
+            let text = &note.text;
+            format!("remove this, or add it to the note: `\"{text}, {written}\"`")
         }
-    }
-}
-
-/// The two durations of `between lo and hi`, if the window opens no later
-/// than it closes.
-fn window(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<TimingKind> {
-    let lo = length(time, diagnostics);
-    let Some((number, name, span)) = time.upper.clone() else {
-        diagnostics.push(problem(
-            time.span.clone(),
-            "`between` needs two durations, such as `between 2 s and 5 s`".to_string(),
-            "add `and` and the second duration".to_string(),
-        ));
-        return None;
+        None => format!("remove this, or keep it as a note after the response: `\"{written}\"`"),
     };
-    let upper = RawTiming {
-        word: Keyword::Between,
-        number: Some(number),
-        name,
-        upper: None,
-        span,
-    };
-    let (lo, hi) = (lo?, length(&upper, diagnostics)?);
-    if lo.nanos > hi.nanos {
-        diagnostics.push(problem(
-            lo.span.start..hi.span.end,
-            "this window closes before it opens".to_string(),
-            "make the first duration no longer than the second".to_string(),
-        ));
-        return None;
-    }
-    Some(TimingKind::Between(lo, hi))
-}
-
-/// The event after `time`'s keyword.
-fn event(time: &RawTiming, diagnostics: &mut Vec<Diagnostic>) -> Option<Text> {
-    let word = time.word.text();
-    match (&time.number, &time.name) {
-        (None, Some(event)) => Some(event.clone()),
-        (Some(_), _) => {
-            diagnostics.push(problem(
-                time.span.clone(),
-                format!("`{word}` takes an event, not a duration"),
-                format!("write an event, such as `{word} Reset`"),
-            ));
-            None
-        }
-        (None, None) => {
-            diagnostics.push(problem(
-                time.span.clone(),
-                format!("`{word}` needs an event"),
-                "add the event after it".to_string(),
-            ));
-            None
-        }
-    }
-}
-
-/// `kind`, if nothing follows `time`'s keyword.
-fn bare(
-    time: &RawTiming,
-    kind: TimingKind,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<TimingKind> {
-    let extra = time.number.as_ref().or(time.name.as_ref());
-    let Some(extra) = extra else {
-        return Some(kind);
-    };
-    diagnostics.push(problem(
-        extra.span.start..time.span.end,
-        format!("`{}` takes no duration or event", time.word.text()),
-        "remove this".to_string(),
-    ));
-    None
-}
-
-/// Flags `timing` if it does not fit the response: `shall not` already
-/// says when, an action happens at a moment, and a state holds.
-fn fits(
-    timing: &Timing,
-    not: Option<&Span>,
-    response: &Response,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let span = timing.span.clone();
-    if let Some(not) = not {
-        diagnostics.push(Diagnostic {
-            message: "`shall not` already says when: never".to_string(),
-            label: "remove this timing".to_string(),
-            span,
-            related: Vec::from([Related {
-                source: 0,
-                span: not.clone(),
-                label: "never happens".to_string(),
-            }]),
-        });
-        return;
-    }
-    let state_only = match timing.kind {
-        TimingKind::Always => Some("always"),
-        TimingKind::For(_) => Some("for"),
-        TimingKind::Until(_) => Some("until"),
-        _ => None,
-    };
-    match response {
-        Response::Action { .. } => {
-            if let Some(word) = state_only {
-                diagnostics.push(problem(
-                    span,
-                    format!("an action happens at a moment, so `{word}` does not fit it"),
-                    "use `within`, `after`, `between`, `before`, `every`, `immediately`, \
-                     or `eventually`, or `shall be` a state"
-                        .to_string(),
-                ));
-            }
-        }
-        Response::State(_) => {
-            if let TimingKind::Every(_) = timing.kind {
-                diagnostics.push(problem(
-                    span,
-                    "a state holds rather than repeats, so `every` does not fit it".to_string(),
-                    "use `always`, `for`, or `until`".to_string(),
-                ));
-            }
-        }
-    }
+    problem(time.span.clone(), message.to_string(), label)
 }
 
 fn keyword<'src>(keyword: Keyword) -> Token<'src> {
@@ -600,9 +400,9 @@ where
         span: SimpleSpan::into_range(e.span()),
     });
     // A timing, such as `within 500 ms` or `until Reset`: a timing keyword,
-    // then an optional number and an optional name. `timing` checks which
-    // of them the keyword takes, so a mistake gets a message about the
-    // keyword rather than a list of tokens.
+    // then an optional number and an optional name. entail does not check
+    // timings, so `untimed` reports each one, and no list of what was
+    // expected suggests one.
     let time = select! {
         Token::Keyword(
             word @ (Keyword::Within
@@ -617,19 +417,15 @@ where
             | Keyword::Always),
         ) => word
     }
-    .then(number.labelled(DURATION).or_not())
+    .then(number.labelled(UNLISTED).or_not())
     .then(name.labelled(UNLISTED).or_not())
     // `and` and a second duration, for `between`. It needs the number, so
     // the `and` that joins two `while` states is left alone.
     .then(
         just(keyword(Keyword::And))
             .labelled(UNLISTED)
-            .ignore_then(number.labelled(DURATION))
+            .ignore_then(number.labelled(UNLISTED))
             .then(name.labelled(UNLISTED).or_not())
-            .map_with(|(number, name), e| {
-                let span = number.span.start..SimpleSpan::into_range(e.span()).end;
-                (number, name, span)
-            })
             .or_not(),
     )
     .map_with(|(((word, number), name), upper), e| RawTiming {
@@ -640,25 +436,15 @@ where
         span: SimpleSpan::into_range(e.span()),
     });
 
-    // `[the] Subject is Value`, with a slot for `for d` after it. No list
-    // of what was expected suggests it, because it rarely belongs.
+    // `[the] Subject is Value`, with a slot for a timing such as `for d`
+    // after it, so that `untimed` can report it.
     let state = just(keyword(Keyword::The))
         .or_not()
         .ignore_then(name.labelled(CLASS_NAME))
         .then_ignore(just(keyword(Keyword::Is)))
         .then(name.labelled(STATE_NAME))
         .then(time.labelled(UNLISTED).or_not())
-        .map(|((subject, value), time)| {
-            let held = None;
-            (
-                StateCondition {
-                    subject,
-                    value,
-                    held,
-                },
-                time,
-            )
-        });
+        .map(|((subject, value), time)| (StateCondition { subject, value }, time));
     let and = just(keyword(Keyword::And));
     // Clauses parse in any order and number, so `requirement` can say what
     // is wrong with them rather than what token was expected.
@@ -696,7 +482,7 @@ where
     ))
     .labelled(CONDITION);
     // `the System shall not? action Object?`, or `be State` for the
-    // action, then a timing and a note. Labels list only the action name
+    // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
     // after `shall`, the form most requirements take.
     let response = just(keyword(Keyword::The))
         .ignore_then(name.labelled(SYSTEM_NAME))
@@ -711,8 +497,9 @@ where
                 .then(name.labelled(OBJECT_NAME).or_not())
                 .map(|(action, object)| Response::Action { action, object }),
         )))
-        .then(time.labelled(TIMING).or_not())
-        .then(note.labelled("quoted note").or_not());
+        .then(time.labelled(UNLISTED).or_not())
+        .then(note.labelled("quoted note").or_not())
+        .then(time.labelled(UNLISTED).or_not());
 
     let import = just(keyword(Keyword::Import))
         .ignore_then(module.labelled(MODULE_NAME))
@@ -723,9 +510,11 @@ where
             }))
         });
 
-    let body = condition
+    // A timing may stray before or among the conditions too.
+    let lead = choice((condition.map(Ok), time.labelled(UNLISTED).map(Err)));
+    let body = lead
         .repeated()
-        .collect::<Vec<_>>()
+        .collect::<Vec<Result<Condition, RawTiming>>>()
         .then(response)
         .map(Some)
         .delimited_by(just(Token::LBrace), just(Token::RBrace))
@@ -743,16 +532,25 @@ where
         .ignore_then(name.labelled(REQUIREMENT_ID))
         .then(body)
         .map_with(|(id, body), e| {
-            let Some((conditions, ((((system, not), response), time), note))) = body else {
+            let Some((lead, (((((system, not), response), time), note), last))) = body else {
                 return Some(Item::Broken("requirement"));
             };
+            let mut conditions = Vec::new();
+            let mut times = Vec::new();
+            for part in lead {
+                match part {
+                    Ok(condition) => conditions.push(condition),
+                    Err(time) => times.push(time),
+                }
+            }
+            times.extend(time.into_iter().chain(last));
             Some(Item::Requirement(Box::new(Draft {
                 id,
                 conditions,
                 system,
                 not,
                 response,
-                time,
+                times,
                 note,
                 span: SimpleSpan::into_range(e.span()),
             })))
@@ -826,12 +624,13 @@ where
         .or(just(Token::Comma).map_with(|_, e| Some(SimpleSpan::into_range(e.span()))))
         .labelled("`|`");
     // After `input`, `state` is labelled apart from the item keywords, so
-    // the diagnostic names it rather than "an item keyword".
-    let input = just(keyword(Keyword::Input))
-        .ignore_then(just(keyword(Keyword::State)).labelled(INPUT_STATE))
-        .to(true);
+    // the diagnostic names it rather than "an item keyword". entail has no
+    // input states, so `input state` parses only for its diagnostic.
+    let input = at(Keyword::Input)
+        .then_ignore(just(keyword(Keyword::State)).labelled(INPUT_STATE))
+        .map(Some);
     let state_group = input
-        .or(just(keyword(Keyword::State)).to(false))
+        .or(just(keyword(Keyword::State)).to(None))
         .then(name.labelled(GROUP_NAME))
         .then_ignore(just(keyword(Keyword::Of)))
         .then(name.labelled(OWNER_NAME))
@@ -846,6 +645,15 @@ where
         .map_with(|((((input, name), owner), first), rest), e| {
             let mut values = Vec::from([first]);
             let mut problems = Vec::new();
+            if let Some(span) = input {
+                problems.push(problem(
+                    span,
+                    "entail has no input states".to_string(),
+                    "remove `input`; to record a change the system does not make, \
+                     add an event and a requirement that sets the state when it occurs"
+                        .to_string(),
+                ));
+            }
             for (comma, value) in rest {
                 if let Some(span) = comma {
                     problems.push(Diagnostic {
@@ -859,7 +667,6 @@ where
             }
             Some(Item::Definition(
                 Definition::State(StateGroup {
-                    input,
                     name,
                     owner,
                     values,
@@ -943,7 +750,7 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
     if wants(INPUT_STATE) {
         return Diagnostic {
             message: "`input` marks only a state group".to_string(),
-            label: "write `input state`, or remove `input`".to_string(),
+            label: "remove `input`".to_string(),
             span,
             related: Vec::new(),
         };
@@ -1040,7 +847,7 @@ mod tests {
         let (name, object) = action(&req);
         assert_eq!(at(src, name), "log");
         assert_eq!(at(src, object.unwrap()), "Reading");
-        assert_eq!((req.negated, &req.timing), (false, &None));
+        assert!(!req.negated);
         let note = req.note.unwrap();
         assert_eq!(note.text, "every second");
         assert_eq!(&src[note.span], "\"every second\"");
@@ -1217,79 +1024,6 @@ mod tests {
         assert_eq!(diagnostics[0].label, "add `then` after this");
     }
 
-    /// The timing of `src`'s one requirement, with the text at its span.
-    fn timed(src: &str) -> (TimingKind, &str) {
-        let timing = one(src).timing.unwrap();
-        (timing.kind, &src[timing.span])
-    }
-
-    /// A duration of `nanos` at the first `text` in `src`.
-    fn lasting(src: &str, text: &str, nanos: u64) -> Duration {
-        let start = src.find(text).unwrap();
-        Duration {
-            nanos,
-            span: start..start + text.len(),
-        }
-    }
-
-    #[test]
-    fn parses_each_timing_after_the_response() {
-        let src = "req A { when E the T shall log Reading within 1500 ms \"x\" }";
-        let within = TimingKind::Within(lasting(src, "1500 ms", 1_500_000_000));
-        assert_eq!(timed(src), (within, "within 1500 ms"));
-        let src = "req A { the T shall shut-down after 2 min }";
-        let after = TimingKind::After(lasting(src, "2 min", 120_000_000_000));
-        assert_eq!(timed(src), (after, "after 2 min"));
-        let src = "req A { when E the T shall shut-down between 2 s and 1 min \"x\" }";
-        let window = TimingKind::Between(
-            lasting(src, "2 s", 2_000_000_000),
-            lasting(src, "1 min", 60_000_000_000),
-        );
-        assert_eq!(timed(src), (window, "between 2 s and 1 min"));
-        let src = "req A { when E the T shall be On between 1 s and 1000 ms }";
-        assert!(matches!(timed(src).0, TimingKind::Between(..)));
-        let src = "req A { the T shall log Reading every 10 ms }";
-        let every = TimingKind::Every(lasting(src, "10 ms", 10_000_000));
-        assert_eq!(timed(src), (every, "every 10 ms"));
-        let src = "req A { when E the T shall be Off for 1 h }";
-        let held = TimingKind::For(lasting(src, "1 h", 3_600_000_000_000));
-        assert_eq!(timed(src), (held, "for 1 h"));
-        for (src, word) in [
-            ("req A { the T shall shut-down before Reset }", "before"),
-            ("req A { when E the T shall be Off until Reset }", "until"),
-        ] {
-            let start = src.find("Reset").unwrap();
-            let reset = Text {
-                text: "Reset".into(),
-                span: start..start + 5,
-            };
-            let kind = match word {
-                "before" => TimingKind::Before(reset),
-                _ => TimingKind::Until(reset),
-            };
-            assert_eq!(timed(src), (kind, &*format!("{word} Reset")), "{src}");
-        }
-        for (src, kind, word) in [
-            (
-                "req A { when E the T shall x immediately }",
-                TimingKind::Immediately,
-                "immediately",
-            ),
-            (
-                "req A { when E the T shall x eventually }",
-                TimingKind::Eventually,
-                "eventually",
-            ),
-            (
-                "req A { the T shall be On always }",
-                TimingKind::Always,
-                "always",
-            ),
-        ] {
-            assert_eq!(timed(src), (kind, word), "{src}");
-        }
-    }
-
     #[test]
     fn a_response_may_be_a_state_and_either_may_be_negated() {
         let src = "req A { when E the T shall be Off }";
@@ -1309,258 +1043,82 @@ mod tests {
     }
 
     #[test]
-    fn a_while_state_may_say_how_long_it_has_held() {
-        let src =
-            "req A { while Door is Open for 30 min and Light is On the T shall x within 1 s }";
-        let req = one(src);
-        let held: Vec<_> = req.states.iter().map(|s| s.held.clone()).collect();
-        assert_eq!(
-            held,
-            [Some(lasting(src, "30 min", 1_800_000_000_000)), None]
-        );
-    }
-
-    #[test]
-    fn a_timing_takes_what_its_keyword_needs_and_nothing_else() {
-        let units = "`ms`, `s`, `min`, or `h`";
-        for (src, at, message, label) in [
+    fn a_timing_is_an_error_that_offers_a_note() {
+        let note = |text: &str| {
+            format!("remove this, or keep it as a note after the response: `\"{text}\"`")
+        };
+        for (src, at) in [
             (
-                "req A { the T shall x within Reset }",
-                "within Reset",
-                "`within` needs a duration, such as `within 1 s`",
-                format!("write a whole number and then {units}"),
-            ),
-            (
-                "req A { the T shall x every }",
-                "every",
-                "`every` needs a duration, such as `every 1 s`",
-                format!("write a whole number and then {units}"),
-            ),
-            (
-                "req A { the T shall x after 30 \"y\" }",
-                "30",
-                "`after` needs a unit after its number",
-                format!("add {units}"),
-            ),
-            (
-                "req A { the T shall x within 1 sec }",
-                "sec",
-                "`sec` is not a unit of time",
-                format!("expected {units}"),
-            ),
-            (
-                "req A { the T shall x within 0 s }",
-                "0 s",
-                "a duration must be longer than zero",
-                "write a length above zero".to_string(),
-            ),
-            (
-                "req A { the T shall x within 1.5 s }",
-                "1.5 s",
-                "a duration is a whole number",
-                "use a smaller unit, such as `500 ms` for half a second".to_string(),
-            ),
-            (
-                "req A { the T shall x before 3 s }",
-                "before 3 s",
-                "`before` takes an event, not a duration",
-                "write an event, such as `before Reset`".to_string(),
-            ),
-            (
-                "req A { the T shall be On until 3 }",
-                "until 3",
-                "`until` takes an event, not a duration",
-                "write an event, such as `until Reset`".to_string(),
-            ),
-            (
-                "req A { the T shall x before }",
-                "before",
-                "`before` needs an event",
-                "add the event after it".to_string(),
-            ),
-            (
-                "req A { the T shall log immediately Reading }",
-                "Reading",
-                "`immediately` takes no duration or event",
-                "remove this".to_string(),
-            ),
-            (
-                "req A { the T shall x eventually 5 s }",
-                "5 s",
-                "`eventually` takes no duration or event",
-                "remove this".to_string(),
-            ),
-            (
-                "req A { the T shall be On always E }",
-                "E",
-                "`always` takes no duration or event",
-                "remove this".to_string(),
-            ),
-            (
-                "req A { when E the T shall x between 2 s }",
-                "between 2 s",
-                "`between` needs two durations, such as `between 2 s and 5 s`",
-                "add `and` and the second duration".to_string(),
+                "req A { when E the T shall x between 2 s and 1 min }",
+                "between 2 s and 1 min",
             ),
             (
                 "req A { when E the T shall x between 2 s and 5 }",
-                "5",
-                "`between` needs a unit after its number",
-                format!("add {units}"),
+                "between 2 s and 5",
             ),
+            ("req A { the T shall x before Reset }", "before Reset"),
             (
-                "req A { when E the T shall x between 1 min and 5 s }",
-                "1 min and 5 s",
-                "this window closes before it opens",
-                "make the first duration no longer than the second".to_string(),
+                "req A { when E the T shall be Off until Reset }",
+                "until Reset",
             ),
-            (
-                "req A { when E the T shall x within 2 s and 5 s }",
-                "5 s",
-                "`within` takes one duration",
-                "remove this, or write `between` and two durations".to_string(),
-            ),
-            (
-                "req A { when E the T shall x immediately and 2 s }",
-                "2 s",
-                "`immediately` takes no duration or event",
-                "remove this".to_string(),
-            ),
-            (
-                "req A { when E the T shall x before R and 2 s }",
-                "2 s",
-                "`before` takes an event, not a duration",
-                "remove this".to_string(),
-            ),
-            (
-                "req A { when E the T shall x between and 5 s }",
-                "between and 5 s",
-                "`between` needs a duration, such as `between 2 s and 5 s`",
-                format!("write a whole number and then {units}"),
-            ),
-            (
-                "req A { while T is On for 2 s and 5 s the T shall be Off }",
-                "5 s",
-                "`for` takes one duration",
-                "remove this".to_string(),
-            ),
-        ] {
-            let diagnostics = broken(src);
-            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
-            assert_eq!(diagnostics[0].message, message, "{src}");
-            assert_eq!(diagnostics[0].label, label, "{src}");
-        }
-    }
-
-    #[test]
-    fn a_timing_must_fit_its_response() {
-        let moment = "use `within`, `after`, `between`, `before`, `every`, `immediately`, \
-                      or `eventually`, or `shall be` a state";
-        for (src, at, message, label) in [
-            (
-                "req A { when E the T shall log Reading always }",
-                "always",
-                "an action happens at a moment, so `always` does not fit it",
-                moment,
-            ),
-            (
-                "req A { when E the T shall x for 2 s }",
-                "for 2 s",
-                "an action happens at a moment, so `for` does not fit it",
-                moment,
-            ),
-            (
-                "req A { when E the T shall x until F }",
-                "until F",
-                "an action happens at a moment, so `until` does not fit it",
-                moment,
-            ),
-            (
-                "req A { the T shall be On every 1 s }",
-                "every 1 s",
-                "a state holds rather than repeats, so `every` does not fit it",
-                "use `always`, `for`, or `until`",
-            ),
+            ("req A { when E the T shall x immediately }", "immediately"),
+            ("req A { the T shall x every }", "every"),
+            ("req A { the T shall x within 1 sec }", "within 1 sec"),
             (
                 "req A { when E the T shall not x within 1 s }",
                 "within 1 s",
-                "`shall not` already says when: never",
-                "remove this timing",
             ),
-            (
-                "req A { the T shall not be On always }",
-                "always",
-                "`shall not` already says when: never",
-                "remove this timing",
-            ),
+            // Before the conditions, or among them.
+            ("req A { within 1 s when E the T shall x }", "within 1 s"),
+            ("req A { where D always when E the T shall x }", "always"),
         ] {
-            let diagnostics = broken(src);
+            let (spec, diagnostics) = parse(src);
             assert_eq!(flagged(src, &diagnostics), [at], "{src}");
-            assert_eq!(diagnostics[0].message, message, "{src}");
-            assert_eq!(diagnostics[0].label, label, "{src}");
-        }
-        let src = "req A { the T shall not x within 1 s }";
-        let related = &broken(src)[0].related;
-        assert_eq!(related[0].span.start, src.find("not").unwrap());
-        assert_eq!(related[0].label, "never happens");
-        // Every other pairing fits.
-        for timing in [
-            "within 1 s",
-            "after 1 s",
-            "before E",
-            "immediately",
-            "eventually",
-        ] {
-            for response in ["x", "be On"] {
-                one(&format!("req A {{ the T shall {response} {timing} }}"));
-            }
-        }
-        for timing in ["for 1 s", "until E", "always"] {
-            one(&format!("req A {{ the T shall be On {timing} }}"));
-        }
-        one("req A { the T shall x every 1 s }");
-    }
-
-    #[test]
-    fn a_while_state_takes_only_for_and_a_duration() {
-        for (src, at) in [
-            (
-                "req A { while D is O within 1 s the T shall x }",
-                "within 1 s",
-            ),
-            ("req A { while D is O until E the T shall x }", "until E"),
-            (
-                "req A { while D is O always and D is P the T shall x }",
-                "always",
-            ),
-        ] {
-            let diagnostics = broken(src);
-            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
-            let d = &diagnostics[0];
             assert_eq!(
-                d.message,
-                "a state condition takes only `for` and a duration"
+                diagnostics[0].message, "entail does not check timings",
+                "{src}"
             );
-            assert_eq!(d.label, "write `for` and a duration, such as `for 30 s`");
+            assert_eq!(diagnostics[0].label, note(at), "{src}");
+            // The requirement stays, so the checks after parsing see it.
+            assert_eq!(ids(&spec), ["A"], "{src}");
         }
-        let src = "req A { while D is O for 0 ms the T shall x }";
-        let diagnostics = broken(src);
-        assert_eq!(flagged(src, &diagnostics), ["0 ms"]);
+        // With a note already, before or after it, the timing joins it.
+        for src in [
+            "req A { when E the T shall log Reading within 1500 ms \"x\" }",
+            "req A { when E the T shall log Reading \"x\" within 1500 ms }",
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(flagged(src, &diagnostics), ["within 1500 ms"], "{src}");
+            assert_eq!(
+                diagnostics[0].label, "remove this, or add it to the note: `\"x, within 1500 ms\"`",
+                "{src}"
+            );
+            assert_eq!(spec.requirements[0].note.as_ref().unwrap().text, "x");
+        }
+        // After a `while` state too, with its own message.
+        let src = "req A { while Door is Open for 30 min and Light is On the T shall x \
+                   within 1 s }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["for 30 min", "within 1 s"]);
         assert_eq!(
             diagnostics[0].message,
-            "a duration must be longer than zero"
+            "entail does not check how long a state has held"
         );
+        assert_eq!(diagnostics[0].label, note("for 30 min"));
+        let states = &spec.requirements[0].states;
+        assert_eq!((states.len(), states[1].value.text.as_str()), (2, "On"));
+        // Any other problem still drops it, and is reported beside the
+        // timing.
+        let src = "req A { when E if F then the T shall x within 1 s }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["if", "within 1 s"]);
+        assert_eq!(ids(&spec), Vec::<&str>::new());
     }
 
     #[test]
-    fn what_follows_a_timing_is_reported_where_it_is() {
-        // A timing is something to suggest after a response, but not after
-        // a state, where only `for` belongs.
+    fn no_list_of_what_comes_next_suggests_a_timing() {
         let src = "req A { the T shall log Reading oops }";
-        assert_eq!(
-            broken(src)[0].label,
-            "expected timing or quoted note or `}`"
-        );
+        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
         let src = "req A { while D is O oops the T shall x }";
         assert_eq!(
             broken(src)[0].label,
@@ -1568,38 +1126,6 @@ mod tests {
         );
         let src = "req A { the T shall x within 1 s oops }";
         assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
-        // A window missing its second duration asks for one.
-        let src = "req A { when E the T shall x between 2 s and }";
-        let d = &broken(src)[0];
-        assert_eq!(
-            (&src[d.span.clone()], d.label.as_str()),
-            ("}", "expected duration")
-        );
-        // A malformed number after a timing keyword asks for a duration.
-        for (src, at) in [
-            ("req A { the T shall x within -1 s }", "-"),
-            ("req A { the T shall x within .5 s }", "."),
-        ] {
-            let d = &broken(src)[0];
-            assert_eq!(&src[d.span.clone()], at, "{src}");
-            assert_eq!(d.label, "expected duration or quoted note or `}`", "{src}");
-        }
-        let src = "req A { while D is O for -3 s the T shall x }";
-        assert!(
-            broken(src)[0]
-                .label
-                .starts_with("expected duration or `and`")
-        );
-        for (src, at) in [
-            ("req A { the T shall log within 1 s Reading }", "Reading"),
-            ("req A { the T shall x within 1 s % }", "%"),
-            ("req A { the T shall x within 1 s -2 }", "-"),
-            ("req A { the T shall x within 1 s \"y }", "\"y }"),
-            ("req A { the T shall x within 1 s { }", "{"),
-            ("req A { the T shall x within 1 s 2 s }", "2"),
-        ] {
-            assert_eq!(flagged(src, &broken(src)), [at], "{src}");
-        }
     }
 
     #[test]
@@ -1846,7 +1372,7 @@ mod tests {
             (
                 "req A { the T shall log the }",
                 "the",
-                "expected object name or timing or quoted note or `}`",
+                "expected object name or quoted note or `}`",
             ),
             ("import of", "of", "expected module name"),
         ] {
@@ -2112,36 +1638,40 @@ req T-1 { the Thermostat shall log Reading }
     }
 
     #[test]
-    fn input_marks_a_group_the_environment_sets() {
+    fn an_input_state_is_an_error_that_keeps_its_group() {
         let src = "state M of T = A\ninput state H of T = Ok | Bad\nstate N of T = B";
         let (spec, diagnostics) = parse(src);
-        assert_eq!(diagnostics, []);
+        assert_eq!(flagged(src, &diagnostics), ["input"]);
+        assert_eq!(diagnostics[0].message, "entail has no input states");
+        assert_eq!(
+            diagnostics[0].label,
+            "remove `input`; to record a change the system does not make, add an event and a \
+             requirement that sets the state when it occurs"
+        );
         let groups: Vec<_> = spec
             .definitions
             .iter()
             .map(|d| match d {
-                Definition::State(g) => (g.name.text.as_str(), g.input, &src[g.span.clone()]),
+                Definition::State(g) => (g.name.text.as_str(), &src[g.span.clone()]),
                 other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(
             groups,
             [
-                ("M", false, "state M of T = A"),
-                ("H", true, "input state H of T = Ok | Bad"),
-                ("N", false, "state N of T = B"),
+                ("M", "state M of T = A"),
+                ("H", "input state H of T = Ok | Bad"),
+                ("N", "state N of T = B"),
             ]
         );
         // `input` marks only a state group. Recovery skips only the
         // `input`, so the event after it is still defined.
+        // The `input` before a state group gets its own error.
         let src = "input event E\nevent F\ninput\nstate S of T = A";
         let (spec, diagnostics) = parse(src);
-        assert_eq!(flagged(src, &diagnostics), ["event"]);
+        assert_eq!(flagged(src, &diagnostics), ["event", "input"]);
         assert_eq!(diagnostics[0].message, "`input` marks only a state group");
-        assert_eq!(
-            diagnostics[0].label,
-            "write `input state`, or remove `input`"
-        );
+        assert_eq!(diagnostics[0].label, "remove `input`");
         // At the end of the file too.
         let (_, diagnostics) = parse("event F\ninput");
         assert_eq!(diagnostics[0].message, "`input` marks only a state group");

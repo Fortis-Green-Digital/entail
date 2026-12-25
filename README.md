@@ -1,6 +1,6 @@
 # entail
 
-entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous) and adds timings from NASA's FRET, such as `within 1 s`, `every 10 s`, and `until Reset`. Later stages will turn the DSL into an RDF/OWL ontology, verify it with Z3, and generate types. Today the `entail check` command parses a project's spec and ontology files and reports every problem it finds.
+entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous). `entail check` parses a project's spec and ontology files and reports every problem it finds, and `entail verify` proves with Z3 that the requirements can all be met. Later stages will turn the DSL into an RDF/OWL ontology and generate types.
 
 ```text
 // examples/ontology/thermostat.onto.entail
@@ -11,14 +11,14 @@ action log(Reading)
 
 // examples/specs/thermostat.spec.entail
 import thermostat
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s }
+req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log, within 1 s" }
 ```
 
-A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern and timing.
+A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern.
 
-A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. A timing after it says when: `immediately`, `eventually`, `within d`, `after d`, `before Event`, and, for actions, `every d`, or, for states, `always`, `for d`, and `until Event`. `shall not` means never. A `while` state can say how long it has held: `while Thermostat is Heating for 30 min`. A duration is a whole number and `ms`, `s`, `min`, or `h`, such as `500 ms`. The verifier counts time in ticks, each the longest length that divides every duration; set `[time] event_gap = "300 ms"` in `entail.toml` to say how close together one event can occur, and the tick fits into it twice.
+A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. Requirements are read one step at a time, like one request to a web app: the state before an event, exactly one event, the system's actions, and the state after it. A requirement with a `when` or `if` trigger reads its `while` states before the event, and its response in that event's step, so `while Session is LoggedOut when Login the Session shall be LoggedIn` is a state change. A requirement with no trigger and a state response is an invariant, which every state meets; an action needs a trigger, unless it is `shall not`. A state keeps its value through a step unless a requirement that applies in the step, one the step's event triggers with its `while` states and `where` features met, sets it, so an order stays `Paid` until something ships it.
 
-A state group's values exclude each other, and the system sets them unless the group starts with `input`, as in `input state Health of Device = Healthy | Faulted`, for a state the environment sets. A requirement cannot say the system `shall be`, or `shall not be`, in an input state.
+entail does not check timings. Write one in the trailing note, as in `shall log Reading "within 1 s"`; `within`, `every`, and the other time words are reserved, and the checker points at a timing anywhere else in a requirement, while still checking the rest of it. A state group's values exclude each other, and the system sets them all: a state the environment changes, such as a device's health, is an event and a requirement that records it.
 
 To see `.entail` files in colour, with `entail check`'s problems as you type and go-to-definition, in VS Code or a JetBrains IDE, install [editors/entail/](editors/entail). `entail lsp` is the language server behind it.
 
@@ -35,11 +35,12 @@ git clone <repository-url> entail && cd entail
 git config core.hooksPath .githooks   # run the checks before every push
 cargo build --workspace
 (cd examples && cargo run -p entail -- check)
+(cd examples && cargo run --release -p entail -- verify)
 ```
 
 `entail check` with no files checks every file in the project around the current folder; with files, it checks those and the modules they import. It prints nothing and exits 0 when everything is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.
 
-`entail verify` checks the whole project, then uses z3 (on `PATH`) to look for requirements that conflict in each product and for requirements that can never apply in any product that has them. Every conflict it reports is real. When z3 cannot settle a product within `--timeout` seconds (60 by default, 0 for no limit), it says no conflict was found but none proven. It asks whether a requirement can apply only in products with no conflict found. It exits 1 on a conflict or on a requirement that can never apply. Add `--format json` for machine-readable output.
+`entail verify` checks the whole project, then uses z3 (on `PATH`) in each product to ask whether some state meets every invariant, and whether, from every such state, the system can answer each event. Together they prove the requirements can be met however long a run goes. Any state that meets the invariants counts as reachable, so every conflict it reports is real: change a requirement, or add an invariant that rules out the state it names. It also reports requirements that can never apply in any product that has them. When z3 cannot settle a question within `--timeout` seconds (60 by default, 0 for no limit), it says no conflict was found but none proven. It exits 1 on a conflict or on a requirement that can never apply. Add `--format json` for machine-readable output.
 
 ## Running the checks
 

@@ -115,4 +115,4 @@ cargo test --workspace
 (cd examples && cargo run --release -p entail -- verify)
 ```
 
-Every test should pass. `verify` on the example exits 1 on purpose: its spec conflicts in both products, `basic` and `with-display`.
+Every test should pass, and `verify` on the example prints "no conflict, for runs of any length" for both products, `basic` and `with-display`, and exits 0.

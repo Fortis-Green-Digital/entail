@@ -57,19 +57,19 @@ enum Command {
     ///
     /// Verifies the whole project around the current directory, after
     /// checking it as `entail check` does; it stops if that finds a
-    /// problem. Time is counted in ticks, the longest length that divides
-    /// every duration and fits twice into `[time] event_gap`. Each check
-    /// runs over twice the longest requirement's duration plus two ticks,
-    /// and a requirement that needs more than `[verify] max_ticks` is left
-    /// out. A conflict is a sequence of events, and states of `input`
-    /// groups, under which no behaviour of the system meets every
-    /// requirement; it is looked for in each product `[products]` lists,
-    /// or in one with every feature. Every conflict reported is real, but
-    /// where the system must react to events the solver often cannot prove
-    /// there is none, and says so. A requirement can never apply when, in
-    /// every product that has it, no run that meets the others lets it
-    /// trigger in scope with time to respond; that is asked only in
-    /// products with no conflict found. Exits non-zero on a conflict or a
+    /// problem. Requirements are read one step at a time: a state, one
+    /// event, the system's actions, and the next state. A requirement with
+    /// no trigger is an invariant, which every state meets, and a state
+    /// keeps its value through a step unless a triggered requirement that
+    /// applies sets it. In each product `[products]` lists, or in one with
+    /// every feature, it asks whether some state meets every invariant,
+    /// and whether, from every such state, the system can answer each
+    /// event; together these prove the requirements can be met however
+    /// long a run goes. Any state that meets the invariants counts as one
+    /// a run can reach, so every conflict reported is real, and an
+    /// invariant that rules out its state fixes it. A requirement can
+    /// never apply when, in every product that has it, no step that meets
+    /// the others lets it apply. Exits non-zero on a conflict or a
     /// requirement that can never apply. Needs `z3` on `PATH`.
     Verify {
         /// How to print the results.
@@ -112,13 +112,6 @@ enum Format {
 /// The JSON output of `entail verify --format json`.
 #[derive(Serialize)]
 struct JsonVerified {
-    /// The tick, such as `"500 ms"`, or null when nothing sets one.
-    tick: Option<String>,
-    /// How many ticks each check ran over.
-    ticks: usize,
-    /// The shortest time between two occurrences of one event that the
-    /// checks assume, or null with no tick.
-    event_spacing: Option<String>,
     /// Each product checked, in order.
     products: Vec<JsonProduct>,
     /// Each file with a finding, sorted by path.
@@ -414,21 +407,13 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
             .write(&mut sources, &mut *err)
             .ok();
     }
-    let at = verified.tick.map_or(String::new(), |tick| {
-        let tick = verify::duration(tick);
-        format!(" at a {tick} tick")
-    });
-    let spacing = verified.spacing.map_or(String::new(), |gap| {
-        let gap = verify::duration(gap);
-        format!(", assuming each event at least {gap} apart")
-    });
     for product in &verified.products {
         let name = match &product.name {
             Some(name) => format!("product `{name}`"),
             None => "the product with every feature".to_string(),
         };
         let found = match product.outcome {
-            verify::Outcome::Clear => "no conflict",
+            verify::Outcome::Clear => "no conflict, for runs of any length",
             verify::Outcome::Conflict => "a conflict",
             verify::Outcome::Unknown => "no conflict found, but none proven",
             verify::Outcome::Empty => {
@@ -436,8 +421,7 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
                 continue;
             }
         };
-        let ticks = verified.ticks;
-        let _ = writeln!(err, "{name}: {found} within {ticks} ticks{at}{spacing}");
+        let _ = writeln!(err, "{name}: {found}");
     }
 }
 
@@ -865,9 +849,6 @@ fn json_verified(files: &[File], verified: &Verified) -> JsonVerified {
         },
     });
     JsonVerified {
-        tick: verified.tick.map(verify::duration),
-        ticks: verified.ticks,
-        event_spacing: verified.spacing.map(verify::duration),
         products: products.collect(),
         files: by_path
             .into_iter()
@@ -1000,7 +981,7 @@ pub(crate) mod tests {
                 ("entail.toml", &format!("{}{toml}", TOML.1)),
                 (
                     "ontology/t.onto.entail",
-                    "class T\nevent E\naction x\nfeature D",
+                    "class T\nevent E\nevent F\naction x\nfeature D\nstate Mode of T = On | Off",
                 ),
                 ("specs/a.spec.entail", &spec),
             ],
@@ -1020,58 +1001,36 @@ pub(crate) mod tests {
 
     #[test]
     fn verify_reports_conflicts_and_a_line_per_product() {
-        let reqs = "req A { when E the T shall x within 1 s }\nreq B { the T shall not x }";
-        let dir = verify_tree("verify-human", "[time]\nevent_gap = \"3 s\"\n", reqs);
+        let reqs = "req A { when E the T shall x }\nreq B { the T shall not x }";
+        let dir = verify_tree("verify-human", "", reqs);
         let mut z3 = entail_z3::Z3::on_path();
         let (code, out, err) = verified(&dir.join("specs"), Format::Human, &mut z3);
         assert_eq!((code, out.as_str()), (ExitCode::FAILURE, ""));
-        assert!(err.contains("Error: `A` and `B` conflict"), "{err}");
-        assert!(err.contains("Note 1: events: at "), "{err}");
+        assert!(err.contains("Error: `A` and `B` conflict on `E`"), "{err}");
+        assert!(err.contains("Note 1: from any state"), "{err}");
         assert!(err.contains("Note 2: in every product"), "{err}");
         let last = err.lines().last().unwrap();
-        assert_eq!(
-            last,
-            "the product with every feature: a conflict within 4 ticks at a 1 s tick, \
-             assuming each event at least 3 s apart"
-        );
+        assert_eq!(last, "the product with every feature: a conflict");
         // Without `B`, it passes, and a listed product is named.
         let toml = "[products]\nbasic = []\n";
-        let dir = verify_tree(
-            "verify-clean",
-            toml,
-            "req A { when E the T shall x within 1 s }",
-        );
+        let dir = verify_tree("verify-clean", toml, "req A { when E the T shall x }");
         let (code, _, err) = verified(&dir, Format::Human, &mut z3);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(
             err,
-            "product `basic`: no conflict within 4 ticks at a 1 s tick, assuming each event \
-             at least 2 s apart\n"
-        );
-        // With no durations, nothing sets a tick to show.
-        let dir = verify_tree(
-            "verify-untimed",
-            "",
-            "req A { when E the T shall x immediately }",
-        );
-        let (_, _, err) = verified(&dir, Format::Human, &mut z3);
-        assert_eq!(
-            err,
-            "the product with every feature: no conflict within 2 ticks\n"
+            "product `basic`: no conflict, for runs of any length\n"
         );
     }
 
     #[test]
     fn verify_prints_one_json_document() {
-        let reqs = "req A { when E the T shall x within 1 s }\nreq B { the T shall not x }\n\
-                    req C { when E the T shall x }";
+        let reqs = "req A { when E the T shall x }\nreq B { the T shall not x }\n\
+                    req C { while T is On when F the T shall be Off }\n\
+                    req G { the T shall be Off }";
         let dir = verify_tree("verify-json", "", reqs);
         let (code, out, err) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
         assert_eq!((code, err.as_str()), (ExitCode::FAILURE, ""));
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(json["tick"], "1 s");
-        assert_eq!(json["ticks"], 4);
-        assert_eq!(json["event_spacing"], "2 s");
         assert_eq!(
             json["products"],
             serde_json::json!([
@@ -1093,8 +1052,8 @@ pub(crate) mod tests {
         assert_eq!(
             kinds,
             [
-                ("error", "`A` and `B` conflict"),
-                ("warning", "`C` cannot be checked within a bounded run"),
+                ("error", "`A` and `B` conflict on `E`"),
+                ("error", "`C` can never apply"),
             ]
         );
         let conflict = &findings[0];
@@ -1104,35 +1063,36 @@ pub(crate) mod tests {
         );
         assert_eq!(conflict["related"][0]["path"], "specs/a.spec.entail");
         assert_eq!(conflict["related"][0]["line"], 3);
-        assert_eq!(conflict["notes"][1], "in every product");
-        assert_eq!(json.as_object().unwrap().len(), 5);
-        // A warning alone does not fail.
-        let dir = verify_tree("verify-warn", "", "req C { when E the T shall x }");
-        let (code, _, _) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
-        assert_eq!(code, ExitCode::SUCCESS);
-        // With every requirement left out, there is nothing to check, and
-        // nothing is asked of the solver.
-        let capped = "[verify]\nmax_ticks = 3\n";
+        assert_eq!(
+            conflict["notes"],
+            serde_json::json!(["from the state where T is Off", "in every product"])
+        );
+        assert_eq!(json.as_object().unwrap().len(), 2);
+        // A warning alone does not fail, and a product with nothing to
+        // check asks nothing of the solver.
+        let toml = "[products]\nbasic = []\n";
         let dir = verify_tree(
-            "verify-empty",
-            capped,
-            "req A { when E the T shall x within 1 s }",
+            "verify-warn",
+            toml,
+            "req C { where D when E the T shall x }",
         );
         let (code, out, _) = verified(&dir, Format::Json, &mut Broken);
         assert_eq!(code, ExitCode::SUCCESS);
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(json["products"][0]["conflict"], "empty");
+        let warning = &json["files"][0]["findings"][0];
+        assert_eq!(
+            (warning["severity"].as_str(), warning["message"].as_str()),
+            (Some("warning"), Some("`C` is in no product"))
+        );
         let (_, _, err) = verified(&dir, Format::Human, &mut Broken);
         let last = err.lines().last().unwrap();
-        assert_eq!(
-            last,
-            "the product with every feature: no requirement to check"
-        );
+        assert_eq!(last, "product `basic`: no requirement to check");
     }
 
     #[test]
     fn verify_checks_first_and_needs_a_project() {
-        let dir = verify_tree("verify-bad", "", "req A { the T shall q every 1 s }");
+        let dir = verify_tree("verify-bad", "", "req A { the T shall not q }");
         for format in [Format::Human, Format::Json] {
             let (code, out, err) = verified(&dir, format, &mut Broken);
             assert_eq!(code, ExitCode::FAILURE);
@@ -1161,11 +1121,7 @@ pub(crate) mod tests {
             err.starts_with("error: there are no `.entail` files"),
             "{err}"
         );
-        let dir = verify_tree(
-            "verify-broken",
-            "",
-            "req A { when E the T shall x within 1 s }",
-        );
+        let dir = verify_tree("verify-broken", "", "req A { when E the T shall x }");
         let (code, _, err) = verified(&dir, Format::Human, &mut Broken);
         assert_eq!(
             (code, err.as_str()),
@@ -1179,10 +1135,7 @@ pub(crate) mod tests {
             "fails",
             &[
                 ("h.onto.entail", "class H\naction x"),
-                (
-                    "good.spec.entail",
-                    "import h\nreq A { the H shall x every 1 s }",
-                ),
+                ("good.spec.entail", "import h\nreq A { the H shall not x }"),
                 ("bad.spec.entail", r#"req B { the H "x" }"#),
             ],
         );
@@ -1207,15 +1160,12 @@ pub(crate) mod tests {
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
         // The error is on line 3, after a multi-byte `é` in the same span.
-        let bad_src = "import h\nreq A { the H shall x every 1 s }\nreq B { the H \"é\" }";
+        let bad_src = "import h\nreq A { the H shall not x }\nreq B { the H \"é\" }";
         let dir = tree(
             "json",
             &[
                 ("h.onto.entail", "class H\naction x"),
-                (
-                    "good.spec.entail",
-                    "import h\nreq C { the H shall x every 1 s }",
-                ),
+                ("good.spec.entail", "import h\nreq C { the H shall not x }"),
                 ("bad.spec.entail", bad_src),
             ],
         );
@@ -1283,14 +1233,14 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import devices\nreq A-1 { the H shall x every 1 s }",
+                    "import devices\nreq A-1 { the H shall not x }",
                 ),
                 (
                     "specs/b/b.spec.entail",
-                    "import devices\nreq A-1 { the H shall y every 1 s }",
+                    "import devices\nreq A-1 { the H shall not y }",
                 ),
                 ("specs/old.entail", ""),
-                ("other/c.spec.entail", "req A-1 { the H shall z every 1 s }"),
+                ("other/c.spec.entail", "req A-1 { the H shall not z }"),
             ],
         );
         let cycle = |a: &str, b: &str| format!("import cycle: `{a}` already depends on `{b}`");
@@ -1347,11 +1297,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import hvac.sensors\nreq A-1 { the H shall x every 1 s }",
+                    "import hvac.sensors\nreq A-1 { the H shall not x }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import hvac.sensors\nreq A-1 { the H shall y every 1 s }",
+                    "import hvac.sensors\nreq A-1 { the H shall not y }",
                 ),
             ],
         );
@@ -1421,11 +1371,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "one/s.spec.entail",
-                    "import hvac.sensors\nreq A { the H shall x every 1 s }",
+                    "import hvac.sensors\nreq A { the H shall not x }",
                 ),
                 (
                     "two/t.spec.entail",
-                    "import devices\nreq A { the H shall x every 1 s }",
+                    "import devices\nreq A { the H shall not x }",
                 ),
             ],
         );
@@ -1479,7 +1429,7 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import t\nreq A { where Display the Reading shall log every 1 s }",
+                    "import t\nreq A { where Display the Reading shall not log }",
                 ),
             ],
         );
@@ -1528,11 +1478,11 @@ pub(crate) mod tests {
                 ("ontology/h.onto.entail", "class H\naction x"),
                 (
                     "specs/s.spec.entail",
-                    "import h\nreq A { the H shall x every 1 s }",
+                    "import h\nreq A { the H shall not x }",
                 ),
                 (
                     "specs/t.spec.entail",
-                    "import h\nreq A { the H shall x every 1 s }\nreq A { the H shall x every 1 s }",
+                    "import h\nreq A { the H shall not x }\nreq A { the H shall not x }",
                 ),
                 ("specs/x.entail", ""),
             ],
@@ -1588,11 +1538,11 @@ pub(crate) mod tests {
                 ("ontology/b.onto.entail", "import a\nclass X"),
                 (
                     "specs/a.spec.entail",
-                    "import a\nreq A { the X shall go every 1 s }",
+                    "import a\nreq A { the X shall not go }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import a\nreq A { the X shall go every 1 s }",
+                    "import a\nreq A { the X shall not go }",
                 ),
             ],
         );
@@ -1633,7 +1583,7 @@ pub(crate) mod tests {
                 ("p/ontology/devices.onto.entail", "class Device\naction go"),
                 (
                     "p/specs/s.spec.entail",
-                    "import devices\nreq A { the Device shall go every 1 s }",
+                    "import devices\nreq A { the Device shall not go }",
                 ),
                 ("p/specs/x.onto.entail", ""),
                 ("p/ontology/hvac.fan.onto.entail", ""),

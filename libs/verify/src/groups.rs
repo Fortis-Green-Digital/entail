@@ -1,4 +1,4 @@
-//! The state groups a run must keep: one value of each at every tick.
+//! The state groups a step must keep: one value of each at every tick.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -8,8 +8,8 @@ use entail_dsl::{Definition, StateGroup};
 
 use crate::formal::{Fact, Formal};
 
-/// One state group of one subject. At every tick of a run, exactly one of
-/// its values holds for the subject.
+/// One state group of one subject. At every tick of a step, exactly one
+/// of its values holds for the subject. The system sets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     /// The class whose state it is, as [`Fact::State`] names it.
@@ -18,9 +18,6 @@ pub struct Group {
     pub name: String,
     /// Its values, in source order.
     pub values: Vec<String>,
-    /// Whether the environment sets it, as `input state` says. Otherwise
-    /// the system does.
-    pub input: bool,
 }
 
 /// The groups of each subject that a state of `formals` names: those of
@@ -55,7 +52,7 @@ pub fn groups<'a>(
     }
     let facts = formals
         .iter()
-        .flat_map(|f| f.scope.iter().map(|mode| &mode.fact).chain([&f.response]));
+        .flat_map(|f| f.scope.iter().chain([&f.response]));
     // Each subject with the values named for it.
     let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for fact in facts {
@@ -87,7 +84,6 @@ pub fn groups<'a>(
                     subject: String::from(subject),
                     name: group.name.text.clone(),
                     values: kept,
-                    input: group.input,
                 });
             }
             class = superclass.get(name).copied().flatten();
@@ -99,7 +95,6 @@ pub fn groups<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formal::{Mode, Timing};
     use alloc::string::ToString;
     use alloc::vec;
 
@@ -114,34 +109,25 @@ mod tests {
     fn formal(scope: &[Fact], response: Fact) -> Formal {
         Formal {
             features: Vec::new(),
-            scope: scope
-                .iter()
-                .map(|fact| Mode {
-                    fact: fact.clone(),
-                    held: 0,
-                })
-                .collect(),
+            scope: scope.to_vec(),
             trigger: None,
-            timing: Timing::Always,
+            negated: false,
             response,
         }
     }
 
-    /// Each group as `subject.name=values`, with `!` for an input.
+    /// Each group as `subject.name=values`.
     fn shown(src: &str, formals: &[Formal]) -> Vec<String> {
         let (spec, diagnostics) = entail_dsl::parse(src);
         assert_eq!(diagnostics, [], "{src}");
         groups(&spec.definitions, formals)
             .into_iter()
-            .map(|g| {
-                let mark = if g.input { "!" } else { "" };
-                alloc::format!("{}.{}{mark}={}", g.subject, g.name, g.values.join("|"))
-            })
+            .map(|g| alloc::format!("{}.{}={}", g.subject, g.name, g.values.join("|")))
             .collect()
     }
 
     const ONTOLOGY: &str = "class Device\nclass Probe : Device\nclass Fan\nclass Pump : Fan\n\
-                            input state Health of Device = Ok | Bad\n\
+                            state Health of Device = Ok | Bad\n\
                             state Mode of Probe = On | Off\n\
                             state Speed of Fan = Slow | Fast\n\
                             state Load of Pump = Low | High\n\
@@ -163,7 +149,7 @@ mod tests {
         // no `Power` or `Health` value.
         assert_eq!(
             shown(ONTOLOGY, &formals),
-            ["Device.Health!=Ok|Bad", "Probe.Mode=On|Off"]
+            ["Device.Health=Ok|Bad", "Probe.Mode=On|Off"]
         );
         // A class below the subject lends it nothing.
         let formals = [formal(&[], state("Fan", "Slow"))];
@@ -179,7 +165,7 @@ mod tests {
             shown(ONTOLOGY, &formals),
             [
                 "Probe.Mode=On|Off",
-                "Probe.Health!=Ok|Bad",
+                "Probe.Health=Ok|Bad",
                 "Pump.Load=Low|High",
                 "Pump.Speed=Slow|Fast",
             ]

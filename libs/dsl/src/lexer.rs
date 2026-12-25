@@ -45,6 +45,7 @@ pub(crate) enum Token<'src> {
     #[token("always", |_| Keyword::Always)]
     #[token("be", |_| Keyword::Be)]
     #[token("input", |_| Keyword::Input)]
+    #[token("initially", |_| Keyword::Initially)]
     Keyword(Keyword),
     #[token("{")]
     LBrace,
@@ -112,9 +113,11 @@ pub(crate) enum Keyword {
     Eventually,
     Always,
     Be,
-    /// Marks a state group the environment sets, as in `input state
-    /// Health of Device = …`.
+    /// Reserved, so that the parser can report `input state …`: entail
+    /// has no state groups the environment sets.
     Input,
+    /// Reserved for the states a run starts in.
+    Initially,
 }
 
 impl Keyword {
@@ -164,6 +167,7 @@ impl Keyword {
             Self::Always => "always",
             Self::Be => "be",
             Self::Input => "input",
+            Self::Initially => "initially",
         }
     }
 }
@@ -203,7 +207,7 @@ mod tests {
     fn every_keyword_lexes_as_itself_and_prints_its_text() {
         let src = "req import class action state event feature the shall when while \
                    if then where and or not is of within every after before for \
-                   until immediately eventually always be";
+                   until immediately eventually always be initially";
         let words: Vec<&str> = src.split_whitespace().collect();
         let tokens = lex(src);
         assert_eq!(tokens.len(), words.len());
