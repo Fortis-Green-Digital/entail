@@ -22,6 +22,8 @@ entail does not check timings. Write one in the trailing note, as in `shall log 
 
 To see `.entail` files in colour, with `entail check`'s problems as you type and go-to-definition, in VS Code or a JetBrains IDE, install [editors/entail/](editors/entail). `entail lsp` is the language server behind it.
 
+The user documentation lives in [site/](site), and the developer portal, on how entail is built, in [portal/](portal). Both are websites built from Markdown with Node 22.23.4 or later; `npm ci && npm run dev` in either folder previews it.
+
 For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
 
 ## Prerequisites

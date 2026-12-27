@@ -1,0 +1,22 @@
+/* A teal accent, in Starlight's dark and light palettes. */
+:root {
+	--sl-color-accent-low: #0b2e2c;
+	--sl-color-accent: #14857c;
+	--sl-color-accent-high: #a6ede3;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #c8f1ea;
+	--sl-color-accent: #0e7068;
+	--sl-color-accent-high: #0a3c38;
+}
+
+/* Keep the landing page's prose and examples at a readable width, lined up
+   with the hero above them. */
+.landing {
+	max-width: 52rem;
+}
+
+.landing h2 {
+	margin-top: 3rem;
+}

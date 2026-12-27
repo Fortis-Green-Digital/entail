@@ -1,0 +1,29 @@
+---
+title: Architecture
+description: How the entail workspace is laid out and why its core cannot do I/O.
+---
+
+entail is a Rust workspace organised by product area. It follows hexagonal layers, by directory, and `cargo xtask arch` enforces them.
+
+| Directory | Role |
+| --- | --- |
+| `libs/dsl` | The lexer (logos), parser (chumsky), spanned syntax tree, and diagnostics. |
+| `libs/check` | `check_project()`: parsing and every check across files, with a link from each name to its definition. |
+| `libs/verify` | Formalising a requirement over one step, the evaluator, the SMT encoding, and the contradiction, conflict, and vacuity searches. |
+| `adapters/z3` | The Solver port, implemented by running `z3 -in`. |
+| `apps/cli` | The `entail` binary: reads files, wires the adapters to the core, and prints with ariadne. Also `entail lsp`. |
+| `xtask` | `cargo xtask`: the mutation ratchet, its guard, the architecture check, and coverage. |
+| `fuzz` | The `check_file` fuzz target. |
+| `editors/entail` | The TextMate grammar and the VS Code and JetBrains clients. |
+| `site` | The user documentation. |
+| `portal` | This developer portal. |
+
+## The core does no I/O
+
+Crates under `libs/` are the core. They are `#![no_std]` and `#![forbid(unsafe_code)]`, so they cannot touch files, the network, processes, the environment, threads, or the clock. They take data and return data. When the core needs an answer from outside, such as a solver's verdict, it defines a port as a trait, and an adapter implements it.
+
+`cargo xtask arch` reads the resolved crate graph and every file rustc compiles for the core, and fails if a core crate depends on anything outside a short allowlist, has a build script, or names `std` outside its tests.
+
+## The CLI owns I/O
+
+The CLI asks the core what a file imports, reads those modules, and repeats. It then passes every file to the core sorted by real path, so which of two clashing items is flagged never depends on which files you named.

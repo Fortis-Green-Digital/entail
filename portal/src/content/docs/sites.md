@@ -1,0 +1,50 @@
+---
+title: Editing the sites
+description: How to edit and build the user documentation in site/ and this developer portal in portal/.
+---
+
+entail has two websites, both built with [Astro](https://astro.build) and [Starlight](https://starlight.astro.build):
+
+| Folder | Site | For | Preview |
+| --- | --- | --- | --- |
+| `site/` | User documentation | People who write and verify specs | http://localhost:4321 |
+| `portal/` | Developer portal | People who work on entail itself | http://localhost:4322 |
+
+Put a page in `site/` when it helps someone use entail: the language, the commands, their output, and how to install them. Put it in `portal/` when it explains how entail is built or how to change it: crates, tests, internals, and these sites. A user page may say what entail guarantees, such as "every conflict reported is real", and leave how it does so to the portal.
+
+## Building
+
+Both need Node 22.23.4 or later, which Astro requires. They build with npm, outside Cargo, so `cargo` commands and the pre-push hook do not build or check them.
+
+```sh
+(cd site && npm ci && npm run dev)      # user docs at http://localhost:4321
+(cd portal && npm ci && npm run dev)    # this portal at http://localhost:4322
+npm run build                           # in either folder: the static site, in dist/
+```
+
+Each site links to the other in its header. The address comes from `social` in its `astro.config.mjs`, which reads `ENTAIL_PORTAL_URL` in `site/` and `ENTAIL_DOCS_URL` in `portal/`, and falls back to the local preview. Set both when you build for a real host.
+
+## Writing a page
+
+Every page is a Markdown file under `src/content/docs/`, and its path is its URL: `verify/conflicts.md` is `/verify/conflicts/`. Start it with a title and a one-line description:
+
+```yaml
+---
+title: Conflicts
+description: How entail finds requirements that no system can meet together.
+---
+```
+
+Add the page to the sidebar in the site's `astro.config.mjs`. Use `.mdx` only when a page needs a component, as the user site's home page does for its cards.
+
+## entail code blocks
+
+Fence entail code with `entail`. Both sites colour it with the editors' own grammar, `editors/entail/syntaxes/entail.tmLanguage.json`, so a change to the grammar shows up at the next build.
+
+````text
+```entail
+req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log" }
+```
+````
+
+Copy diagnostics and other output from a real run, fenced with `text`, so the docs never show a message entail does not print.

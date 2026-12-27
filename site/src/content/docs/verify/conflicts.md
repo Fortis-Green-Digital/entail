@@ -1,0 +1,140 @@
+---
+title: Conflicts
+description: Contradictions, conflicts on an event, states that keep their value, and requirements that can never apply, with how to fix each.
+---
+
+`entail verify` reports invariants that contradict, conflicts on an event, and requirements that can never apply, plus a few warnings. A contradiction or a conflict names the smallest set of requirements involved, so you know which to change.
+
+## Invariants that contradict
+
+When no state meets every invariant, no run can start. entail drops each invariant in turn to find a smallest set that still contradicts:
+
+```entail
+req THERM-031 { the Thermostat shall be Off }
+req THERM-032 { the Thermostat shall be On }
+```
+
+```text
+Error: `THERM-031` and `THERM-032` contradict
+   ╭─[ specs/extra.spec.entail:2:5 ]
+   │
+ 2 │ req THERM-031 { the Thermostat shall be Off }
+   │     ────┬────
+   │         ╰────── change one of these, so that some state meets them all
+ 3 │ req THERM-032 { the Thermostat shall be On }
+   │     ────┬────
+   │         ╰────── contradicts it
+   │
+   │ Note: in products `basic`, `with-display`
+───╯
+```
+
+## Conflicts on an event
+
+A conflict is a state that meets the invariants and an event from it that the system cannot answer: every choice of actions and next state breaks some requirement. The state and the event are the environment's; the actions and the next state are the system's.
+
+```entail
+req THERM-011 { when Reset the Thermostat shall be On }
+req THERM-030 { when Reset the Thermostat shall be Off }
+```
+
+```text
+Error: `THERM-030` and `THERM-011` conflict on `Reset`
+    ╭─[ specs/extra.spec.entail:2:5 ]
+    │
+  2 │ req THERM-030 { when Reset the Thermostat shall be Off }
+    │     ────┬────
+    │         ╰────── change one of these, or add an invariant that rules out this state, so that the system can answer `Reset`
+    │
+    ├─[ specs/thermostat.spec.entail:54:5 ]
+    │
+ 54 │ req THERM-011 { when Reset the Thermostat shall be On }
+    │     ────┬────
+    │         ╰────── conflicts with it
+    │
+    │ Note 1: from the state where Thermostat is Healthy, Thermostat is Idle and Thermostat is On
+    │
+    │ Note 2: in products `basic`, `with-display`
+────╯
+```
+
+The first note is the state the conflict starts from. When a requirement only conflicts with another in some states, you can fix it by adding an invariant that rules that state out, instead of changing either requirement.
+
+A conflict names only the requirements it needs: take any one out, and the rest can answer the event. When Z3 cannot decide whether a requirement is needed, entail keeps it and adds a note: "the solver could not decide whether `THERM-011` is needed".
+
+## States that keep their value
+
+A state keeps its value through a step unless a requirement that applies in the step sets it. A conflict caused by that names the state:
+
+```text
+Error: `THERM-001` and `THERM-005` conflict on `SensorFault`
+    ╭─[ specs/thermostat.spec.entail:11:5 ]
+    │
+ 11 │ req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+    │     ────┬────
+    │         ╰────── change one of these, or add an invariant that rules out this state, so that the system can answer `SensorFault`
+    │
+ 32 │ req THERM-005 { when SensorFault the Thermostat shall be Off }
+    │     ────┬────
+    │         ╰────── conflicts with it
+    │
+    │ Note 1: from the state where Thermostat is Healthy, Thermostat is Heating and Thermostat is On
+    │
+    │ Note 2: in products `basic`, `with-display`
+    │
+    │ Note 3: `Thermostat` keeps `Heating`, because no requirement that applies from this state sets it on `SensorFault`
+────╯
+```
+
+The fix is usually a requirement that sets the state on that event, here `when SensorFault the Thermostat shall be Idle`. [Steps and state](/guides/steps/#states-keep-their-value) explains the rule.
+
+## Requirements that can never apply
+
+A requirement applies in a step when its event happens, its `while` states held before it, and the product has its `where` features. In each product, Z3 asks whether each requirement can apply in some step, from a state that meets the invariants, in which every requirement holds. If not, it holds only vacuously: its `while` states may never hold together, or the invariants rule them out.
+
+```entail
+req THERM-033 { while Thermostat is Off and Thermostat is Heating when Reset the Thermostat shall log Reading }
+```
+
+```text
+Error: `THERM-033` can never apply
+   ╭─[ specs/extra.spec.entail:2:5 ]
+   │
+ 2 │ req THERM-033 { while Thermostat is Off and Thermostat is Heating when Reset the Thermostat shall log Reading }
+   │     ────┬────
+   │         ╰────── it should apply in some step that meets the others, from a state that meets every invariant; check its `while` states, trigger, and `where` features
+───╯
+```
+
+A requirement that can never apply in any product that has it fails `entail verify`.
+
+A conflict can keep a requirement from being asked: in a product whose invariants contradict, or when its own event conflicts there and Z3 finds it cannot apply, since the conflict may be why. entail then warns that it was not checked, unless the requirement is part of the conflict:
+
+```text
+Warning: `THERM-012` was not checked for whether it can apply
+    ╭─[ specs/thermostat.spec.entail:55:5 ]
+    │
+ 55 │ req THERM-012 { when Reset the Thermostat shall be Healthy }
+    │     ────┬────
+    │         ╰────── it could not be checked in `basic`, `with-display`, because of the conflict there; resolve it and verify again
+────╯
+```
+
+When Z3 could not decide a conflict check whose conflict would also keep a requirement from applying, the `can never apply` error adds a note:
+
+```text
+wherever it was asked, the solver could not decide a conflict check whose conflict would also keep it from applying
+```
+
+## Warnings
+
+Warnings do not fail `entail verify`. Each names one requirement and says what to do:
+
+| Warning | When | What to do |
+| --- | --- | --- |
+| `was not checked for whether it can apply` | A conflict in each product that has it kept it from being asked, as above. | Resolve the conflict and verify again. |
+| `can never apply where it could be checked` | It can never apply in the products where it was asked, and a conflict kept it from being asked in the others. | Resolve the conflict; it may then apply there. |
+| `may never apply` | Z3 could not decide whether it can ever apply within `--timeout`. | Verify again with a longer `--timeout`. |
+| `is in no product` | No product in `[products]` has all its `where` features, so nothing checks it. | List a product with those features. See [Products](/guides/products/#requirements-in-no-product). |
+| `no conflict found, but none proven` (in the product summary) | Z3 could not settle a contradiction or conflict question within `--timeout`. | Verify again with a longer `--timeout`. |
+

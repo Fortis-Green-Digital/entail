@@ -46,6 +46,15 @@ editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
                 bundle; keep its keywords in step with the lexer. The
                 extension also starts `entail lsp`; lsp4ij/ is the
                 template that JetBrains IDEs' LSP4IJ plugin imports
+site/           the product site and user documentation: Astro with
+                Starlight, one Markdown or MDX page per file in
+                src/content/docs/; it colours `entail` code blocks with
+                editors/entail's grammar; copy diagnostics into it from
+                real runs. It covers using entail only
+portal/         the developer portal, built like site/: how entail is
+                built and how to change it (architecture, internals,
+                checks, the sites). A page about crates, tests, or how a
+                check works inside goes here, not in site/
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
@@ -110,7 +119,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Cargo builds everything.** For a Rust-only workspace it covers building,
   testing, linting, mutation testing, and coverage, so there is no second
   build system. Declare dependency versions once in the root
-  `[workspace.dependencies]`; crates use `.workspace = true`.
+  `[workspace.dependencies]`; crates use `.workspace = true`. The three
+  folders that are not Rust, `editors/entail/`, `site/`, and `portal/`,
+  build with npm on their own; nothing in Cargo or the pre-push hook builds them.
 - **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
   an importer and goes out through a printer. **Requirements are strict:**
@@ -368,6 +379,8 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 (cd examples && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
 (cd examples && cargo run --release -p entail -- verify)  # needs z3 on PATH
 (cd examples && cargo run --release -p entail -- verify --format json --timeout 30)
+(cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
+(cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
 # for musl, so --target picks the gnu toolchain the orb has.

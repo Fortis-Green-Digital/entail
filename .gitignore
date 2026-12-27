@@ -3,3 +3,9 @@
 /fuzz/corpus/
 /fuzz/artifacts/
 /editors/entail/node_modules/
+/site/node_modules/
+/site/dist/
+/site/.astro/
+/portal/node_modules/
+/portal/dist/
+/portal/.astro/

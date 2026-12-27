@@ -1,0 +1,22 @@
+---
+// Starlight's social icons, shown as text: each site lists the other in
+// `social` in its astro.config.mjs, and a word reads better than an icon.
+import config from 'virtual:starlight/user-config';
+
+const links = config.social || [];
+---
+
+{links.map(({ label, href }) => <a {href}>{label}</a>)}
+
+<style>
+	a {
+		color: var(--sl-color-text-accent);
+		font-size: var(--sl-text-sm);
+		font-weight: 600;
+		text-decoration: none;
+		white-space: nowrap;
+	}
+	a:hover {
+		color: var(--sl-color-white);
+	}
+</style>

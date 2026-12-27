@@ -1,0 +1,123 @@
+---
+title: Reads like English for humans, reads like code for machines
+description: entail enables specification of requirements in code that looks like natural language, making it easy for programmers and non-programmers to create precise, consistent and readable requirements.
+template: splash
+hero:
+  tagline: Precise, consistent requirements that anyone can write.
+  actions:
+    - text: Get started
+      link: /start/introduction/
+      icon: right-arrow
+    - text: Read the language guide
+      link: /guides/requirements/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<div class="landing">
+
+## Requirements are code
+
+You define the words, then use them. First you list the things your system has: its states, the events it reacts to, and the actions it takes. Requirements can only use words from that list, so entail catches typos and vague wording for you.
+
+```entail
+// specs/thermostat.spec.entail
+import devices
+import thermostat
+
+// An invariant: every state meets it.
+req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+
+// A state change: `while` reads the state before the event, `shall be` the state after.
+req THERM-003 {
+  while Thermostat is On and Thermostat is Idle
+  when ReadingArrives
+  the Thermostat shall be Heating
+}
+
+req THERM-004 { if SensorFault then the Thermostat shall shut-down }
+```
+
+## Two commands: check and verify
+
+entail checks a spec in two stages. **`entail check` validates syntax**: is each requirement written correctly? **`entail verify` validates correctness**: can a system meet all the requirements together? A spec can pass check and still fail verify, the way a program can compile and still have a bug.
+
+### Check: is every requirement written correctly?
+
+`entail check` reads the whole project and makes sure that:
+
+- each requirement follows the language's grammar, with its parts in the right order;
+- every name it uses, such as `Thermostat`, `SensorFault`, or `Heating`, is defined in the ontology and imported;
+- each name is the right kind of thing in its place, such as an event after `when` and a state after `is`.
+
+It's cheap and fast to run with no additional dependencies. Your editor shows the same problems as you type. Each one underlines the text at fault and says what should go there:
+
+```text
+Error: a requirement must name its action
+   ╭─[ specs/bad.spec.entail:6:58 ]
+   │
+ 6 │ req THERM-022 { when ReadingArrives the Thermostat shall "log every reading" }
+   │                                                          ─────────┬─────────
+   │                                                                   ╰─────────── expected action name; a quoted note may follow it
+───╯
+```
+
+### Verify: can the requirements all be met?
+
+`entail verify` runs check first, then asks the Z3 solver three questions about each product:
+
+- **Do the rules that always hold agree with each other?** For example, "the thermostat is always Off" and "the thermostat is always On" cannot both hold.
+- **Can the system always respond?** Whatever state the system is in and whatever event arrives, is there some response that meets every requirement?
+- **Does every requirement ever matter?** A requirement whose conditions can never all hold at once does nothing, and usually hides a mistake.
+
+When the answers are yes, the spec holds however long the system runs. When the system cannot respond, entail names the requirements that clash, the event, and the state it happens in. Here, a fault turns the thermostat Off, but nothing stops it Heating, and another requirement says an Off thermostat must be Idle:
+
+```text
+Error: `THERM-001` and `THERM-005` conflict on `SensorFault`
+    ╭─[ specs/thermostat.spec.entail:11:5 ]
+    │
+ 11 │ req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+    │     ────┬────
+    │         ╰────── change one of these, or add an invariant that rules out this state, so that the system can answer `SensorFault`
+    │
+ 32 │ req THERM-005 { when SensorFault the Thermostat shall be Off }
+    │     ────┬────
+    │         ╰────── conflicts with it
+    │
+    │ Note 1: from the state where Thermostat is Healthy, Thermostat is Heating and Thermostat is On
+    │
+    │ Note 2: in products `basic`, `with-display`
+    │
+    │ Note 3: `Thermostat` keeps `Heating`, because no requirement that applies from this state sets it on `SensorFault`
+────╯
+```
+
+## What entail gives you
+
+<CardGrid>
+	<Card title="EARS patterns" icon="pencil">
+		Ubiquitous, `when`, `while`, `if … then`, and `where` requirements, in a fixed order that reads as
+		English.
+	</Card>
+	<Card title="Step semantics" icon="seti:clock">
+		Each requirement describes one step, like one request to a web app. States keep their value
+		unless a requirement changes them.
+	</Card>
+	<Card title="A typed ontology" icon="seti:json">
+		Classes, states, events, actions, and features in modules you import, checked across the whole
+		project.
+	</Card>
+	<Card title="Product lines" icon="puzzle">
+		Mark requirements with features, list the products that ship, and verify each product on its own.
+	</Card>
+	<Card title="Proofs, not samples" icon="approve-check">
+		Z3 proves each product free of conflicts for runs of any length, and finds requirements that can
+		never apply.
+	</Card>
+	<Card title="Editor support" icon="laptop">
+		A TextMate grammar and a language server, `entail lsp`, for VS Code and every JetBrains IDE.
+	</Card>
+</CardGrid>
+
+</div>
