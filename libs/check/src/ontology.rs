@@ -1376,11 +1376,13 @@ impl<'a> Names<'a> {
                 continue;
             };
             let value = &condition.value;
-            let Some(object) = self.state(file, target, reference, value, false, ontology) else {
+            let Some(objects) = self.state(file, target, reference, value, false, ontology) else {
                 continue;
             };
-            let constant = ontology.constant(object, &value.text);
-            if constant != configured {
+            // Each of a union's objects must read the value as `where` or
+            // `while` does.
+            let misread_by = |&o: &usize| ontology.constant(o, &value.text) != configured;
+            if objects.iter().any(misread_by) {
                 self.found
                     .push((file, misread(reference, value, configured)));
             }
@@ -1432,10 +1434,10 @@ impl<'a> Names<'a> {
                     self.found.push((file, found));
                 }
                 let value = &written.name;
-                let Some(object) = self.state(file, subject, system, value, true, ontology) else {
+                let Some(objects) = self.state(file, subject, system, value, true, ontology) else {
                     return;
                 };
-                if ontology.constant(object, &value.text) {
+                if objects.iter().any(|&o| ontology.constant(o, &value.text)) {
                     let message = format!(
                         "`{}` is a `const` state: a product decides it, and no requirement may \
                          set it",
@@ -1446,7 +1448,11 @@ impl<'a> Names<'a> {
                     self.found
                         .push((file, at(value, message, label, Vec::new())));
                 }
-                let kinds = ontology.kinds_of_state(object, &value.text);
+                // A value with kinds in any of a union's objects needs a
+                // quantifier.
+                let kinds = objects
+                    .iter()
+                    .find_map(|&o| ontology.kinds_of_state(o, &value.text));
                 self.quantified(file, negated, written, kinds, true);
             }
         }
@@ -1730,18 +1736,18 @@ impl<'a> Names<'a> {
         })
     }
 
-    /// The object whose state group has `value`, the first of `target`'s,
-    /// named at `reference`, flagging a value it lacks, or one that not
-    /// every object of a union has.
-    fn state(
+    /// `target`'s objects, each of which has `value` in a state group,
+    /// named at `reference`; or `None` after flagging a value the first
+    /// lacks, or one that not every object of a union has.
+    fn state<'o>(
         &mut self,
         file: usize,
         target: Target,
         reference: &Text,
         value: &Text,
         subject: bool,
-        ontology: &Ontology,
-    ) -> Option<usize> {
+        ontology: &'o Ontology,
+    ) -> Option<&'o [usize]> {
         let objects = ontology.objects_of(target);
         let &object = objects.first()?;
         let Some((source, defined)) = ontology.value(object, &value.text) else {
@@ -1783,11 +1789,11 @@ impl<'a> Names<'a> {
             let (source, union) = ontology.unions[union];
             return self.missing(file, source, &union.name, value, message, label);
         }
-        Some(object)
+        Some(objects)
     }
 
     /// Flags `value`, which the union defined at `union` lacks.
-    fn missing(
+    fn missing<T>(
         &mut self,
         file: usize,
         source: usize,
@@ -1795,7 +1801,7 @@ impl<'a> Names<'a> {
         value: &Text,
         message: String,
         label: &str,
-    ) -> Option<usize> {
+    ) -> Option<T> {
         let union_here = vec![related(source, union, "the union is defined here")];
         self.found
             .push((file, at(value, message, label, union_here)));
@@ -2585,6 +2591,39 @@ mod tests {
             [
                 pair("`locks` is not a list of `Loose` in `Drive`", "locks"),
                 pair("`On` is not a state every `Item` has", "On"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_union_reads_each_of_its_objects_states() {
+        // Only `Remote`, the second object, has a `const` group and a value
+        // with kinds, and each is still checked.
+        let src = "enum Level = Low | High\nenum Level.High = Max | Peak\n\
+                   union Panel = Display | Remote\n\
+                   object Root {\n  has display: Display\n  has remote: Remote\n}\n\
+                   object Display {\n  mode = On | Off\n  level = Low | High\n  on tick()\n}\n\
+                   object Remote {\n  const mode = On | Off\n  level: Level\n}\n";
+        let spec = "subject Panel\n\
+                    requirement A { when tick the Panel shall be On }\n\
+                    requirement B { while Panel is Off when tick the Panel shall be Low }\n\
+                    requirement C { when tick the Panel shall be High }\n\
+                    requirement D { when tick the Panel shall be some High }";
+        assert_eq!(
+            with(src, spec),
+            [
+                pair(
+                    "`On` is a `const` state: a product decides it, and no requirement may set it",
+                    "On"
+                ),
+                pair(
+                    "`Off` is a `const` state, so it is product configuration",
+                    "Off"
+                ),
+                pair(
+                    "`High` has kinds below it, so the response must say which",
+                    "High"
+                ),
             ]
         );
     }
