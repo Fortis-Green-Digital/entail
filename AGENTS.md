@@ -243,8 +243,12 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   or class named elsewhere. Later walks must keep to the same rules.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including `initially`,
-  `be`, and `not` and `or`, so a later feature never turns a name some
-  spec already uses into a keyword. It keeps the time words (`within`,
+  `be`, and `not` and `or`, and the object model's words (`object`,
+  `subject`, `enum`, `union`, `requirement`, `invariant`, `has`, `on`,
+  `const`, `each`, `some`, `one`, `child`, `descendant`, `parent`,
+  `ancestor`, `in`, `add`, `remove`, `to`, `from`) and its `?`, `#`, `[`,
+  and `]` tokens, so a later feature never turns a name some spec already
+  uses into a keyword. It keeps the time words (`within`,
   `every`, `after`, `between`, `before`, `for`, `until`, `immediately`,
   `eventually`, `always`) and `input`, so the parser can point at a
   timing or an input group exactly, and no spec can use them as names.

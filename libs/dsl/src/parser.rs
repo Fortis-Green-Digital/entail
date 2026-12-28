@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn keeps_valid_requirements_before_a_trailing_error() {
-        let valid = "req A-1 { the Heater shall on }\nreq A-2 { the Heater shall off }\n";
+        let valid = "req A-1 { the Heater shall go }\nreq A-2 { the Heater shall off }\n";
         for (tail, at) in [
             ("req A-3 { the Heater", ""),
             ("stray", "stray"),
@@ -1240,7 +1240,7 @@ mod tests {
     #[test]
     fn reports_each_of_two_consecutive_broken_requirements() {
         let src = r#"
-            req A-1 the Heater shall on }
+            req A-1 the Heater shall go }
             req A-2 the Heater shall off }
             req A-3 { the Heater shall ok }
         "#;
@@ -1254,7 +1254,7 @@ mod tests {
     #[test]
     fn an_unclosed_brace_does_not_swallow_later_requirements() {
         let src = r#"
-            req A-1 { the Heater shall on
+            req A-1 { the Heater shall go
             req A-2 { the Heater shall off }
             req A-3 { the Heater shall x } }
             req A-4 { the Heater shall y }
@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn stray_prose_reports_only_what_could_start_an_item() {
-        // `is`, `when`, and the second `the` are keywords, but none starts
+        // `is`, `on`, `when`, and the second `the` are keywords, but none starts
         // an item, so recovery skips them with the rest.
         let src = "the heater is on when the fan runs";
         let (_, diagnostics) = parse(src);
@@ -1325,7 +1325,7 @@ mod tests {
 
     #[test]
     fn names_an_invalid_character() {
-        let src = r#"req A-1 { the Héater shall on }"#;
+        let src = r#"req A-1 { the Héater shall go }"#;
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["é"]);
         assert_eq!(diagnostics[0].message, "unexpected character `é`");
@@ -1396,14 +1396,14 @@ mod tests {
 
     #[test]
     fn a_comment_may_end_the_file_without_a_newline() {
-        let (spec, diagnostics) = parse("req A-1 { the Heater shall on } // done");
+        let (spec, diagnostics) = parse("req A-1 { the Heater shall go } // done");
         assert_eq!(diagnostics, []);
         assert_eq!(ids(&spec), ["A-1"]);
     }
 
     #[test]
     fn parses_imports_of_plain_and_dotted_modules() {
-        let src = "import devices\nimport hvac.sensors\nreq A-1 { the H shall on }";
+        let src = "import devices\nimport hvac.sensors\nreq A-1 { the H shall go }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(diagnostics, []);
         assert_eq!(modules(&spec), ["devices", "hvac.sensors"]);
@@ -1414,7 +1414,7 @@ mod tests {
 
     #[test]
     fn an_import_after_a_requirement_is_kept_but_flagged() {
-        let src = "import a\nreq A-1 { the H shall on }\nimport b\nimport c";
+        let src = "import a\nreq A-1 { the H shall go }\nimport b\nimport c";
         let (spec, diagnostics) = parse(src);
         assert_eq!(modules(&spec), ["a", "b", "c"]);
         assert_eq!(flagged(src, &diagnostics), ["import b", "import c"]);
@@ -1427,7 +1427,7 @@ mod tests {
 
     #[test]
     fn an_import_needs_a_module_name() {
-        let src = "import \"devices\"\nimport when\nreq A-1 { the H shall on }";
+        let src = "import \"devices\"\nimport when\nreq A-1 { the H shall go }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(spec.imports, []);
         assert_eq!(ids(&spec), ["A-1"]);
@@ -1485,7 +1485,7 @@ mod tests {
     fn diagnostics_come_in_source_order() {
         // The order check runs after parsing, so its diagnostic for the
         // import must be sorted in among the parser's own.
-        let src = "req A-1 { the H shall on }\nimport a\nreq A-2 { oops }";
+        let src = "req A-1 { the H shall go }\nimport a\nreq A-2 { oops }";
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["import a", "oops"]);
     }

@@ -46,7 +46,12 @@ the  shall  be  not  is  of  and  or
 when  while  if  then  where
 within  every  after  between  before  for  until
 immediately  eventually  always  initially
+object  subject  enum  union  requirement  invariant
+has  on  const  each  some  one
+child  descendant  parent  ancestor  in  add  remove  to  from
 ```
+
+The characters `?`, `#`, `[`, and `]` are reserved the same way.
 
 ## Errors
 

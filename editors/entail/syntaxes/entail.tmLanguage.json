@@ -89,7 +89,7 @@
     },
     "response": {
       "comment": "`shall log Reading` and `shall not heat` name an action; `shall be Off` names a state, which the keyword rule colours.",
-      "match": "(?<![A-Za-z0-9_-])(shall)(?![A-Za-z0-9_-])(?:\\s+(not)(?![A-Za-z0-9_-]))?(?:\\s+(?!(?:be|within|every|after|between|before|for|until|immediately|eventually|always)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*))?",
+      "match": "(?<![A-Za-z0-9_-])(shall)(?![A-Za-z0-9_-])(?:\\s+(not)(?![A-Za-z0-9_-]))?(?:\\s+(?!(?:the|be|not|is|of|and|or|in|to|from|on|has|const|add|remove|each|some|one|child|descendant|parent|ancestor|within|every|after|between|before|for|until|immediately|eventually|always)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*))?",
       "captures": {
         "1": { "name": "keyword.other.shall.entail" },
         "2": { "name": "keyword.other.word.entail" },
@@ -127,7 +127,7 @@
         },
         {
           "name": "keyword.other.word.entail",
-          "match": "(?<![A-Za-z0-9_-])(?:and|or|not|is|of)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:and|or|not|is|of|in|to|from|add|remove|each|some|one|child|descendant|parent|ancestor)(?![A-Za-z0-9_-])"
         },
         {
           "name": "keyword.other.entail",
@@ -135,7 +135,11 @@
         },
         {
           "name": "storage.type.entail",
-          "match": "(?<![A-Za-z0-9_-])(?:req|import|class|action|state|event|feature|input)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:req|requirement|invariant|import|object|subject|enum|union|class|action|state|event|feature|input)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "storage.modifier.entail",
+          "match": "(?<![A-Za-z0-9_-])(?:has|on|const)(?![A-Za-z0-9_-])"
         }
       ]
     },
@@ -149,7 +153,11 @@
         { "name": "punctuation.section.block.end.entail", "match": "\\}" },
         { "name": "punctuation.section.parens.begin.entail", "match": "\\(" },
         { "name": "punctuation.section.parens.end.entail", "match": "\\)" },
+        { "name": "punctuation.section.brackets.begin.entail", "match": "\\[" },
+        { "name": "punctuation.section.brackets.end.entail", "match": "\\]" },
         { "name": "punctuation.separator.entail", "match": "[:,.]" },
+        { "name": "keyword.operator.optional.entail", "match": "\\?" },
+        { "name": "punctuation.definition.attribute.entail", "match": "#" },
         { "name": "invalid.illegal.character.entail", "match": "[^\\s]" }
       ]
     }

@@ -46,6 +46,27 @@ pub(crate) enum Token<'src> {
     #[token("be", |_| Keyword::Be)]
     #[token("input", |_| Keyword::Input)]
     #[token("initially", |_| Keyword::Initially)]
+    #[token("object", |_| Keyword::Object)]
+    #[token("subject", |_| Keyword::Subject)]
+    #[token("enum", |_| Keyword::Enum)]
+    #[token("union", |_| Keyword::Union)]
+    #[token("requirement", |_| Keyword::Requirement)]
+    #[token("invariant", |_| Keyword::Invariant)]
+    #[token("has", |_| Keyword::Has)]
+    #[token("on", |_| Keyword::On)]
+    #[token("const", |_| Keyword::Const)]
+    #[token("each", |_| Keyword::Each)]
+    #[token("some", |_| Keyword::Some)]
+    #[token("one", |_| Keyword::One)]
+    #[token("child", |_| Keyword::Child)]
+    #[token("descendant", |_| Keyword::Descendant)]
+    #[token("parent", |_| Keyword::Parent)]
+    #[token("ancestor", |_| Keyword::Ancestor)]
+    #[token("in", |_| Keyword::In)]
+    #[token("add", |_| Keyword::Add)]
+    #[token("remove", |_| Keyword::Remove)]
+    #[token("to", |_| Keyword::To)]
+    #[token("from", |_| Keyword::From)]
     Keyword(Keyword),
     #[token("{")]
     LBrace,
@@ -65,6 +86,14 @@ pub(crate) enum Token<'src> {
     Bar,
     #[token(".")]
     Dot,
+    #[token("?")]
+    Question,
+    #[token("#")]
+    Hash,
+    #[token("[")]
+    LBracket,
+    #[token("]")]
+    RBracket,
     #[regex(r"[A-Za-z][A-Za-z0-9_-]*")]
     Name(&'src str),
     /// Digits, with an optional fraction, such as `30` or `1.5`. A duration
@@ -118,6 +147,48 @@ pub(crate) enum Keyword {
     Input,
     /// Reserved for the states a run starts in.
     Initially,
+    /// Reserved for an ontology file's `object` blocks.
+    Object,
+    /// Reserved for the object a spec file's requirements are about.
+    Subject,
+    /// Reserved for a named set of values.
+    Enum,
+    /// Reserved for a choice between objects.
+    Union,
+    /// Reserved to replace `req`.
+    Requirement,
+    /// Reserved for rules that hold in every state.
+    Invariant,
+    /// Reserved to mark a component or an owning list.
+    Has,
+    /// Reserved to mark an event an object receives.
+    On,
+    /// Reserved for a state group a product may pin.
+    Const,
+    /// Reserved for every instance or leaf value.
+    Each,
+    /// Reserved for at least one instance or leaf value.
+    Some,
+    /// Reserved for exactly one instance or leaf value.
+    One,
+    /// Reserved for a scope one level down a tree.
+    Child,
+    /// Reserved for a scope any depth down a tree.
+    Descendant,
+    /// Reserved for a scope one level up a tree.
+    Parent,
+    /// Reserved for a scope any depth up a tree.
+    Ancestor,
+    /// Reserved for membership of a reference list.
+    In,
+    /// Reserved for adding to a reference list.
+    Add,
+    /// Reserved for removing from a reference list.
+    Remove,
+    /// Reserved for the list `add` names.
+    To,
+    /// Reserved for the list `remove` names.
+    From,
 }
 
 impl Keyword {
@@ -168,6 +239,27 @@ impl Keyword {
             Self::Be => "be",
             Self::Input => "input",
             Self::Initially => "initially",
+            Self::Object => "object",
+            Self::Subject => "subject",
+            Self::Enum => "enum",
+            Self::Union => "union",
+            Self::Requirement => "requirement",
+            Self::Invariant => "invariant",
+            Self::Has => "has",
+            Self::On => "on",
+            Self::Const => "const",
+            Self::Each => "each",
+            Self::Some => "some",
+            Self::One => "one",
+            Self::Child => "child",
+            Self::Descendant => "descendant",
+            Self::Parent => "parent",
+            Self::Ancestor => "ancestor",
+            Self::In => "in",
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::To => "to",
+            Self::From => "from",
         }
     }
 }
@@ -186,6 +278,10 @@ impl fmt::Display for Token<'_> {
             Self::Equals => "=",
             Self::Bar => "|",
             Self::Dot => ".",
+            Self::Question => "?",
+            Self::Hash => "#",
+            Self::LBracket => "[",
+            Self::RBracket => "]",
             Self::Name(text) | Self::Number(text) => text,
             Self::Str(text) | Self::UnclosedStr(text) => return write!(f, "{text}"),
         };
@@ -207,7 +303,9 @@ mod tests {
     fn every_keyword_lexes_as_itself_and_prints_its_text() {
         let src = "req import class action state event feature the shall when while \
                    if then where and or not is of within every after before for \
-                   until immediately eventually always be initially";
+                   until immediately eventually always be initially object subject \
+                   enum union requirement invariant has on const each some one child \
+                   descendant parent ancestor in add remove to from";
         let words: Vec<&str> = src.split_whitespace().collect();
         let tokens = lex(src);
         assert_eq!(tokens.len(), words.len());
@@ -223,11 +321,13 @@ mod tests {
     #[test]
     fn a_keyword_inside_a_longer_name_is_a_name() {
         assert_eq!(
-            lex("if-1 forecast stated s"),
+            lex("if-1 forecast stated online inside s"),
             [
                 Token::Name("if-1"),
                 Token::Name("forecast"),
                 Token::Name("stated"),
+                Token::Name("online"),
+                Token::Name("inside"),
                 Token::Name("s"),
             ]
         );
@@ -254,14 +354,15 @@ mod tests {
 
     #[test]
     fn prints_punctuation_in_backticks() {
-        let printed: Vec<_> = lex("{ } ( ) : , = | .")
+        let printed: Vec<_> = lex("{ } ( ) : , = | . ? # [ ]")
             .iter()
             .map(|t| t.to_string())
             .collect();
         assert_eq!(
             printed,
             [
-                "`{`", "`}`", "`(`", "`)`", "`:`", "`,`", "`=`", "`|`", "`.`"
+                "`{`", "`}`", "`(`", "`)`", "`:`", "`,`", "`=`", "`|`", "`.`", "`?`", "`#`", "`[`",
+                "`]`"
             ]
         );
     }

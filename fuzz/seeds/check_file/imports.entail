@@ -1,6 +1,6 @@
 import devices
 import hvac.sensors
-req A-1 { the Heater shall on }
+req A-1 { the Heater shall go }
 import late
 import when
 import hvac .x
