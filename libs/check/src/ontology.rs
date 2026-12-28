@@ -26,15 +26,15 @@
 //! bound. A diagnostic that can repeat once per reference names only text
 //! at its own reference, never an object's or group's name from elsewhere.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Definition, Diagnostic, Enum, Object, Property, PropertyKind, Related, Requirement, Response,
-    Text,
+    Definition, Diagnostic, Enum, Object, Property, PropertyKind, Quantifier, Refinement, Related,
+    Requirement, Response, Text, Value,
 };
 
 use crate::Link;
@@ -45,6 +45,8 @@ pub(crate) struct File<'a> {
     pub module: Option<&'a str>,
     /// Its definitions, or none if its role forbids them.
     pub definitions: &'a [Definition],
+    /// Its refinements, or none if its role forbids them.
+    pub refinements: &'a [Refinement],
     /// Its requirements, or none if its role forbids them.
     pub requirements: &'a [Requirement],
     /// Its `subject` lines, or none if its role forbids them.
@@ -118,10 +120,11 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
     // The first value of each name, only so a reference to it as another
     // kind of term can say what it is.
     let mut value_names: BTreeMap<&str, (usize, &Text)> = BTreeMap::new();
+    ontology.tree = vec![Vec::new(); ontology.enums.len()];
     for (i, &(source, e)) in ontology.enums.iter().enumerate() {
         for value in &e.values {
             value_names.entry(&value.text).or_insert((source, value));
-            if let Some(&first) = ontology.enum_values.get(&(i, value.text.as_str())) {
+            if let Some(&(_, first)) = ontology.enum_values.get(&(i, value.text.as_str())) {
                 // Names only the value, so many repeats keep memory linear.
                 let message = format!("`{}` is already a value of this enum", value.text);
                 let first_here = vec![related(source, first, "first defined here")];
@@ -129,8 +132,11 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
                 diagnostics.push((source, found));
                 continue;
             }
-            ontology.enum_values.insert((i, &value.text), value);
+            ontology
+                .enum_values
+                .insert((i, &value.text), (source, value));
             ontology.holding.entry(&value.text).or_default().push(i);
+            ontology.tree[i].push((source, value));
         }
     }
     for &(source, object) in &ontology.objects {
@@ -150,6 +156,7 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
         found: diagnostics,
         links: Vec::new(),
     };
+    ontology.refine(&mut names);
     ontology.typed = vec![BTreeSet::new(); ontology.objects.len()];
     ontology.owner = vec![None; ontology.objects.len()];
     for object in 0..ontology.objects.len() {
@@ -214,8 +221,16 @@ struct Ontology<'a> {
     enums: Vec<(usize, &'a Enum)>,
     /// Each enum's index in `enums`, by name.
     enum_index: BTreeMap<&'a str, usize>,
-    /// The first value of each name in each enum, by the enum's index.
-    enum_values: BTreeMap<(usize, &'a str), &'a Text>,
+    /// The first value of each name in each enum, by the enum's index,
+    /// with its source: the enum's own values and the kinds its
+    /// refinements add below them.
+    enum_values: BTreeMap<(usize, &'a str), (usize, &'a Text)>,
+    /// Each enum's values, as `enum_values` holds them, in the order a
+    /// walk from the enum's own values down its refinements finds them.
+    tree: Vec<Vec<(usize, &'a Text)>>,
+    /// The refinement of each value of each enum that has kinds below it,
+    /// with its source.
+    refined: BTreeMap<(usize, &'a str), (usize, &'a Refinement)>,
     /// The first property of each name in each object, by the object's
     /// index, with the index of the enum or object its type names, if it
     /// names one of the right kind.
@@ -335,19 +350,18 @@ impl<'a> Ontology<'a> {
         }
         seen.enums.insert(e, reference);
         self.typed[object].insert(e);
-        let (enum_source, definition) = self.enums[e];
         let mut clash = None;
-        for value in &definition.values {
+        for &(value_source, value) in &self.tree[e] {
             match seen.values.get(value.text.as_str()) {
                 Some(&earlier) => {
-                    clash.get_or_insert((value, earlier));
+                    clash.get_or_insert((value_source, value, earlier));
                 }
                 None => {
-                    seen.values.insert(&value.text, (enum_source, value));
+                    seen.values.insert(&value.text, (value_source, value));
                 }
             }
         }
-        if let Some((value, (at_source, earlier))) = clash {
+        if let Some((value_source, value, (at_source, earlier))) = clash {
             // Names only the type at the reference, never the value, so
             // many objects that use the enum keep memory linear.
             let message = format!(
@@ -356,7 +370,7 @@ impl<'a> Ontology<'a> {
             );
             let label = "a value must be unique among an object's state groups";
             let places = vec![
-                related(enum_source, value, "this value"),
+                related(value_source, value, "this value"),
                 related(at_source, earlier, "is already a value of the object here"),
             ];
             names
@@ -536,9 +550,128 @@ impl<'a> Ontology<'a> {
         }
         // Only the enums that have the value are read, so an object with
         // many groups costs nothing per lookup.
+        let e = self.typing(object, value)?;
+        Some(self.enum_values[&(e, value)])
+    }
+
+    /// The enum of the state group of `object` that has `value`, if a
+    /// typed one does.
+    fn typing(&self, object: usize, value: &str) -> Option<usize> {
         let holding = self.holding.get(value)?;
-        let e = holding.iter().find(|e| self.typed[object].contains(e))?;
-        Some((self.enums[*e].0, self.enum_values[&(*e, value)]))
+        holding
+            .iter()
+            .find(|e| self.typed[object].contains(e))
+            .copied()
+    }
+
+    /// Adds the kinds each refinement lists to its enum's values, from
+    /// the enum's own values down, and flags a refinement outside the
+    /// enum's file, one of a value its enum lacks, a value refined twice,
+    /// and a kind its enum already has.
+    /// A cycle of refinements is never reached from the enum's own values,
+    /// so it is flagged as refining values the enum lacks. Each refinement
+    /// is read once.
+    fn refine(&mut self, names: &mut Names<'a>) {
+        let mut first: BTreeMap<(usize, &'a str), (usize, &'a Refinement)> = BTreeMap::new();
+        let mut written = Vec::new();
+        let files = names.files;
+        for (source, file) in files.iter().enumerate() {
+            for refinement in file.refinements {
+                let label = "a refinement names an enum before its `.`";
+                let Some(e) = names.enumeration(source, &refinement.enumeration, label, self)
+                else {
+                    continue;
+                };
+                let (enum_source, definition) = self.enums[e];
+                if enum_source != source {
+                    // Every file that reads the enum loads its own module,
+                    // so its values are the same in a run over a few files.
+                    let name = &refinement.enumeration;
+                    let message = format!(
+                        "`{}` is defined in another module, so it cannot be refined here",
+                        name.text
+                    );
+                    let label = format!(
+                        "move this refinement to the file that defines `enum {}`",
+                        name.text
+                    );
+                    let defined_here = vec![related(enum_source, &definition.name, "defined here")];
+                    names
+                        .found
+                        .push((source, at(name, message, &label, defined_here)));
+                    continue;
+                }
+                let value = &refinement.value;
+                if let Some(&(at_source, earlier)) = first.get(&(e, value.text.as_str())) {
+                    let message = format!("`{}` is already refined", value.text);
+                    let label = "a value is refined in one place; add these kinds there";
+                    let first_here = vec![related(at_source, &earlier.value, "first refined here")];
+                    names
+                        .found
+                        .push((source, at(value, message, label, first_here)));
+                    continue;
+                }
+                first.insert((e, &value.text), (source, refinement));
+                written.push((source, e, refinement));
+            }
+        }
+        for e in 0..self.enums.len() {
+            // A value joins the queue once, when it first becomes a value
+            // of the enum, so no change to a step can make the walk loop.
+            let mut queue: VecDeque<(usize, &'a Text)> = self.tree[e].iter().copied().collect();
+            while let Some((value_source, value)) = queue.pop_front() {
+                let Some(&(source, refinement)) = first.get(&(e, value.text.as_str())) else {
+                    continue;
+                };
+                names.link(source, &refinement.value, value_source, value);
+                self.refined.insert((e, &value.text), (source, refinement));
+                for kind in &refinement.values {
+                    if let Some(&(at_source, earlier)) =
+                        self.enum_values.get(&(e, kind.text.as_str()))
+                    {
+                        // Names only the kind, so many repeats keep memory
+                        // linear.
+                        let message = format!("`{}` is already a value of this enum", kind.text);
+                        let first_here = vec![related(at_source, earlier, "first defined here")];
+                        let found = at(kind, message, "rename or remove this value", first_here);
+                        names.found.push((source, found));
+                        continue;
+                    }
+                    self.enum_values.insert((e, &kind.text), (source, kind));
+                    self.holding.entry(&kind.text).or_default().push(e);
+                    self.tree[e].push((source, kind));
+                    names
+                        .value_names
+                        .entry(&kind.text)
+                        .or_insert((source, kind));
+                    queue.push_back((source, kind));
+                }
+            }
+        }
+        for (source, e, refinement) in written {
+            let value = &refinement.value;
+            if self.refined.contains_key(&(e, value.text.as_str())) {
+                continue;
+            }
+            let message = format!(
+                "`{}` is not a value of `{}`",
+                value.text, refinement.enumeration.text
+            );
+            let label = format!(
+                "refine a value that `enum {}` lists, or a kind below one",
+                refinement.enumeration.text
+            );
+            names
+                .found
+                .push((source, at(value, message, &label, Vec::new())));
+        }
+    }
+
+    /// The refinement below `value`, a value of `object`'s state groups,
+    /// if it has kinds, with its source.
+    fn kinds_of_state(&self, object: usize, value: &str) -> Option<(usize, &'a Refinement)> {
+        let e = self.typing(object, value)?;
+        self.refined.get(&(e, value)).copied()
     }
 
     /// `object`'s property `name`, and what its type resolved to.
@@ -884,13 +1017,20 @@ impl<'a> Names<'a> {
         let Some(subject) = subject else {
             return;
         };
+        let negated = requirement.negated;
         match &requirement.response {
             Response::Action { action, object } => {
-                self.action(file, subject, system, action, object.as_ref(), ontology);
+                let kinds = self.action(file, subject, system, action, object.as_ref(), ontology);
+                if let Some(object) = object {
+                    self.quantified(file, negated, object, kinds, false);
+                }
             }
-            Response::State(value) => {
+            Response::State(written) => {
+                let value = &written.name;
                 if let Some((source, defined)) = ontology.value(subject, &value.text) {
                     self.link(file, value, source, defined);
+                    let kinds = ontology.kinds_of_state(subject, &value.text);
+                    self.quantified(file, negated, written, kinds, true);
                 } else if !self.files[file].incomplete {
                     let message = format!("`{}` is not a state of `{}`", value.text, system.text);
                     let label = "expected a value of one of the subject's state groups";
@@ -977,18 +1117,79 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// Flags a quantifier after `shall not`; and, in a positive response,
+    /// a value with `kinds` below it that has none, or in a state
+    /// response one other than `some`, since a state holds one value.
+    fn quantified(
+        &mut self,
+        file: usize,
+        negated: bool,
+        value: &Value,
+        kinds: Option<(usize, &Refinement)>,
+        state: bool,
+    ) {
+        let name = &value.name.text;
+        let found = match (&value.quantifier, kinds) {
+            (Some((quantifier, span)), _) if negated => {
+                let word = quantifier.word();
+                Diagnostic {
+                    message: "`shall not` takes no quantifier".to_string(),
+                    label: format!("remove `{word}`: `shall not` rules out every kind of `{name}`"),
+                    span: span.clone(),
+                    related: Vec::new(),
+                }
+            }
+            (None, Some((source, refinement))) if !negated => {
+                let label = if state {
+                    format!(
+                        "write `some {name}` to let the system choose, or name one of its kinds"
+                    )
+                } else {
+                    format!(
+                        "write `some {name}`, `each {name}`, or `one {name}`, or name one of its \
+                         kinds"
+                    )
+                };
+                let kinds_here = vec![related(
+                    source,
+                    &refinement.value,
+                    "its kinds are listed here",
+                )];
+                let message =
+                    format!("`{name}` has kinds below it, so the response must say which");
+                at(&value.name, message, &label, kinds_here)
+            }
+            (Some((quantifier, span)), Some(_)) if state && *quantifier != Quantifier::Some => {
+                let word = quantifier.word();
+                Diagnostic {
+                    message: format!(
+                        "a state holds one value at a time, so `shall be {word} {name}` is never \
+                         what it says"
+                    ),
+                    label: format!("write `some {name}`"),
+                    span: span.clone(),
+                    related: Vec::new(),
+                }
+            }
+            _ => return,
+        };
+        self.found.push((file, found));
+    }
+
     /// Checks that `action` is an action of `subject`, named `system`,
     /// given an argument exactly when it takes one, and that the argument
-    /// is a value of its enum.
-    fn action(
+    /// is a value of its enum. Returns the refinement below the argument,
+    /// with its source, if it has kinds.
+    fn action<'o>(
         &mut self,
         file: usize,
         subject: usize,
         system: &Text,
         action: &Text,
-        argument: Option<&Text>,
-        ontology: &Ontology,
-    ) {
+        argument: Option<&Value>,
+        ontology: &Ontology<'o>,
+    ) -> Option<(usize, &'o Refinement)> {
+        let argument = argument.map(|value| &value.name);
         let (source, object) = ontology.objects[subject];
         let Some((property, takes)) = ontology.property(subject, &action.text) else {
             let message = format!("`{}` is not an action of `{}`", action.text, system.text);
@@ -996,7 +1197,7 @@ impl<'a> Names<'a> {
             let defined_here = vec![related(source, &object.name, "the subject is defined here")];
             self.found
                 .push((file, at(action, message, label, defined_here)));
-            return;
+            return None;
         };
         self.link(file, action, source, &property.name);
         let PropertyKind::Action(written) = &property.kind else {
@@ -1005,7 +1206,7 @@ impl<'a> Names<'a> {
             let defined_here = vec![related(source, &property.name, "defined here")];
             self.found
                 .push((file, at(action, message, label, defined_here)));
-            return;
+            return None;
         };
         match (written, argument) {
             (None, Some(argument)) => {
@@ -1025,13 +1226,12 @@ impl<'a> Names<'a> {
             (Some(_), Some(argument)) => {
                 // An argument whose enum is not defined is flagged at the
                 // action's definition.
-                let Some(e) = takes else {
-                    return;
-                };
+                let e = takes?;
                 let (enum_source, definition) = ontology.enums[e];
-                if let Some(value) = ontology.enum_values.get(&(e, argument.text.as_str())) {
-                    self.link(file, argument, enum_source, value);
-                    return;
+                let key = (e, argument.text.as_str());
+                if let Some(&(source, value)) = ontology.enum_values.get(&key) {
+                    self.link(file, argument, source, value);
+                    return ontology.refined.get(&key).copied();
                 }
                 let message = format!("`{}` is not a value `{}` takes", argument.text, action.text);
                 let label = "expected a value of the action's enum";
@@ -1041,6 +1241,7 @@ impl<'a> Names<'a> {
             }
             (None, None) => {}
         }
+        None
     }
 }
 
@@ -1063,6 +1264,7 @@ mod tests {
         let file = File {
             module: None,
             definitions: &spec.definitions,
+            refinements: &spec.refinements,
             requirements: &spec.requirements,
             subjects: &spec.subjects,
             named: &spec.named,
@@ -1587,6 +1789,123 @@ mod tests {
     }
 
     #[test]
+    fn a_refinement_adds_kinds_below_a_value_its_enum_lists() {
+        let src = "enum Health = Healthy | Faulted\n\
+                   enum Health.SensorFailed = Probe | Wire\n\
+                   enum Health.Faulted = SensorFailed | PowerLost\n\
+                   enum Health.Ghost = X\n\
+                   enum Health.Faulted = Y\n\
+                   enum Health.PowerLost = Healthy\n\
+                   enum Health.Loop = Back\n\
+                   enum Health.Back = Loop\n\
+                   enum Mode.Idle = Z\n\
+                   object T { health: Health\n mode = Idle | Busy }\n\
+                   object U { kind = Wire\n health: Health }\n\
+                   subject T\n\
+                   requirement A { while T is Probe when e the T shall be Wire }\n\
+                   requirement B { when e the T shall be Y }";
+        assert_eq!(
+            brief(src),
+            [
+                pair("`Ghost` is not a value of `Health`", "Ghost"),
+                pair("`Faulted` is already refined", "Faulted"),
+                pair("`Healthy` is already a value of this enum", "Healthy"),
+                pair("`Loop` is not a value of `Health`", "Loop"),
+                pair("`Back` is not a value of `Health`", "Back"),
+                pair("`Mode` is not defined", "Mode"),
+                // A kind is a value of its enum's groups, however deep.
+                pair(
+                    "`Health` shares a value with another state group of this object",
+                    "Health"
+                ),
+                pair("`e` is not an event of this file's subject", "e"),
+                pair("`e` is not an event of this file's subject", "e"),
+                // A kind of a refinement that was flagged is no value.
+                pair("`Y` is not a state of `T`", "Y"),
+            ]
+        );
+        let shown = shown(src, &checked(src));
+        assert_eq!(
+            shown[..5],
+            [
+                line(
+                    "`Ghost` is not a value of `Health`",
+                    "Ghost",
+                    "refine a value that `enum Health` lists, or a kind below one"
+                ),
+                line(
+                    "`Faulted` is already refined",
+                    "Faulted",
+                    "a value is refined in one place; add these kinds there"
+                ),
+                line("", "Faulted", "first refined here"),
+                line(
+                    "`Healthy` is already a value of this enum",
+                    "Healthy",
+                    "rename or remove this value"
+                ),
+                line("", "Healthy", "first defined here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_with_kinds_takes_a_quantifier_in_a_positive_response() {
+        let src = "enum Message = Reading | Error\nenum Message.Error = SensorError | PowerError\n\
+                   enum Health = Healthy | Faulted\nenum Health.Faulted = SensorFailed | PowerLost\n\
+                   object T { health: Health\n mode = Idle | Busy\n log(Message)\n on e() }\n\
+                   subject T\n\
+                   requirement A { when e the T shall log Error }\n\
+                   requirement B { when e the T shall log some Error }\n\
+                   requirement C { when e the T shall log each Error }\n\
+                   requirement D { when e the T shall log one Error }\n\
+                   requirement E { when e the T shall be Faulted }\n\
+                   requirement F { when e the T shall be some Faulted }\n\
+                   requirement G { when e the T shall be each Faulted }\n\
+                   requirement H { when e the T shall be one Faulted }\n\
+                   requirement I { when e the T shall not log some Error }\n\
+                   requirement J { when e the T shall not be Faulted }\n\
+                   requirement K { when e the T shall not log Error }\n\
+                   requirement L { when e the T shall log some Reading }\n\
+                   requirement M { while T is Faulted when e the T shall be each Idle }\n\
+                   requirement N { when e the T shall be SensorFailed }";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line(
+                    "`Error` has kinds below it, so the response must say which",
+                    "Error",
+                    "write `some Error`, `each Error`, or `one Error`, or name one of its kinds"
+                ),
+                line("", "Error", "its kinds are listed here"),
+                line(
+                    "`Faulted` has kinds below it, so the response must say which",
+                    "Faulted",
+                    "write `some Faulted` to let the system choose, or name one of its kinds"
+                ),
+                line("", "Faulted", "its kinds are listed here"),
+                line(
+                    "a state holds one value at a time, so `shall be each Faulted` is never \
+                     what it says",
+                    "each",
+                    "write `some Faulted`"
+                ),
+                line(
+                    "a state holds one value at a time, so `shall be one Faulted` is never \
+                     what it says",
+                    "one",
+                    "write `some Faulted`"
+                ),
+                line(
+                    "`shall not` takes no quantifier",
+                    "some",
+                    "remove `some`: `shall not` rules out every kind of `Error`"
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_requirement_says_where_for_each_optional_object_it_names() {
         let req = |subject: &str, objects: &str, body: &str| {
             let src = spec(subject, &format!("{objects}\nrequirement R {{ {body} }}"));
@@ -1742,6 +2061,7 @@ mod tests {
         let file = File {
             module: None,
             definitions: &spec.definitions,
+            refinements: &spec.refinements,
             requirements: &spec.requirements,
             subjects: &spec.subjects,
             named: &spec.named,

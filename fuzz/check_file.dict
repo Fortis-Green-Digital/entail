@@ -89,3 +89,6 @@
 "#[note = \"x\"]"
 "#[description = \"x\"]"
 "invariant I { the T shall be On }"
+"enum E.X = Z | W"
+"shall be some"
+"shall a each"

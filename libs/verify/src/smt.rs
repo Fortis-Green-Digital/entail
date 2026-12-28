@@ -32,6 +32,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use entail_dsl::Quantifier;
+
 use crate::eval::{Trace, sets};
 use crate::formal::{Fact, Formal, POST, PRE, events};
 use crate::groups::Group;
@@ -275,9 +277,14 @@ impl Encoding {
         self.and(components)
     }
 
-    /// That every state of `formal`'s `while` clause holds at tick `t`.
+    /// That every state of `formal`'s `while` clause holds at tick `t`:
+    /// for each, one of its leaves.
     fn scoped(&mut self, formal: &Formal, t: usize) -> usize {
-        let parts = formal.scope.iter().map(|fact| self.at(fact, t)).collect();
+        let mut parts = Vec::new();
+        for leaves in &formal.scope {
+            let any = leaves.iter().map(|fact| self.at(fact, t)).collect();
+            parts.push(self.or(any));
+        }
         self.and(parts)
     }
 
@@ -292,15 +299,35 @@ impl Encoding {
         self.and(Vec::from([event, scope]))
     }
 
-    /// That `formal`'s response is as it demands at tick `t`: true, or
-    /// for a `shall not`, false.
+    /// That `formal`'s response is as it demands at tick `t`: as many of
+    /// its leaves true as its quantifier needs, or for a `shall not`, none.
     fn met(&mut self, formal: &Formal, t: usize) -> usize {
-        let response = self.at(&formal.response, t);
+        let leaves: Vec<usize> = formal.response.iter().map(|f| self.at(f, t)).collect();
+        let some = self.or(leaves.clone());
         if formal.negated {
-            self.negate(response)
-        } else {
-            response
+            return self.negate(some);
         }
+        match formal.quantifier {
+            Quantifier::Some => some,
+            Quantifier::Each => self.and(leaves),
+            Quantifier::One => {
+                let mut parts = Vec::from([some]);
+                parts.extend(self.at_most_one(&leaves));
+                self.and(parts)
+            }
+        }
+    }
+
+    /// For each two of `terms`, that not both hold.
+    fn at_most_one(&mut self, terms: &[usize]) -> Vec<usize> {
+        let mut parts = Vec::new();
+        for (i, &a) in terms.iter().enumerate() {
+            for &b in &terms[i + 1..] {
+                let both = self.and(Vec::from([a, b]));
+                parts.push(self.negate(both));
+            }
+        }
+        parts
     }
 
     /// That the step satisfies `formal`, as [`crate::evaluate`] judges a
@@ -367,13 +394,7 @@ impl Encoding {
             .into_iter()
             .map(|event| self.at(&Fact::Event(event), POST))
             .collect();
-        let mut parts = Vec::new();
-        for (i, &a) in events.iter().enumerate() {
-            for &b in &events[i + 1..] {
-                let both = self.and(Vec::from([a, b]));
-                parts.push(self.negate(both));
-            }
-        }
+        let parts = self.at_most_one(&events);
         Term(self.and(parts))
     }
 
@@ -424,12 +445,7 @@ impl Encoding {
                 })
                 .collect();
             parts.push(self.or(values.clone()));
-            for (i, &a) in values.iter().enumerate() {
-                for &b in &values[i + 1..] {
-                    let both = self.and(Vec::from([a, b]));
-                    parts.push(self.negate(both));
-                }
-            }
+            parts.extend(self.at_most_one(&values));
         }
         Term(self.and(parts))
     }
@@ -672,6 +688,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::eval::{Verdict, applies, evaluate, holds_before, mixed, moved};
     use alloc::string::ToString;
+    use entail_dsl::Quantifier;
 
     fn s(text: &str) -> String {
         text.to_string()
@@ -710,8 +727,13 @@ pub(crate) mod tests {
     /// action `x`, and component `D`, judged or not.
     pub(crate) fn universe() -> Vec<Trace> {
         let states = ["On", "Off", "Hot", "Cold"].map(state);
-        let after = [event("E"), event("F"), x()];
-        let bits = 2 * states.len() + after.len() + 1;
+        steps(&states, &[event("E"), event("F"), x()], true)
+    }
+
+    /// Every step over `states` at each tick and the facts `after` at the
+    /// post-state, and with `component`, whether the product has `D`.
+    fn steps(states: &[Fact], after: &[Fact], component: bool) -> Vec<Trace> {
+        let bits = 2 * states.len() + after.len() + usize::from(component);
         (0u32..1 << bits)
             .map(|mask| {
                 let bit = |i: usize| mask >> i & 1 == 1;
@@ -732,7 +754,7 @@ pub(crate) mod tests {
                         trace.ticks[POST].insert(fact.clone());
                     }
                 }
-                if bit(bits - 1) {
+                if component && bit(bits - 1) {
                     trace.components.insert(s("D"));
                 }
                 trace
@@ -747,8 +769,8 @@ pub(crate) mod tests {
         for trigger in [None, Some("E"), Some("F")] {
             for scope in [
                 Vec::new(),
-                Vec::from([state("On")]),
-                Vec::from([state("On"), state("Hot")]),
+                Vec::from([Vec::from([state("On")])]),
+                Vec::from([Vec::from([state("On")]), Vec::from([state("Hot")])]),
             ] {
                 for negated in [false, true] {
                     for response in [state("On"), state("Off"), state("Hot"), x()] {
@@ -761,7 +783,8 @@ pub(crate) mod tests {
                                 scope: scope.clone(),
                                 trigger: trigger.map(s),
                                 negated,
-                                response: response.clone(),
+                                response: Vec::from([response.clone()]),
+                                quantifier: Quantifier::Some,
                             });
                         }
                     }
@@ -779,7 +802,8 @@ pub(crate) mod tests {
             scope: Vec::new(),
             trigger: None,
             negated: true,
-            response: x(),
+            response: Vec::from([x()]),
+            quantifier: Quantifier::Some,
         };
         !matches!(
             evaluate(&any, groups, trace),
@@ -787,25 +811,114 @@ pub(crate) mod tests {
         )
     }
 
+    /// `T`'s groups where a value has kinds: `Mode`, whose value `On` has
+    /// the kinds `Low` and `High`, or `Off`; and `Heat`, `Hot` or `Cold`.
+    pub(crate) fn kind_groups() -> Vec<Group> {
+        let group = |name: &str, values: &[&str]| Group {
+            subject: s("T"),
+            name: s(name),
+            values: values.iter().map(|v| s(v)).collect(),
+        };
+        Vec::from([
+            group("Mode", &["Low", "High", "Off"]),
+            group("Heat", &["Hot", "Cold"]),
+        ])
+    }
+
+    /// `T` logs `value`.
+    pub(crate) fn log(value: &str) -> Fact {
+        Fact::Action {
+            system: s("T"),
+            action: s("log"),
+            object: Some(s(value)),
+        }
+    }
+
+    /// Every step over `T`'s five leaves at each tick, events `E` and `F`,
+    /// and `log` done with `A`, `B`, or `C`, the kinds of a value `Msg`:
+    /// 15 bits, judged or not. Three kinds tell `one` from "some but not
+    /// each".
+    pub(crate) fn kind_universe() -> Vec<Trace> {
+        let states = ["Low", "High", "Off", "Hot", "Cold"].map(state);
+        let after = [event("E"), event("F"), log("A"), log("B"), log("C")];
+        steps(&states, &after, false)
+    }
+
+    /// Every requirement over [`kind_universe`] that `formalize` could
+    /// give, with `On` read as its leaves `Low` and `High`, and `Msg` as
+    /// `A`, `B`, and `C`: each trigger, scope, `not`, and response, a leaf or a
+    /// value with kinds under each quantifier.
+    pub(crate) fn kind_pool() -> Vec<Formal> {
+        let on = || Vec::from([state("Low"), state("High")]);
+        let mut responses = Vec::new();
+        for leaf in [state("Low"), state("Off"), state("Hot"), log("A")] {
+            responses.push((Vec::from([leaf]), Quantifier::Some));
+        }
+        for leaves in [on(), Vec::from([log("A"), log("B"), log("C")])] {
+            for quantifier in [Quantifier::Some, Quantifier::Each, Quantifier::One] {
+                responses.push((leaves.clone(), quantifier));
+            }
+        }
+        let mut pool = Vec::new();
+        for trigger in [None, Some("E"), Some("F")] {
+            for scope in [
+                Vec::new(),
+                Vec::from([Vec::from([state("Low")])]),
+                Vec::from([on()]),
+                Vec::from([on(), Vec::from([state("Hot")])]),
+            ] {
+                for negated in [false, true] {
+                    for (response, quantifier) in &responses {
+                        let action = matches!(response[0], Fact::Action { .. });
+                        if (trigger.is_none() && !negated && action)
+                            || (negated && *quantifier != Quantifier::Some)
+                        {
+                            continue;
+                        }
+                        pool.push(Formal {
+                            components: Vec::new(),
+                            scope: scope.clone(),
+                            trigger: trigger.map(s),
+                            negated,
+                            response: response.clone(),
+                            quantifier: *quantifier,
+                        });
+                    }
+                }
+            }
+        }
+        pool
+    }
+
     #[test]
     fn the_encoding_agrees_with_the_evaluator() {
-        let groups = groups();
-        let universe = universe();
-        for formal in pool() {
+        agrees(&groups(), &universe(), &pool());
+    }
+
+    #[test]
+    fn the_encoding_agrees_with_the_evaluator_on_values_with_kinds() {
+        agrees(&kind_groups(), &kind_universe(), &kind_pool());
+    }
+
+    /// That `holds`, `holds_before`, and `applies` agree with the
+    /// evaluator for each of `pool` on each step of `universe` it judges.
+    fn agrees(groups: &[Group], universe: &[Trace], pool: &[Formal]) {
+        let steps: Vec<&Trace> = universe.iter().filter(|t| judged(groups, t)).collect();
+        for formal in pool {
             let mut encoding = Encoding::step();
-            let holds = encoding.holds(&formal);
-            let before = encoding.holds_before(&formal);
-            let applied = encoding.applies(&formal);
-            for trace in universe.iter().filter(|t| judged(&groups, t)) {
-                let verdict = evaluate(&formal, &groups, trace) == Verdict::Holds;
+            let holds = encoding.holds(formal);
+            let before = encoding.holds_before(formal);
+            let applied = encoding.applies(formal);
+            for &trace in &steps {
+                let verdict = evaluate(formal, groups, trace) == Verdict::Holds;
                 assert_eq!(
                     encoding.value(holds, trace),
                     verdict,
                     "{formal:?} {trace:?}"
                 );
-                let pre = holds_before(&formal, trace);
+                let pre = holds_before(formal, trace);
                 assert_eq!(encoding.value(before, trace), pre, "{formal:?} {trace:?}");
-                let on = applies(&formal, trace);
+                let on = applies(formal, trace);
                 assert_eq!(encoding.value(applied, trace), on, "{formal:?} {trace:?}");
             }
         }
@@ -871,7 +984,8 @@ pub(crate) mod tests {
                 _ => None,
             },
             negated: true,
-            response: x(),
+            response: Vec::from([x()]),
+            quantifier: Quantifier::Some,
         });
         let single = encoding.single_event(&two);
         let none = encoding.single_event(&two[..1]);
@@ -891,14 +1005,21 @@ pub(crate) mod tests {
 
     #[test]
     fn the_frame_agrees_with_the_evaluator() {
-        let groups = groups();
-        let universe: Vec<Trace> = universe()
-            .into_iter()
-            .filter(|t| judged(&groups, t))
-            .collect();
+        frames_agree(&groups(), universe(), pool());
+    }
+
+    #[test]
+    fn the_frame_agrees_with_the_evaluator_on_values_with_kinds() {
+        frames_agree(&kind_groups(), kind_universe(), kind_pool());
+    }
+
+    /// That `frame` agrees with `moved` for a spread of `pool`, alone and
+    /// in pairs, on each step of `universe` the evaluator judges.
+    fn frames_agree(groups: &[Group], universe: Vec<Trace>, pool: Vec<Formal>) {
+        let universe: Vec<Trace> = universe.into_iter().filter(|t| judged(groups, t)).collect();
         // Only triggered state responses set a group; take a spread of
         // them and of the rest, alone and in pairs.
-        let pool: Vec<Formal> = pool().into_iter().step_by(5).collect();
+        let pool: Vec<Formal> = pool.into_iter().step_by(5).collect();
         let mut sets: Vec<Vec<Formal>> = Vec::from([Vec::new()]);
         for (i, a) in pool.iter().enumerate() {
             sets.push(Vec::from([a.clone()]));
@@ -908,9 +1029,9 @@ pub(crate) mod tests {
         }
         for formals in sets {
             let mut encoding = Encoding::step();
-            let frame = encoding.frame(&formals, &groups);
+            let frame = encoding.frame(&formals, groups);
             for trace in &universe {
-                let kept = moved(&formals, &groups, trace).is_none();
+                let kept = moved(&formals, groups, trace).is_none();
                 assert_eq!(encoding.value(frame, trace), kept, "{formals:?} {trace:?}");
             }
         }
@@ -920,14 +1041,15 @@ pub(crate) mod tests {
     fn prints_an_smt_lib_script() {
         let formal = Formal {
             components: Vec::from([s("D")]),
-            scope: Vec::from([state("On")]),
+            scope: Vec::from([Vec::from([state("On")])]),
             trigger: Some(s("E")),
             negated: false,
-            response: Fact::Action {
+            response: Vec::from([Fact::Action {
                 system: s("T"),
                 action: s("log"),
                 object: Some(s("Reading")),
-            },
+            }]),
+            quantifier: Quantifier::Some,
         };
         let mut encoding = Encoding::step();
         let holds = encoding.holds(&formal);
@@ -985,7 +1107,8 @@ pub(crate) mod tests {
             scope: Vec::new(),
             trigger: Some(s("E")),
             negated: false,
-            response: x(),
+            response: Vec::from([x()]),
+            quantifier: Quantifier::Some,
         };
         encoding.pin(Some(Pin {
             side: Side::System,
@@ -1015,10 +1138,11 @@ pub(crate) mod tests {
     fn binds_one_side_by_forall() {
         let formal = Formal {
             components: Vec::new(),
-            scope: Vec::from([state("On")]),
+            scope: Vec::from([Vec::from([state("On")])]),
             trigger: Some(s("E")),
             negated: false,
-            response: x(),
+            response: Vec::from([x()]),
+            quantifier: Quantifier::Some,
         };
         let mut encoding = Encoding::step();
         let fired = encoding.event("E");

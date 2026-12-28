@@ -7,12 +7,19 @@
 //! An `invariant` has no trigger and a state response, and holds in every
 //! state, pre and post. A `requirement` without a trigger must be a
 //! `shall not` action, which reads its `while` states in the pre-state.
+//!
+//! Only leaf values happen, so [`formalize`] reads each value as the
+//! leaves below it, which [`Kinds`] gives: `while T is Faulted` holds when
+//! one of them does, and a response's quantifier says how many of its
+//! leaves it needs.
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use entail_dsl::{Requirement, Response};
+use entail_dsl::{Quantifier, Requirement, Response};
+
+use crate::kinds::Kinds;
 
 /// The tick of a step's pre-state.
 pub(crate) const PRE: usize = 0;
@@ -44,34 +51,50 @@ pub struct Formal {
     ///
     /// [`optional`]: crate::optional
     pub components: Vec<String>,
-    /// The [`Fact::State`]s of its `while` clause, which must all hold.
-    pub scope: Vec<Fact>,
+    /// The states of its `while` clause, which must all hold, each as the
+    /// [`Fact::State`]s of the leaves of the value it names: it holds when
+    /// one of them does.
+    pub scope: Vec<Vec<Fact>>,
     /// The event of its `when` or `if` clause, as `Owner.name`: a short
     /// trigger names an event of the system, which `entail check` holds
     /// to be the file's subject.
     pub trigger: Option<String>,
-    /// Whether it says `shall not`.
+    /// Whether it says `shall not`: none of `response` happens or holds.
     pub negated: bool,
-    pub response: Fact,
+    /// The leaves of the value its response names, as facts of one kind:
+    /// one action done with each leaf, or the subject in each state.
+    pub response: Vec<Fact>,
+    /// How many of `response` a response that is not a `shall not` needs:
+    /// `some` at least one, `each` every one, `one` exactly one. A leaf
+    /// with no quantifier counts as `some`.
+    pub quantifier: Quantifier,
 }
 
 impl Formal {
     /// Whether it holds in every state: it was written `invariant`, which
     /// [`formalize`] keeps only with no trigger and a state response.
     pub fn invariant(&self) -> bool {
-        self.trigger.is_none() && matches!(self.response, Fact::State { .. })
+        self.trigger.is_none() && matches!(self.response.first(), Some(Fact::State { .. }))
     }
 }
 
-/// `requirement` as the verifier reads it, or `None` when `entail check`
-/// would flag its shape: an invariant with a trigger or an action, or a
-/// requirement with no trigger whose response is a state or an action that
-/// is not a `shall not`.
-pub fn formalize(requirement: &Requirement) -> Option<Formal> {
-    let scope = requirement.states.iter().map(|state| Fact::State {
-        subject: state.subject.text.clone(),
-        value: state.value.text.clone(),
-    });
+/// `requirement` as the verifier reads it, with each value as its leaves
+/// in `kinds`, or `None` when `entail check` would flag its shape: an
+/// invariant with a trigger or an action, or a requirement with no trigger
+/// whose response is a state or an action that is not a `shall not`.
+pub fn formalize(requirement: &Requirement, kinds: &Kinds) -> Option<Formal> {
+    let states = |subject: &str, value: &str| -> Vec<Fact> {
+        let leaves = kinds.state(subject, value).into_iter();
+        let fact = |value| Fact::State {
+            subject: String::from(subject),
+            value,
+        };
+        leaves.map(fact).collect()
+    };
+    let scope = requirement
+        .states
+        .iter()
+        .map(|state| states(&state.subject.text, &state.value.text));
     let system = requirement.system.text.clone();
     let trigger = requirement.trigger.as_ref().map(|trigger| {
         let event = trigger.event();
@@ -87,17 +110,25 @@ pub fn formalize(requirement: &Requirement) -> Option<Formal> {
     if !fits {
         return None;
     }
-    let response = match &requirement.response {
-        Response::Action { action, object } => Fact::Action {
-            system,
-            action: action.text.clone(),
-            object: object.as_ref().map(|o| o.text.clone()),
-        },
-        Response::State(value) => Fact::State {
-            subject: system,
-            value: value.text.clone(),
-        },
+    let (response, value) = match &requirement.response {
+        Response::Action { action, object } => {
+            let fact = |object| Fact::Action {
+                system: system.clone(),
+                action: action.text.clone(),
+                object,
+            };
+            let facts = match object {
+                None => Vec::from([fact(None)]),
+                Some(value) => {
+                    let leaves = kinds.argument(&system, &action.text, &value.name.text);
+                    leaves.into_iter().map(|leaf| fact(Some(leaf))).collect()
+                }
+            };
+            (facts, object.as_ref())
+        }
+        Response::State(value) => (states(&system, &value.name.text), Some(value)),
     };
+    let quantifier = value.and_then(|v| v.quantifier.as_ref());
     Some(Formal {
         components: requirement
             .components
@@ -108,6 +139,7 @@ pub fn formalize(requirement: &Requirement) -> Option<Formal> {
         trigger,
         negated: requirement.negated,
         response,
+        quantifier: quantifier.map_or(Quantifier::Some, |&(q, _)| q),
     })
 }
 
@@ -123,11 +155,13 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
 
-    /// `src`'s requirement as the verifier reads it, or `None`.
+    /// `src`'s first requirement as the verifier reads it, with the kinds
+    /// its definitions give, or `None`.
     fn formal(src: &str) -> Option<Formal> {
         let (spec, diagnostics) = entail_dsl::parse(src);
         assert_eq!(diagnostics, [], "{src}");
-        formalize(&spec.requirements[0])
+        let kinds = crate::kinds(&spec.definitions, &spec.refinements);
+        formalize(&spec.requirements[0], &kinds)
     }
 
     fn s(text: &str) -> String {
@@ -151,26 +185,77 @@ mod tests {
             f,
             Some(Formal {
                 components: [s("Display"), s("Remote")].into(),
-                scope: [state("T", "On"), state("D", "Shut")].into(),
+                scope: [[state("T", "On")].into(), [state("D", "Shut")].into()].into(),
                 trigger: Some(s("T.E")),
                 negated: false,
-                response: Fact::Action {
+                response: [Fact::Action {
                     system: s("T"),
                     action: s("log"),
                     object: Some(s("Reading")),
-                },
+                }]
+                .into(),
+                quantifier: Quantifier::Some,
             })
         );
         // A dotted trigger names its own object; a short one the system's.
         let f = formal("requirement A { if D.E then the T shall not be Off }").unwrap();
         assert_eq!(
             (f.trigger, f.negated, f.response),
-            (Some(s("D.E")), true, state("T", "Off"))
+            (Some(s("D.E")), true, Vec::from([state("T", "Off")]))
         );
         let f = formal("requirement A { the T shall not x }").unwrap();
         assert_eq!((f.trigger, f.negated), (None, true));
         // `entail check` flags an action that nothing triggers.
         assert_eq!(formal("requirement A { the T shall x }"), None);
+    }
+
+    #[test]
+    fn reads_each_value_as_the_leaves_below_it() {
+        let ontology = "enum Health = Healthy | Faulted\n\
+                        enum Health.Faulted = SensorFailed | PowerLost\n\
+                        enum Message = Reading | Error\nenum Message.Error = Fault | Lost\n\
+                        object T { health: Health\n mode = On | Off\n log(Message) }\n";
+        let f = formal(&alloc::format!(
+            "{ontology}requirement A {{ while T is Faulted and T is On \
+             when e the T shall log each Error }}"
+        ))
+        .unwrap();
+        let log = |value: &str| Fact::Action {
+            system: s("T"),
+            action: s("log"),
+            object: Some(s(value)),
+        };
+        assert_eq!(
+            f.scope,
+            [
+                Vec::from([state("T", "SensorFailed"), state("T", "PowerLost")]),
+                Vec::from([state("T", "On")]),
+            ]
+        );
+        assert_eq!(
+            (f.response, f.quantifier),
+            (Vec::from([log("Fault"), log("Lost")]), Quantifier::Each)
+        );
+        let f = formal(&alloc::format!(
+            "{ontology}requirement A {{ when e the T shall be one Faulted }}"
+        ))
+        .unwrap();
+        assert_eq!(
+            (f.response, f.quantifier),
+            (
+                Vec::from([state("T", "SensorFailed"), state("T", "PowerLost")]),
+                Quantifier::One
+            )
+        );
+        // A bare value, as `shall not` takes it, counts as `some`.
+        let f = formal(&alloc::format!(
+            "{ontology}requirement A {{ when e the T shall not log Error }}"
+        ))
+        .unwrap();
+        assert_eq!(
+            (f.response, f.quantifier),
+            (Vec::from([log("Fault"), log("Lost")]), Quantifier::Some)
+        );
     }
 
     #[test]

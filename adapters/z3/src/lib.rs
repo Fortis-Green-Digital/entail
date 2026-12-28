@@ -209,8 +209,8 @@ fn tokens(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use entail_verify::{
-        Conflict, Contradiction, Fact, Formal, Group, Vacuity, Verdict, applies, conflict,
-        contradiction, evaluate, vacuity,
+        Conflict, Contradiction, Fact, Formal, Group, Quantifier, Vacuity, Verdict, applies,
+        conflict, contradiction, evaluate, vacuity,
     };
     use std::collections::BTreeSet;
 
@@ -316,7 +316,8 @@ mod tests {
             scope: Vec::new(),
             trigger: Some("E".to_string()),
             negated: false,
-            response: x(),
+            response: Vec::from([x()]),
+            quantifier: Quantifier::Some,
         }
     }
 
@@ -327,9 +328,9 @@ mod tests {
         let none = BTreeSet::new();
         let mut on = formal();
         on.components.clear();
-        on.response = state("On");
+        on.response = Vec::from([state("On")]);
         let mut off = on.clone();
-        off.response = state("Off");
+        off.response = Vec::from([state("Off")]);
         let never_x = Formal {
             negated: true,
             trigger: None,
@@ -365,7 +366,8 @@ mod tests {
             scope: Vec::new(),
             trigger: None,
             negated: false,
-            response: state(value),
+            response: Vec::from([state(value)]),
+            quantifier: Quantifier::Some,
         };
         let formals = [always("On"), formal(), always("Off")];
         let found = contradiction(&formals, &groups, &none, &mut z3).unwrap();
@@ -387,13 +389,14 @@ mod tests {
     fn z3_tells_a_requirement_that_can_apply_from_a_vacuous_one() {
         let mut z3 = Z3::on_path();
         let mut on_x = formal();
-        on_x.scope.push(state("On"));
+        on_x.scope.push(Vec::from([state("On")]));
         let off = Formal {
             components: Vec::new(),
             scope: Vec::new(),
             trigger: None,
             negated: false,
-            response: state("Off"),
+            response: Vec::from([state("Off")]),
+            quantifier: Quantifier::Some,
         };
         let groups = [mode()];
         // `formal` needs the component `Display`, so it never applies in a

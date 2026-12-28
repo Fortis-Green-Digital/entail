@@ -116,6 +116,7 @@ pub(crate) mod tests {
     use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::string::ToString;
     use alloc::vec::Vec;
+    use entail_dsl::Quantifier;
 
     /// The tokens of one line of SMT-LIB: parentheses, `|quoted|`
     /// symbols with their bars, and bare words.
@@ -358,17 +359,19 @@ pub(crate) mod tests {
         let groups = groups();
         let change = Formal {
             components: Vec::new(),
-            scope: Vec::from([state("Off")]),
+            scope: Vec::from([Vec::from([state("Off")])]),
             trigger: Some("E".to_string()),
             negated: false,
-            response: state("On"),
+            response: Vec::from([state("On")]),
+            quantifier: Quantifier::Some,
         };
         let never_on = Formal {
             components: Vec::new(),
             scope: Vec::new(),
             trigger: None,
             negated: true,
-            response: state("On"),
+            response: Vec::from([state("On")]),
+            quantifier: Quantifier::Some,
         };
         let none = BTreeSet::new();
         let mut brute = Brute { downward: false };
@@ -421,7 +424,8 @@ pub(crate) mod tests {
             scope: Vec::new(),
             trigger: Some("E".to_string()),
             negated: false,
-            response: x(),
+            response: Vec::from([x()]),
+            quantifier: Quantifier::Some,
         };
         let formals = [formal];
         let none = BTreeSet::new();

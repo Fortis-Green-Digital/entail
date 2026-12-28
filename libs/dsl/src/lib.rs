@@ -1,11 +1,13 @@
 //! The entail DSL: lexer, parser, and spanned AST.
 //!
 //! A file starts with `import` lines. An ontology file then defines
-//! objects, which list their properties in a block, and enums of values. A
+//! objects, which list their properties in a block, and enums of values,
+//! whose values `enum Enum.Value = …` may refine into kinds. A
 //! spec file names its `subject`, the other objects it reads, and holds
 //! requirements and invariants. Each follows the EARS patterns: optional
 //! `where`, `while`, and `when` or `if … then` clauses, in that order,
-//! before `the Subject shall action Value?`, or `shall be Value`. An
+//! before `the Subject shall action Value?`, or `shall be Value`, where a
+//! value with kinds below it takes `some`, `each`, or `one`. An
 //! invariant holds in every state, so it has no trigger and a state
 //! response. Attributes such as `#[note = "…"]` above an item hold its
 //! unchecked text. entail does not check timings, so a timing such as
@@ -14,6 +16,7 @@
 //! ```text
 //! // thermostat.onto.entail
 //! enum Message = Reading | Error
+//! enum Message.Error = SensorError | PowerError
 //!
 //! #[description = "Wall-mounted controller"]
 //! object Thermostat {
@@ -33,7 +36,7 @@
 //!   where Display
 //!   while the Thermostat is Heating
 //!   when sensorFault
-//!   the Thermostat shall show Error
+//!   the Thermostat shall show some Error
 //! }
 //! ```
 //!
@@ -51,7 +54,7 @@ mod lexer;
 mod parser;
 
 pub use ast::{
-    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Related,
-    Requirement, Response, Span, Spec, StateCondition, Text, Trigger,
+    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Quantifier,
+    Refinement, Related, Requirement, Response, Span, Spec, StateCondition, Text, Trigger, Value,
 };
 pub use parser::parse;

@@ -80,7 +80,8 @@ fn imports_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
 /// Each definition's names are the source text at their spans and lie
 /// inside the definition's span, a property's inside the property's too,
 /// and each description is the text at its span with its quotes: a
-/// property's inside the property, a definition's before it.
+/// property's inside the property, a definition's before it. A
+/// refinement's names and description are held to the same.
 fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for d in &spec.definitions {
         // Each name, with the spans that must hold it.
@@ -134,6 +135,22 @@ fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             return bad();
         }
     }
+    for r in &spec.refinements {
+        let bad = || Err(format!("this refinement does not match its source: {r:?}"));
+        let names = [&r.enumeration, &r.value].into_iter().chain(&r.values);
+        for name in names {
+            let inside = r.span.start <= name.span.start && name.span.end <= r.span.end;
+            if !inside || src.get(name.span.clone()) != Some(name.text.as_str()) {
+                return bad();
+            }
+        }
+        if let Some(text) = &r.description
+            && (text.span.end > r.span.start
+                || src.get(text.span.clone()) != Some(format!("\"{}\"", text.text).as_str()))
+        {
+            return bad();
+        }
+    }
     Ok(())
 }
 
@@ -159,13 +176,26 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             let event = trigger.event();
             terms.extend(event.owner.iter().chain([&event.name]));
         }
-        match &r.response {
+        let value = match &r.response {
             Response::Action { action, object } => {
-                terms.extend(Some(action).into_iter().chain(object))
+                terms.push(action);
+                object.as_ref()
             }
-            Response::State(value) => terms.push(value),
+            Response::State(value) => Some(value),
+        };
+        terms.extend(value.map(|v| &v.name));
+        // A quantifier is its keyword, before the value it counts.
+        let mut words = Vec::new();
+        if let Some(value) = value
+            && let Some((quantifier, span)) = &value.quantifier
+        {
+            if span.start >= value.name.span.start {
+                return Err(format!("this quantifier is not before its value: {r:?}"));
+            }
+            words.push((span, quantifier.word().to_string(), true));
         }
         let texts = terms.iter().map(|t| (&t.span, t.text.clone(), true));
+        let texts = texts.chain(words);
         // Attribute values sit above the requirement, in quotes.
         let attributes = r.note.iter().chain(&r.description);
         let quoted = attributes.map(|a| (&a.span, format!("\"{}\"", a.text), false));
@@ -210,7 +240,10 @@ fn recovery_reaches_the_sentinel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entail_dsl::{EventName, Import, Related, Requirement, StateCondition, Trigger};
+    use entail_dsl::{
+        EventName, Import, Quantifier, Refinement, Related, Requirement, StateCondition, Trigger,
+        Value,
+    };
 
     fn diagnostic(span: Span) -> Diagnostic {
         Diagnostic {
@@ -266,7 +299,10 @@ mod tests {
             negated: false,
             response: Response::Action {
                 action: term("log"),
-                object: Some(term("R")),
+                object: Some(Value {
+                    quantifier: Some((Quantifier::Some, term("some").span)),
+                    name: term("R"),
+                }),
             },
             note: Some(quoted("on")),
             description: Some(quoted("d")),
@@ -275,7 +311,7 @@ mod tests {
     }
 
     const SRC: &str = "#[note = \"on\", description = \"d\"]\n\
-                       requirement A-1 { where F while S is X when O.E the H shall log R }";
+                       requirement A-1 { where F while S is X when O.E the H shall log some R }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -317,6 +353,7 @@ mod tests {
                 subjects: vec![],
                 named: vec![],
                 definitions: vec![],
+                refinements: vec![],
                 requirements: vec![],
             };
             imports_match_the_source(src, &spec).is_ok()
@@ -347,8 +384,47 @@ mod tests {
             subjects: vec![],
             named: vec![],
             definitions,
+            refinements: vec![],
             requirements: vec![],
         }
+    }
+
+    #[test]
+    fn refinements_must_match_their_source() {
+        const SRC: &str = "#[description = \"k\"]\nenum E.V = X | Y";
+        let (parsed, diagnostics) = entail_dsl::parse(SRC);
+        assert_eq!(diagnostics, []);
+        let matches = |src: &str, r: Refinement| {
+            let mut spec = holding(vec![]);
+            spec.refinements = vec![r];
+            definitions_match_the_source(src, &spec).is_ok()
+        };
+        let refinement = || parsed.refinements[0].clone();
+        assert!(matches(SRC, refinement()));
+        for (from, to) in [
+            ("\"k\"", "\"j\""),
+            ("enum E", "enum F"),
+            (".V", ".U"),
+            ("X |", "Q |"),
+            ("| Y", "| Q"),
+        ] {
+            let src = SRC.replacen(from, to, 1);
+            assert!(!matches(&src, refinement()), "{to}");
+        }
+        // A kind outside the refinement's span.
+        let mut r = refinement();
+        r.span.end -= 1;
+        assert!(!matches(SRC, r), "a kind after the span");
+        let mut r = refinement();
+        r.span.start = r.value.span.start + 1;
+        assert!(!matches(SRC, r), "names before the span");
+        // The description ends at or before the span's start.
+        let mut r = refinement();
+        r.span.start = r.description.as_ref().unwrap().span.end;
+        assert!(matches(SRC, r), "a description just before");
+        let mut r = refinement();
+        r.span.start = r.description.as_ref().unwrap().span.start;
+        assert!(!matches(SRC, r), "a description inside");
     }
 
     #[test]
@@ -473,6 +549,7 @@ mod tests {
             subjects: vec![],
             named: vec![],
             definitions: vec![],
+            refinements: vec![],
             requirements: vec![requirement(), r],
         };
         let matches = |r: Requirement| requirements_match_the_source(SRC, &spec(r)).is_ok();
@@ -501,11 +578,51 @@ mod tests {
         let (name, _) = action(&mut r);
         r.response = Response::Action {
             action: name,
-            object: Some(text("Q", 0..1)),
+            object: Some(Value {
+                quantifier: None,
+                name: text("Q", 0..1),
+            }),
         };
         assert!(!matches(r), "object text");
+        // A quantifier is its keyword, inside the requirement and before
+        // the value it counts.
+        let with = |quantifier: Option<(Quantifier, Span)>, name: &str| {
+            let mut r = requirement();
+            let (action, _) = action(&mut r);
+            let start = SRC.find(name).unwrap();
+            r.response = Response::Action {
+                action,
+                object: Some(Value {
+                    quantifier,
+                    name: text(name, start..start + name.len()),
+                }),
+            };
+            matches(r)
+        };
+        let some = SRC.find("some").unwrap();
+        assert!(with(None, "R"), "no quantifier");
+        assert!(
+            !with(Some((Quantifier::Each, some..some + 4)), "R"),
+            "quantifier word"
+        );
+        assert!(
+            !with(Some((Quantifier::Some, some + 1..some + 5)), "R"),
+            "quantifier span"
+        );
+        let at = |word: &str| SRC.find(word).unwrap()..SRC.find(word).unwrap() + word.len();
+        assert!(
+            !with(Some((Quantifier::Some, at("some"))), "S"),
+            "a value before it"
+        );
+        assert!(
+            !with(Some((Quantifier::Some, at("some"))), "some"),
+            "a value at it"
+        );
         let mut r = requirement();
-        r.response = Response::State(text("log", 0..3));
+        r.response = Response::State(Value {
+            quantifier: None,
+            name: text("log", 0..3),
+        });
         assert!(!matches(r), "state response span");
         let mut r = requirement();
         shift(&mut r.components[0]);
@@ -542,10 +659,10 @@ mod tests {
         r.span.start = r.id.span.start + 1;
         assert!(!matches(r), "ID starts before the requirement");
         let mut r = requirement();
-        r.response = Response::State(text(
-            "X",
-            SRC.find("X").unwrap()..SRC.find("X").unwrap() + 1,
-        ));
+        r.response = Response::State(Value {
+            quantifier: None,
+            name: text("X", SRC.find("X").unwrap()..SRC.find("X").unwrap() + 1),
+        });
         assert!(matches(r), "a state response at its value");
         let mut r = requirement();
         r.span.end -= 3;
@@ -562,6 +679,7 @@ mod tests {
             subjects: vec![],
             named: vec![],
             definitions: vec![],
+            refinements: vec![],
             requirements: vec![requirement(), last],
         }
     }
@@ -589,6 +707,7 @@ mod tests {
                     subjects: vec![],
                     named: vec![],
                     definitions: vec![],
+                    refinements: vec![],
                     requirements: vec![]
                 },
                 &[]
@@ -632,6 +751,7 @@ mod tests {
                     subjects: vec![],
                     named: vec![],
                     definitions: vec![],
+                    refinements: vec![],
                     requirements: vec![],
                 },
                 vec![],

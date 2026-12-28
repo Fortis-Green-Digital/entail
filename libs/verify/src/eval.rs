@@ -6,6 +6,8 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use entail_dsl::Quantifier;
+
 use crate::formal::{Fact, Formal, POST, PRE};
 use crate::groups::Group;
 
@@ -53,9 +55,13 @@ fn present(formal: &Formal, trace: &Trace) -> bool {
         .all(|f| trace.components.contains(f))
 }
 
-/// Whether every state of `formal`'s `while` clause holds at tick `t`.
+/// Whether every state of `formal`'s `while` clause holds at tick `t`:
+/// for each, one of its leaves.
 fn scoped(formal: &Formal, trace: &Trace, t: usize) -> bool {
-    formal.scope.iter().all(|fact| at(trace, fact, t))
+    formal
+        .scope
+        .iter()
+        .all(|leaves| leaves.iter().any(|fact| at(trace, fact, t)))
 }
 
 /// Whether `formal`'s trigger starts the step while its `while` states
@@ -67,10 +73,19 @@ fn triggered(formal: &Formal, trace: &Trace) -> bool {
     })
 }
 
-/// Whether `formal`'s response is as it demands at tick `t`: true, or for
-/// a `shall not`, false.
+/// Whether `formal`'s response is as it demands at tick `t`: as many of
+/// its leaves true as its quantifier needs, or for a `shall not`, none.
 fn met(formal: &Formal, trace: &Trace, t: usize) -> bool {
-    at(trace, &formal.response, t) != formal.negated
+    let leaves = &formal.response;
+    let true_now = leaves.iter().filter(|fact| at(trace, fact, t)).count();
+    if formal.negated {
+        return true_now == 0;
+    }
+    match formal.quantifier {
+        Quantifier::Some => true_now > 0,
+        Quantifier::Each => true_now == leaves.len(),
+        Quantifier::One => true_now == 1,
+    }
 }
 
 /// Whether `trace` satisfies `formal`, given the state `groups` that hold
@@ -165,11 +180,16 @@ pub fn applies(formal: &Formal, trace: &Trace) -> bool {
 }
 
 /// Whether `formal` sets `group`: it has a trigger, and its response is a
-/// state, `shall be` or `shall not be`, of the group's subject and values.
+/// state, `shall be` or `shall not be`, of the group's subject and one of
+/// its values, so any of them.
 pub(crate) fn sets(formal: &Formal, group: &Group) -> bool {
     formal.trigger.is_some()
-        && matches!(&formal.response, Fact::State { subject, value }
-            if *subject == group.subject && group.values.contains(value))
+        && formal.response.iter().any(|fact| match fact {
+            Fact::State { subject, value } => {
+                *subject == group.subject && group.values.contains(value)
+            }
+            _ => false,
+        })
 }
 
 /// Whether some requirement of `formals` that applies on `trace` sets
@@ -202,6 +222,7 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use alloc::vec;
+    use entail_dsl::Quantifier;
 
     fn s(text: &str) -> String {
         text.to_string()
@@ -248,10 +269,11 @@ mod tests {
     fn formal(trigger: Option<&str>, scope: &[Fact], negated: bool, response: Fact) -> Formal {
         Formal {
             components: Vec::new(),
-            scope: scope.to_vec(),
+            scope: scope.iter().map(|fact| Vec::from([fact.clone()])).collect(),
             trigger: trigger.map(s),
             negated,
-            response,
+            response: Vec::from([response]),
+            quantifier: Quantifier::Some,
         }
     }
 
@@ -407,6 +429,90 @@ mod tests {
             &never,
             &step(&[state("T", "Off")], &[state("T", "On")])
         ));
+    }
+
+    #[test]
+    fn a_value_with_kinds_reads_as_its_leaves() {
+        // `Mode` is `On`, with kinds `Low` and `High`, or `Off`.
+        let groups = [Group {
+            subject: s("T"),
+            name: s("Mode"),
+            values: vec![s("Low"), s("High"), s("Off")],
+        }];
+        let on = || vec![state("T", "Low"), state("T", "High")];
+        let log = |value: &str| Fact::Action {
+            system: s("T"),
+            action: s("log"),
+            object: Some(s(value)),
+        };
+        let with = |scope: Vec<Vec<Fact>>, response: Vec<Fact>, quantifier| Formal {
+            components: Vec::new(),
+            scope,
+            trigger: Some(s("E")),
+            negated: false,
+            response,
+            quantifier,
+        };
+        let judge = |f: &Formal, pre: &str, post: &[Fact]| {
+            let mut after = vec![event("E")];
+            after.extend_from_slice(post);
+            evaluate(f, &groups, &step(&[state("T", pre)], &after))
+        };
+        // `while T is On` holds in either kind.
+        let scoped = with(vec![on()], vec![x()], Quantifier::Some);
+        let off = [state("T", "Off")];
+        assert_eq!(judge(&scoped, "Low", &off), Verdict::Fails);
+        assert_eq!(judge(&scoped, "High", &off), Verdict::Fails);
+        assert_eq!(judge(&scoped, "Off", &off), Verdict::Holds);
+        // `shall be some On` takes either kind, and frees the group.
+        let some = with(Vec::new(), on(), Quantifier::Some);
+        for post in ["Low", "High"] {
+            let after = [state("T", post)];
+            assert_eq!(judge(&some, "Off", &after), Verdict::Holds);
+            let flip = step(&off, &[event("E"), state("T", post)]);
+            assert_eq!(moved(core::slice::from_ref(&some), &groups, &flip), None);
+        }
+        assert_eq!(judge(&some, "Off", &off), Verdict::Fails);
+        // Over actions with three kinds, `some` needs one, `each` all, `one`
+        // exactly one, and `shall not` none. Two of three is neither all
+        // nor one.
+        let mode = state("T", "Off");
+        let msg = || vec![log("A"), log("B"), log("C")];
+        let cases = [
+            (Quantifier::Some, [false, true, true, true]),
+            (Quantifier::Each, [false, false, false, true]),
+            (Quantifier::One, [false, true, false, false]),
+        ];
+        let done = [vec![], vec![log("B")], vec![log("A"), log("C")], msg()];
+        for (quantifier, expected) in cases {
+            let f = with(Vec::new(), msg(), quantifier);
+            for (logged, holds) in done.iter().zip(expected) {
+                let mut post = logged.clone();
+                post.push(mode.clone());
+                let verdict = if holds {
+                    Verdict::Holds
+                } else {
+                    Verdict::Fails
+                };
+                assert_eq!(
+                    judge(&f, "Off", &post),
+                    verdict,
+                    "{quantifier:?} {logged:?}"
+                );
+            }
+        }
+        let mut never = with(Vec::new(), msg(), Quantifier::Some);
+        never.negated = true;
+        for (logged, holds) in done.iter().zip([true, false, false, false]) {
+            let mut post = logged.clone();
+            post.push(mode.clone());
+            let verdict = if holds {
+                Verdict::Holds
+            } else {
+                Verdict::Fails
+            };
+            assert_eq!(judge(&never, "Off", &post), verdict, "{logged:?}");
+        }
     }
 
     #[test]

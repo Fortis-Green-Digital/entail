@@ -21,6 +21,9 @@ pub struct Spec {
     pub named: Vec<Text>,
     /// The file's ontology definitions, in source order.
     pub definitions: Vec<Definition>,
+    /// Its `enum Enum.Value = …` lines, in source order. They add values
+    /// to an enum rather than names to the namespace.
+    pub refinements: Vec<Refinement>,
     pub requirements: Vec<Requirement>,
 }
 
@@ -73,6 +76,20 @@ pub struct Object {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enum {
     pub name: Text,
+    /// At least one value, in source order.
+    pub values: Vec<Text>,
+    pub description: Option<Text>,
+    pub span: Span,
+}
+
+/// `enum Enum.Value = A | B`: kinds of one value of an enum. Each is a
+/// value of the enum too, and the refined value stands for any of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refinement {
+    /// The enum, as written before the `.`.
+    pub enumeration: Text,
+    /// The value it refines.
+    pub value: Text,
     /// At least one value, in source order.
     pub values: Vec<Text>,
     pub description: Option<Text>,
@@ -134,10 +151,40 @@ pub struct Requirement {
 /// What the system shall do or be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response {
-    /// `action Object?`: something that happens at a moment.
-    Action { action: Text, object: Option<Text> },
+    /// `action Value?`: something that happens at a moment.
+    Action { action: Text, object: Option<Value> },
     /// `be Value`: a state of the system that holds over time.
-    State(Text),
+    State(Value),
+}
+
+/// A value a response names, such as `Reading` or `some Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Value {
+    /// The quantifier before it, if any, with its span.
+    pub quantifier: Option<(Quantifier, Span)>,
+    pub name: Text,
+}
+
+/// How many of the kinds below a value a response needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Quantifier {
+    /// `some`: at least one, which the system chooses.
+    Some,
+    /// `each`: every one.
+    Each,
+    /// `one`: exactly one.
+    One,
+}
+
+impl Quantifier {
+    /// The keyword, as written.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Some => "some",
+            Self::Each => "each",
+            Self::One => "one",
+        }
+    }
 }
 
 /// `[the] Subject is Value`, in a `while` clause.

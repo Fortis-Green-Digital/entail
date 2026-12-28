@@ -248,6 +248,7 @@ fn check_sources(sources: &[Source], roles: bool) -> Checked {
                 // with that name has none, so no diagnostic says to import it.
                 module: source.module.filter(|m| modules.get(m) == Some(&i)),
                 definitions: if ontology { &spec.definitions } else { &[] },
+                refinements: if ontology { &spec.refinements } else { &[] },
                 requirements: if spec_file { &spec.requirements } else { &[] },
                 subjects: if spec_file { &spec.subjects } else { &[] },
                 named: if spec_file { &spec.named } else { &[] },
@@ -255,7 +256,8 @@ fn check_sources(sources: &[Source], roles: bool) -> Checked {
                 // Names it uses may be defined where these checks cannot
                 // see: in a module no source is, or in definitions it may
                 // not hold.
-                incomplete: targets.contains(&None) || (!ontology && !spec.definitions.is_empty()),
+                incomplete: targets.contains(&None)
+                    || (!ontology && !(spec.definitions.is_empty() && spec.refinements.is_empty())),
             }
         })
         .collect();
@@ -534,6 +536,12 @@ fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Di
                 };
                 let message = "a spec file cannot hold definitions";
                 diagnostics[i].push(flag(start..start + keyword.len(), message, label));
+            }
+            for refinement in &spec.refinements {
+                let start = refinement.span.start;
+                let message = "a spec file cannot hold definitions";
+                let label = "move this enum to a `.onto.entail` file".to_string();
+                diagnostics[i].push(flag(start..start + "enum".len(), message, label));
             }
             continue;
         }
@@ -1256,19 +1264,26 @@ mod tests {
 
     #[test]
     fn a_definition_in_a_spec_file_is_flagged_at_its_keyword_and_nothing_else() {
-        let text = "object A {\n  has m: Missing\n  go(Missing)\n}\nenum E = On\n\
+        let text = "object A {\n  has m: Missing\n  go(Missing)\n}\nenum E = On\nenum E.On = Hot\n\
                     #[description = \"a box\"]\nobject B { mode: Missing }\n\
                     subject A\nrequirement R { the A shall not go On }";
         let sources = [spec(text)];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
-            [(0, "object"), (0, "enum"), (0, "object")]
+            [(0, "object"), (0, "enum"), (0, "enum"), (0, "object")]
         );
         // The second object's keyword, after its attribute.
-        assert_eq!(found[0][2].span.start, text.rfind("object B").unwrap());
+        assert_eq!(found[0][3].span.start, text.rfind("object B").unwrap());
+        assert_eq!(found[0][2].span.start, text.find("enum E.On").unwrap());
         let labels: Vec<&str> = found[0].iter().map(|d| d.label.as_str()).collect();
         assert_eq!(labels[1], "move this enum to a `.onto.entail` file");
+        assert_eq!(labels[2], labels[1]);
+        // A refinement alone may be where a name was meant to be defined,
+        // so a name defined nowhere is not flagged either.
+        let sources = [spec("enum E.On = Hot\nsubject Ghost")];
+        let found = check_project(&sources).diagnostics;
+        assert_eq!(flagged(&sources, &found), [(0, "enum")]);
         assert_eq!(
             labels[0],
             "move this block to a `.onto.entail` file, and name the object here with \
@@ -1289,6 +1304,52 @@ mod tests {
                 "`Missing` is not defined"
             ]
         );
+    }
+
+    #[test]
+    fn a_refinement_sits_in_the_file_of_its_enum() {
+        let sources = [
+            ontology(
+                "health",
+                "enum Health = Healthy | Faulted\nenum Health.Faulted = SensorFailed | PowerLost",
+            ),
+            ontology("faults", "import health\nenum Health.Healthy = Fine"),
+            ontology(
+                "device",
+                "import health\nobject T { health: Health\non e() }",
+            ),
+            spec(
+                "import device\nsubject T\n\
+                 requirement R { when e the T shall be SensorFailed }",
+            ),
+        ];
+        let checked = check_project(&sources);
+        // The spec reaches `SensorFailed` through `T`'s group, so needs no
+        // import of the module that defines it.
+        assert_eq!(flagged(&sources, &checked.diagnostics), [(1, "Health")]);
+        let refined = &checked.diagnostics[1][0];
+        assert_eq!(
+            refined.message,
+            "`Health` is defined in another module, so it cannot be refined here"
+        );
+        assert_eq!(
+            refined.label,
+            "move this refinement to the file that defines `enum Health`"
+        );
+        assert_eq!(refined.related[0].source, 0);
+        // The kind and the refined value link to where they are defined.
+        let target = |file: usize, word: &str, nth: usize| {
+            let start = sources[file].text.match_indices(word).nth(nth).unwrap().0;
+            let link = checked.links[file].iter().find(|l| l.span.start == start);
+            link.map(|l| (l.source, &sources[l.source].text[l.target.clone()]))
+        };
+        assert_eq!(target(3, "SensorFailed", 0), Some((0, "SensorFailed")));
+        let faulted = sources[0].text.find("| Faulted").unwrap() + 2;
+        let link = checked.links[0]
+            .iter()
+            .find(|l| l.span.start == sources[0].text.rfind("Faulted").unwrap());
+        assert_eq!(link.map(|l| l.target.start), Some(faulted));
+        assert_eq!(target(1, "Healthy", 0), None);
     }
 
     #[test]

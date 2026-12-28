@@ -345,23 +345,26 @@ fn still<S: Solver>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::smt::tests::{event, groups, judged, pool, state, universe, x};
+    use crate::smt::tests::{
+        event, groups, judged, kind_groups, kind_pool, kind_universe, pool, state, universe, x,
+    };
     use crate::solve::tests::{Brute, Fixed, Named};
     use alloc::string::ToString;
     use alloc::vec;
+    use entail_dsl::Quantifier;
 
     /// Whether, by the evaluator alone, some step of `universe` that
     /// shares `witness`'s pre-state and event meets every one of `chosen`,
-    /// keeps one value of each group, and keeps the frame of `formals` on
-    /// every group but `free`.
+    /// keeps one value of each of `groups`, and keeps the frame of
+    /// `formals` on every group but `free`.
     fn answered(
+        groups: &[Group],
         steps: &[Trace],
         formals: &[Formal],
         chosen: &[&Formal],
         witness: &Trace,
         free: Option<usize>,
     ) -> bool {
-        let groups = groups();
         let framed: Vec<Group> = groups
             .iter()
             .enumerate()
@@ -380,7 +383,7 @@ mod tests {
                 && event(trace) == event(witness)
                 && chosen
                     .iter()
-                    .all(|f| evaluate(f, &groups, trace) == Verdict::Holds)
+                    .all(|f| evaluate(f, groups, trace) == Verdict::Holds)
                 && moved(formals, &framed, trace).is_none()
         })
     }
@@ -389,13 +392,13 @@ mod tests {
     /// meets the invariants of `formals` and that no behaviour in `steps`
     /// answers, by the evaluator alone.
     fn defeats(
+        groups: &[Group],
         universe: &[Trace],
         steps: &[Trace],
         formals: &[Formal],
         event_name: &str,
         components: &BTreeSet<String>,
     ) -> Vec<Trace> {
-        let groups = groups();
         let all: Vec<&Formal> = formals.iter().collect();
         let fact = event(event_name);
         universe
@@ -403,9 +406,9 @@ mod tests {
             .filter(|trace| {
                 trace.components == *components
                     && trace.ticks[POST] == BTreeSet::from([fact.clone()])
-                    && mixed(&groups, trace, PRE).is_none()
+                    && mixed(groups, trace, PRE).is_none()
                     && formals.iter().all(|f| holds_before(f, trace))
-                    && !answered(steps, formals, &all, trace, None)
+                    && !answered(groups, steps, formals, &all, trace, None)
             })
             .cloned()
             .collect()
@@ -413,25 +416,52 @@ mod tests {
 
     #[test]
     fn finds_a_conflict_exactly_when_one_exists_and_shrinks_it() {
-        let groups = groups();
-        let pool = pool();
+        let products = [BTreeSet::new(), BTreeSet::from(["D".to_string()])];
+        let found = conflicts_agree(&groups(), &universe(), &pool(), &products, (3, 7));
+        assert!(found > 20, "{found}");
+    }
+
+    #[test]
+    fn finds_a_conflict_over_values_with_kinds_exactly_when_one_exists() {
+        let products = [BTreeSet::new()];
+        let found = conflicts_agree(
+            &kind_groups(),
+            &kind_universe(),
+            &kind_pool(),
+            &products,
+            (7, 13),
+        );
+        assert!(found > 10, "{found}");
+    }
+
+    /// That `conflict` on `E`, for pairs of `pool` taken `strides` apart
+    /// in each of `products`, finds a conflict exactly when a brute-force
+    /// search of `universe` with the evaluator does, and that it shrinks
+    /// it to a smallest set and the groups whose frame blocks it. Returns
+    /// how many it found.
+    fn conflicts_agree(
+        groups: &[Group],
+        universe: &[Trace],
+        pool: &[Formal],
+        products: &[BTreeSet<String>],
+        strides: (usize, usize),
+    ) -> usize {
         // Built once, with the steps the evaluator judges.
-        let universe = universe();
         let steps: Vec<Trace> = universe
             .iter()
-            .filter(|t| judged(&groups, t))
+            .filter(|t| judged(groups, t))
             .cloned()
             .collect();
         let mut found = 0;
-        for (i, a) in pool.iter().enumerate().step_by(3) {
-            for b in pool[i..].iter().step_by(7) {
+        for (i, a) in pool.iter().enumerate().step_by(strides.0) {
+            for b in pool[i..].iter().step_by(strides.1) {
                 let formals = [a.clone(), b.clone()];
-                for components in [BTreeSet::new(), BTreeSet::from(["D".to_string()])] {
+                for components in products {
                     let mut brute = Brute {
                         downward: found % 2 == 0,
                     };
-                    let result = conflict(&formals, &groups, &components, "E", &mut brute).unwrap();
-                    let defeated = defeats(&universe, &steps, &formals, "E", &components);
+                    let result = conflict(&formals, groups, components, "E", &mut brute).unwrap();
+                    let defeated = defeats(groups, universe, &steps, &formals, "E", components);
                     let Conflict::Found {
                         requirements,
                         undecided,
@@ -449,24 +479,24 @@ mod tests {
                     // The set alone cannot be answered, and without any
                     // one of it, it can.
                     let chosen: Vec<&Formal> = requirements.iter().map(|&i| &formals[i]).collect();
-                    assert!(!answered(&steps, &formals, &chosen, &witness, None));
+                    assert!(!answered(groups, &steps, &formals, &chosen, &witness, None));
                     for k in 0..chosen.len() {
                         let mut rest = chosen.clone();
                         rest.remove(k);
                         assert!(
-                            answered(&steps, &formals, &rest, &witness, None),
+                            answered(groups, &steps, &formals, &rest, &witness, None),
                             "{formals:?}"
                         );
                     }
                     // Each group named as framed answers the step once freed.
                     for g in 0..groups.len() {
-                        let freed = answered(&steps, &formals, &chosen, &witness, Some(g));
+                        let freed = answered(groups, &steps, &formals, &chosen, &witness, Some(g));
                         assert_eq!(framed.contains(&g), freed, "{formals:?}");
                     }
                 }
             }
         }
-        assert!(found > 20, "{found}");
+        found
     }
 
     fn s(text: &str) -> String {
@@ -476,10 +506,11 @@ mod tests {
     fn formal(trigger: Option<&str>, scope: &[Fact], negated: bool, response: Fact) -> Formal {
         Formal {
             components: Vec::new(),
-            scope: scope.to_vec(),
+            scope: scope.iter().map(|fact| Vec::from([fact.clone()])).collect(),
             trigger: trigger.map(s),
             negated,
-            response,
+            response: Vec::from([response]),
+            quantifier: Quantifier::Some,
         }
     }
 

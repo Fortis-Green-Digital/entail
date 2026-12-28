@@ -1,8 +1,10 @@
 // The module `thermostat`, which builds on `devices`.
 import devices
 
-// What the thermostat logs and the display shows.
+// What the thermostat logs and the display shows. An error is a kind of
+// message, and a sensor error a kind of error, so `some Error` fits any.
 enum Message = Reading | Error
+enum Message.Error = SensorError
 
 // Each property's shape says what it is: `health: Health` and `mode = …`
 // are state groups, `log(Message)` and `heat()` are actions, `on reading()`

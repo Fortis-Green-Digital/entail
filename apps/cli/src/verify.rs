@@ -125,20 +125,25 @@ where
     S::Error: Display,
 {
     let mut definitions: Vec<Definition> = Vec::new();
+    let mut refinements = Vec::new();
     let mut requirements: Vec<(usize, Requirement)> = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let (spec, _) = entail_dsl::parse(&file.text);
         match file.role {
-            Some(Role::Ontology) => definitions.extend(spec.definitions),
+            Some(Role::Ontology) => {
+                definitions.extend(spec.definitions);
+                refinements.extend(spec.refinements);
+            }
             Some(Role::Spec) => requirements.extend(spec.requirements.into_iter().map(|r| (i, r))),
             None => {}
         }
     }
     let optional = entail_verify::optional(&definitions);
+    let kinds = entail_verify::kinds(&definitions, &refinements);
     let mut kept = Vec::new();
     for (file, requirement) in &requirements {
         // `entail check` flags every requirement this cannot formalize.
-        if let Some(mut formal) = entail_verify::formalize(requirement) {
+        if let Some(mut formal) = entail_verify::formalize(requirement, &kinds) {
             // A requirement needs every optional component at or above its
             // `where` objects and its subject, which counts as a `where`.
             let named = formal.components.iter().chain([&requirement.system.text]);
@@ -150,7 +155,7 @@ where
         }
     }
     let formals: Vec<Formal> = kept.iter().map(|k| k.formal.clone()).collect();
-    let groups = entail_verify::groups(&definitions, &formals);
+    let groups = entail_verify::groups(&definitions, &kinds, &formals);
     let fail = |error: S::Error| format!("cannot verify: {error}");
     let mismatch = || {
         "the solver's answer and entail's evaluator disagree on a step, which is a bug in \
@@ -580,9 +585,13 @@ mod tests {
     use entail_verify::Answer;
     use entail_z3::Z3;
 
-    const ONTOLOGY: &str = "object T {\n  mode = On | Off\n  heat = Hot | Cold\n  \
-                            lone = Only\n  on e()\n  on f()\n  x()\n  y()\n  \
-                            has d?: D\n  has r?: R\n}\nobject D {}\nobject R {}\n";
+    const ONTOLOGY: &str = "enum Message = Reading | Error\n\
+                            enum Message.Error = FaultError | SensorError\n\
+                            enum Health = Healthy | Faulted\n\
+                            enum Health.Faulted = SensorFailed | PowerLost\n\
+                            object T {\n  mode = On | Off\n  heat = Hot | Cold\n  \
+                            lone = Only\n  health: Health\n  on e()\n  on f()\n  x()\n  y()\n  \
+                            show(Message)\n  has d?: D\n  has r?: R\n}\nobject D {}\nobject R {}\n";
 
     /// The ontology and a spec holding `reqs`, as files.
     fn files(reqs: &str) -> Vec<File> {
@@ -707,6 +716,34 @@ mod tests {
             BTreeSet::from(["D".to_string()])
         );
         assert!(verified.failed());
+    }
+
+    #[test]
+    fn a_value_stands_for_each_kind_below_it() {
+        // Showing `FaultError` shows an `Error`, which `B` forbids; and on
+        // `f` from any kind of `Faulted`, `D` forbids what `E` needs.
+        let reqs = "requirement A { when e the T shall show FaultError }\n\
+                    requirement B { the T shall not show Error }\n\
+                    requirement C { when f the T shall be some Faulted }\n\
+                    requirement D { while T is Faulted the T shall not x }\n\
+                    requirement E { when f the T shall x }";
+        let verified = run(reqs, &[]);
+        use Severity::Error;
+        assert_eq!(
+            shown(&verified),
+            [
+                line(
+                    Error,
+                    "`A` and `B` conflict on `T.e`",
+                    &["from the state where T is Healthy", "in every product"]
+                ),
+                line(
+                    Error,
+                    "`D` and `E` conflict on `T.f`",
+                    &["from the state where T is SensorFailed", "in every product"]
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -1144,6 +1181,7 @@ mod tests {
             &entail_dsl::parse("requirement A { when e the T shall x }")
                 .0
                 .requirements[0],
+            &entail_verify::Kinds::default(),
         )
         .unwrap();
         let id = |name: &str| Text {

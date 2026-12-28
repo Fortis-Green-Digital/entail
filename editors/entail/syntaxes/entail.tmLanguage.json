@@ -137,11 +137,13 @@
       ]
     },
     "definition": {
-      "comment": "`enum Name = …`, and a spec's `subject Name` and `object Name` lines.",
-      "match": "(?<![A-Za-z0-9_-])(enum|union|subject|object)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
+      "comment": "`enum Name = …`, `enum Name.Value = …`, which refines a value, and a spec's `subject Name` and `object Name` lines.",
+      "match": "(?<![A-Za-z0-9_-])(enum|union|subject|object)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s*(\\.)\\s*([A-Za-z][A-Za-z0-9_-]*))?)?",
       "captures": {
         "1": { "name": "storage.type.$1.entail" },
-        "2": { "name": "entity.name.type.$1.entail" }
+        "2": { "name": "entity.name.type.$1.entail" },
+        "3": { "name": "punctuation.separator.entail" },
+        "4": { "name": "variable.other.enummember.entail" }
       }
     },
     "trigger": {

@@ -5,7 +5,9 @@
 //! system's actions, and a post-state. A requirement with a trigger reads
 //! its `while` states in the pre-state and its response after the event;
 //! one with no trigger and a state response is an invariant, which holds
-//! in every state. A state keeps its value through a step unless a
+//! in every state. Only leaf values happen: [`formalize`] reads a value
+//! with kinds below it, as [`kinds`] finds them, as any of its leaves, so
+//! the rest of the verifier sees leaves alone. A state keeps its value through a step unless a
 //! triggered requirement that applies sets its group, as Event-B's frame
 //! rule has it. [`evaluate`] decides whether a [`Trace`] of one step
 //! satisfies a requirement, and [`moved`] whether it keeps that frame;
@@ -38,12 +40,16 @@ mod conflict;
 mod eval;
 mod formal;
 mod groups;
+mod kinds;
 mod smt;
 mod solve;
 
 pub use conflict::{Conflict, Contradiction, conflict, contradiction};
+/// How many leaves a [`Formal`]'s response needs.
+pub use entail_dsl::Quantifier;
 pub use eval::{Trace, Verdict, applies, evaluate, moved};
 pub use formal::{Fact, Formal, events, formalize};
 pub use groups::{Group, Optional, groups, optional};
+pub use kinds::{Kinds, kinds};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Solver, Vacuity, vacuity};

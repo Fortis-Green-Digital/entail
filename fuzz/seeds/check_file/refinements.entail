@@ -1,0 +1,28 @@
+enum Health = Healthy | Faulted
+enum Health.Faulted = SensorFailed | PowerLost
+enum Health.SensorFailed = Probe | Wire
+enum Health.Ghost = X
+enum Health.Faulted = Again
+enum Health.Loop = Back
+enum Health.Back = Loop
+enum Message = Reading | Error
+#[description = "kinds of error"]
+enum Message.Error = SensorError | PowerError
+enum Message. = Broken
+object Thermostat {
+  health: Health
+  mode = Idle | Heating
+  log(Message)
+  on reading()
+}
+subject Thermostat
+requirement A { when reading the Thermostat shall log Error }
+requirement B { when reading the Thermostat shall log some Error }
+requirement C { when reading the Thermostat shall log each Error }
+requirement D { when reading the Thermostat shall log one SensorError }
+requirement E { when reading the Thermostat shall be Faulted }
+requirement F { while Thermostat is Faulted when reading the Thermostat shall be some Faulted }
+requirement G { when reading the Thermostat shall be each Faulted }
+requirement H { when reading the Thermostat shall not log some Error }
+requirement I { when reading the Thermostat shall show some }
+invariant J { while Thermostat is SensorFailed the Thermostat shall not be Healthy }

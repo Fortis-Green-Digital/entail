@@ -4,9 +4,10 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use entail_dsl::{Definition, Enum, Object, PropertyKind};
+use entail_dsl::{Definition, Object, PropertyKind};
 
 use crate::formal::{Fact, Formal};
+use crate::kinds::Kinds;
 
 /// One state group of one subject. At every tick of a step, exactly one
 /// of its values holds for the subject. The system sets it.
@@ -23,7 +24,9 @@ pub struct Group {
 /// The groups of each subject that a state of `formals` names: the state
 /// groups of the subject's object, in source order, that hold a value
 /// `formals` names for that subject. Subjects come sorted by name, and
-/// each group's values are in source order, each once.
+/// each group's values are in source order, each once. A group typed by
+/// an enum holds its leaves, as `kinds` gives them, since only leaves
+/// happen.
 ///
 /// A group with no named value constrains only facts no requirement reads,
 /// so it is left out.
@@ -32,13 +35,14 @@ pub struct Group {
 /// counts as its first definition, and so does a property.
 pub fn groups<'a>(
     definitions: impl IntoIterator<Item = &'a Definition>,
+    kinds: &Kinds,
     formals: &[Formal],
 ) -> Vec<Group> {
-    let (objects, enums) = index(definitions);
+    let objects = index(definitions);
     let objects: BTreeMap<&str, &Object> = objects.into_iter().collect();
     let facts = formals
         .iter()
-        .flat_map(|f| f.scope.iter().chain([&f.response]));
+        .flat_map(|f| f.scope.iter().flatten().chain(&f.response));
     // Each subject with the values named for it.
     let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for fact in facts {
@@ -56,21 +60,18 @@ pub fn groups<'a>(
             if !properties.insert(property.name.text.as_str()) {
                 continue;
             }
-            let texts: Vec<&str> = match &property.kind {
-                PropertyKind::Values(values) => values.iter().map(|v| v.text.as_str()).collect(),
-                PropertyKind::Typed(e) => match enums.get(e.text.as_str()) {
-                    Some(e) => e.values.iter().map(|v| v.text.as_str()).collect(),
-                    None => continue,
-                },
+            let texts: Vec<String> = match &property.kind {
+                PropertyKind::Values(values) => values.iter().map(|v| v.text.clone()).collect(),
+                PropertyKind::Typed(e) => kinds.all(&e.text),
                 _ => continue,
             };
-            if !texts.iter().any(|v| values.contains(v)) {
+            if !texts.iter().any(|v| values.contains(v.as_str())) {
                 continue;
             }
             let mut kept: Vec<String> = Vec::new();
             for text in texts {
-                if !kept.iter().any(|k| k == text) {
-                    kept.push(String::from(text));
+                if !kept.contains(&text) {
+                    kept.push(text);
                 }
             }
             found.push(Group {
@@ -130,7 +131,7 @@ impl Optional {
 /// counts, and an object in or below a cycle of components counts as not
 /// optional, as `entail check` has it, since the cycle is flagged.
 pub fn optional<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Optional {
-    let (objects, _) = index(definitions);
+    let objects = index(definitions);
     let mut owner: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
     for (name, object) in &objects {
         for property in &object.properties {
@@ -196,32 +197,27 @@ pub fn optional<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Op
     found
 }
 
-/// The first object of each name, in source order, and the first enum.
-fn index<'a>(
-    definitions: impl IntoIterator<Item = &'a Definition>,
-) -> (Vec<(&'a str, &'a Object)>, BTreeMap<&'a str, &'a Enum>) {
+/// The first object of each name, in source order, unless an enum of the
+/// name comes first.
+fn index<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Vec<(&'a str, &'a Object)> {
     let mut defined = BTreeSet::new();
     let mut objects = Vec::new();
-    let mut enums = BTreeMap::new();
     for definition in definitions {
         let name = definition.name().text.as_str();
-        if !defined.insert(name) {
-            continue;
-        }
-        match definition {
-            Definition::Object(object) => objects.push((name, object)),
-            Definition::Enum(e) => {
-                enums.insert(name, e);
-            }
+        if defined.insert(name)
+            && let Definition::Object(object) = definition
+        {
+            objects.push((name, object));
         }
     }
-    (objects, enums)
+    objects
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::string::ToString;
+    use entail_dsl::Quantifier;
 
     fn state(subject: &str, value: &str) -> Fact {
         Fact::State {
@@ -234,10 +230,11 @@ mod tests {
     fn formal(scope: &[Fact], response: Fact) -> Formal {
         Formal {
             components: Vec::new(),
-            scope: scope.to_vec(),
+            scope: scope.iter().map(|fact| Vec::from([fact.clone()])).collect(),
             trigger: None,
             negated: false,
-            response,
+            response: Vec::from([response]),
+            quantifier: Quantifier::Some,
         }
     }
 
@@ -245,7 +242,8 @@ mod tests {
     fn shown(src: &str, formals: &[Formal]) -> Vec<String> {
         let (spec, diagnostics) = entail_dsl::parse(src);
         assert_eq!(diagnostics, [], "{src}");
-        groups(&spec.definitions, formals)
+        let kinds = crate::kinds(&spec.definitions, &spec.refinements);
+        groups(&spec.definitions, &kinds, formals)
             .into_iter()
             .map(|g| alloc::format!("{}.{}={}", g.subject, g.name, g.values.join("|")))
             .collect()
@@ -284,6 +282,14 @@ mod tests {
         let formals = [formal(&[], state("Pump", "On"))];
         assert_eq!(shown(ONTOLOGY, &formals), Vec::<String>::new());
         assert_eq!(shown(ONTOLOGY, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_group_typed_by_an_enum_holds_its_leaves() {
+        let src = "enum Health = Ok | Bad\nenum Health.Bad = Worn | Broken\n\
+                   object P { health: Health }";
+        let formals = [formal(&[], state("P", "Worn"))];
+        assert_eq!(shown(src, &formals), ["P.health=Ok|Worn|Broken"]);
     }
 
     #[test]

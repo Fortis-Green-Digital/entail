@@ -25,7 +25,8 @@ libs/check/     check_project(): parse + checks across files, returning
                 the CLI calls it, and imports() to learn which modules
                 to load
 libs/verify/    formalize() a checked requirement into what it reads in
-                one step; evaluate() it on a step, and moved() checks
+                one step, each value as its leaves from kinds();
+                evaluate() it on a step, and moved() checks
                 the frame rule; Encoding builds the same over one step
                 and prints SMT-LIB; groups() lists each subject's
                 exclusive state groups; contradiction() asks the Solver
@@ -212,8 +213,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `requirement`, `invariant`,
-  the ontology definitions `object Name { … }` and `enum Name = A | B`,
-  and a spec's `subject Name` and `object Name` lines), each starting
+  the ontology definitions `object Name { … }`, `enum Name = A | B`, and
+  `enum Name.A = C | D`, and a spec's `subject Name` and `object Name`
+  lines), each starting
   with its own keyword, and attributes (`#[key = "text", …]`), which the
   pass after parsing in `parse` attaches to the item after them; it reports one before
   anything else, an unknown key, and a key set twice. A malformed item
@@ -244,7 +246,24 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   naming an object brings its values, so values need no import. A short
   trigger, `when reading`, is the subject's own event, and another
   object's is written `when Thermostat.reading`; the verifier keys each
-  event as `Owner.name`. A requirement applies only in products with
+  event as `Owner.name`. **Is-a means "is one of".** `enum Health.Faulted
+  = SensorFailed | PowerLost` refines a value into kinds, which are values
+  of the enum too; it adds no name, and sits in the enum's own file, as
+  an object's properties sit in its one block, so a run over a few files
+  reads every value as the whole project does. The checker walks each
+  enum's tree once from its own
+  values, so a refinement of a value the enum lacks, one in a cycle
+  included, is flagged, as are a value refined twice and a kind the enum
+  already has. Only leaves happen: a group holds one leaf at each tick,
+  and an action is done with a leaf, so `formalize` reads every value as
+  its leaves (`Kinds`), and the rest of the verifier sees leaves alone.
+  `while T is Faulted` holds in any kind, and `shall not show Error` and
+  `shall not be Faulted` forbid every kind, so `shall not` takes no
+  quantifier. A positive response to a value with kinds must say how
+  many: `some` (at least one, the system's choice), `each`, or `one`
+  (exactly one); `shall be` takes only `some`, since a state holds one
+  value. A requirement that names any value of a group sets the group,
+  so the frame rule frees it. A requirement applies only in products with
   every optional object it names, and must say `where` for each one,
   except the file's subject, which counts as one. The system sets every
   state group. In the verifier each group holds exactly one value at

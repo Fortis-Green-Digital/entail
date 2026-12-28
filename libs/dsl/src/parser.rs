@@ -11,8 +11,8 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Related,
-    Requirement, Response, Span, Spec, StateCondition, Text, Trigger,
+    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Quantifier,
+    Refinement, Related, Requirement, Response, Span, Spec, StateCondition, Text, Trigger, Value,
 };
 use crate::lexer::{Keyword, Token};
 
@@ -76,6 +76,7 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
         subjects: Vec::new(),
         named: Vec::new(),
         definitions: Vec::new(),
+        refinements: Vec::new(),
         requirements: Vec::new(),
     };
     // What the first item after the imports is, even a broken one, so a
@@ -92,7 +93,7 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
             // A broken requirement's attributes go with it, and its own
             // diagnostic is enough.
             Item::Broken(_) => pending.clear(),
-            Item::Requirement(_) | Item::Definition(..) => {}
+            Item::Requirement(_) | Item::Definition(..) | Item::Refinement(..) => {}
             Item::Junk => misplaced(
                 &mut pending,
                 &mut diagnostics,
@@ -151,6 +152,14 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                     Definition::Enum(e) => e.description = description,
                 }
                 spec.definitions.push(definition);
+            }
+            Item::Refinement(mut refinement, problems) => {
+                first_item.get_or_insert("definition");
+                diagnostics.extend(problems);
+                let attributes = core::mem::take(&mut pending);
+                let [description] = keys(attributes, DEFINITION_KEYS, &mut diagnostics);
+                refinement.description = description;
+                spec.refinements.push(refinement);
             }
             Item::Subject(name) => {
                 first_item.get_or_insert("subject");
@@ -250,6 +259,8 @@ enum Item {
     /// A definition, with problems that did not stop it parsing, such as a
     /// second object for an action.
     Definition(Definition, Vec<Diagnostic>),
+    /// An `enum Enum.Value = …` line, with problems found in its values.
+    Refinement(Refinement, Vec<Diagnostic>),
     /// A `subject Name` line.
     Subject(Text),
     /// An `object Name` line with no block, which names an object.
@@ -666,7 +677,21 @@ where
             }),
     ))
     .labelled(CONDITION);
-    // `the System shall not? action Object?`, or `be State` for the
+    // A response's value, with `some`, `each`, or `one` before it.
+    let quantifier = select! {
+        Token::Keyword(Keyword::Some) => Quantifier::Some,
+        Token::Keyword(Keyword::Each) => Quantifier::Each,
+        Token::Keyword(Keyword::One) => Quantifier::One,
+    }
+    .map_with(|quantifier, e| (quantifier, SimpleSpan::into_range(e.span())));
+    let value = |label| {
+        quantifier
+            .labelled(UNLISTED)
+            .or_not()
+            .then(name.labelled(label))
+            .map(|(quantifier, name)| Value { quantifier, name })
+    };
+    // `the System shall not? action Value?`, or `be Value` for the
     // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
     // after `shall`, the form most requirements take.
     let response = just(keyword(Keyword::The))
@@ -676,10 +701,10 @@ where
         .then(choice((
             just(keyword(Keyword::Be))
                 .labelled(UNLISTED)
-                .ignore_then(name.labelled(VALUE_NAME))
+                .ignore_then(value(VALUE_NAME))
                 .map(Response::State),
             name.labelled(ACTION_NAME)
-                .then(name.labelled(ARGUMENT_NAME).or_not())
+                .then(value(ARGUMENT_NAME).or_not())
                 .map(|(action, object)| Response::Action { action, object }),
         )))
         .then(time.labelled(UNLISTED).or_not())
@@ -991,20 +1016,39 @@ where
             }
         });
 
+    // `enum Name = …`, or `enum Name.Value = …` to refine a value.
     let enumeration = just(keyword(Keyword::Enum))
         .ignore_then(name.labelled(ENUM_NAME))
+        .then(
+            just(Token::Dot)
+                .ignore_then(name.labelled(VALUE_NAME))
+                .or_not(),
+        )
         .then_ignore(just(Token::Equals))
         .then(values)
-        .map_with(|(name, (values, problems)), e| {
-            Some(Item::Definition(
-                Definition::Enum(Enum {
-                    name,
-                    values,
-                    description: None,
-                    span: SimpleSpan::into_range(e.span()),
-                }),
-                problems,
-            ))
+        .map_with(|((name, refined), (values, problems)), e| {
+            let span = SimpleSpan::into_range(e.span());
+            Some(match refined {
+                None => Item::Definition(
+                    Definition::Enum(Enum {
+                        name,
+                        values,
+                        description: None,
+                        span,
+                    }),
+                    problems,
+                ),
+                Some(value) => Item::Refinement(
+                    Refinement {
+                        enumeration: name,
+                        value,
+                        values,
+                        description: None,
+                        span,
+                    },
+                    problems,
+                ),
+            })
         });
 
     let subject = just(keyword(Keyword::Subject))
@@ -1160,7 +1204,7 @@ mod tests {
         let Response::Action { action, object } = &req.response else {
             panic!("{:?}", req.response);
         };
-        (action, object.as_ref())
+        (action, object.as_ref().map(|value| &value.name))
     }
 
     /// The text of `t`, after checking that its span holds that text.
@@ -1522,11 +1566,12 @@ mod tests {
         let Response::State(value) = &req.response else {
             panic!("{:?}", req.response);
         };
-        assert_eq!((at(src, value), req.negated), ("Off", false));
+        assert_eq!((at(src, &value.name), req.negated), ("Off", false));
+        assert_eq!(value.quantifier, None);
         let src = "invariant A { the T shall not be Open }";
         let req = one(src);
         assert!(req.negated && req.invariant);
-        assert!(matches!(&req.response, Response::State(v) if v.text == "Open"));
+        assert!(matches!(&req.response, Response::State(v) if v.name.text == "Open"));
         let src = "requirement A { while T is Off the T shall not heat }";
         let req = one(src);
         assert!(req.negated);
@@ -2137,6 +2182,75 @@ object Display {}
         assert_eq!(values, ["Reading", "Error"]);
         assert_eq!(at(&message.span), "enum Message = Reading | Error");
         assert_eq!(object(&spec, 2).properties, []);
+    }
+
+    #[test]
+    fn a_refinement_adds_kinds_to_a_value_and_no_name() {
+        let src = "enum Message = Reading | Error\n\
+                   #[description = \"faults\"]\n\
+                   enum Message.Error = SensorError | PowerError\n\
+                   enum Message.Bad = A, B";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), [","]);
+        assert_eq!(names(&spec), [("enum", "Message")]);
+        let at = |t: &Text| &src[t.span.clone()];
+        let shown: Vec<(&str, &str, Vec<&str>)> = spec
+            .refinements
+            .iter()
+            .map(|r| {
+                (
+                    at(&r.enumeration),
+                    at(&r.value),
+                    r.values.iter().map(at).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Message", "Error", Vec::from(["SensorError", "PowerError"])),
+                ("Message", "Bad", Vec::from(["A", "B"])),
+            ]
+        );
+        let first = &spec.refinements[0];
+        assert_eq!(first.description.as_ref().unwrap().text, "faults");
+        assert_eq!(
+            &src[first.span.clone()],
+            "enum Message.Error = SensorError | PowerError"
+        );
+        // A refinement counts as a definition for a later import.
+        let (_, diagnostics) = parse("enum M.E = A\nimport x");
+        assert_eq!(diagnostics[0].label, "move this above the first definition");
+        let (_, diagnostics) = parse("enum M. = A");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_response_value_may_take_a_quantifier() {
+        let quantified = |src: &str| {
+            let req = one(src);
+            let value = match &req.response {
+                Response::State(value) => value,
+                Response::Action { object, .. } => object.as_ref().unwrap(),
+            };
+            let (word, span) = value.quantifier.clone().unwrap();
+            (word.word(), src[span].to_string(), value.name.text.clone())
+        };
+        assert_eq!(
+            quantified("requirement A { when E the T shall show some Error }"),
+            ("some", "some".to_string(), "Error".to_string())
+        );
+        assert_eq!(
+            quantified("requirement A { when E the T shall show each Error }"),
+            ("each", "each".to_string(), "Error".to_string())
+        );
+        assert_eq!(
+            quantified("requirement A { when E the T shall be one Faulted }"),
+            ("one", "one".to_string(), "Faulted".to_string())
+        );
+        // A quantifier needs a value after it.
+        let (_, diagnostics) = parse("requirement A { when E the T shall show some }");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     }
 
     #[test]
