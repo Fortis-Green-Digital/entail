@@ -14,10 +14,13 @@
 //! they are the reference the SMT [`Encoding`] is tested against, so they
 //! favour plain code that reads like the rules over speed.
 //!
-//! A step keeps two assumptions, and [`evaluate`] reports one that breaks
-//! either instead of judging it: at most one event starts it
-//! ([`Verdict::TwoEvents`]), and each state group that [`groups`] lists
-//! holds exactly one value at each tick ([`Verdict::NotOneValue`]).
+//! A step keeps four assumptions, and [`evaluate`] reports one that
+//! breaks any instead of judging it: at most one event starts it
+//! ([`Verdict::TwoEvents`]); each state group that [`groups`] lists holds
+//! exactly one value at each tick, for every present instance
+//! ([`Verdict::NotOneValue`]); a kind's present instances hang from a
+//! single object through present parents ([`Verdict::NotATree`]); and a
+//! kind's event has one present receiver ([`Verdict::NoReceiver`]).
 //! [`contradiction`] asks a [`Solver`], the port an adapter implements,
 //! whether some state meets every invariant of a product, and
 //! [`conflict`], for one event at a time, whether some such state leaves
@@ -47,8 +50,8 @@ mod solve;
 pub use conflict::{Conflict, Contradiction, conflict, contradiction};
 /// How many leaves a [`Formal`]'s response needs.
 pub use entail_dsl::Quantifier;
-pub use eval::{Trace, Verdict, applies, evaluate, moved};
-pub use formal::{Fact, Formal, events, formalize};
+pub use eval::{Parent, Trace, Verdict, applies, evaluate, instance, moved};
+pub use formal::{Fact, Formal, Of, Reach, Reaches, Relation, Scope, events, formalize};
 pub use groups::{Group, Optional, groups, optional, restrict, restrict_groups, ruled_out};
 pub use kinds::{Kinds, kinds};
 pub use smt::{Encoding, Term};

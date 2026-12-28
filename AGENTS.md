@@ -152,9 +152,25 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   its value through a step unless a triggered requirement that applies
   in the step names its group, `shall not be` included, which leaves the
   system the group's other values (`moved`, `Encoding::frame`).
-  Invariants never set a state; they only constrain it. `evaluate`
-  reports a step with two events (`TwoEvents`) or a group without exactly
-  one value at a tick (`NotOneValue`) instead of judging it. The model is
+  Invariants never set a state; they only constrain it. A kind, an
+  object an owning list holds, has instances in numbered slots,
+  `"Folder 1"` up (`instance`), fixed for the step: `Trace.slots` gives
+  each slot as absent or as its parent and list. A present slot's parent
+  is present, an event of a kind has exactly one present receiver of it
+  (`Fact::Receives`), and every quantifier, scope, one-value check, and
+  frame covers present slots only, so an absent slot's facts are never
+  read. A requirement binds its trigger's receiver when that is a kind's
+  event, and otherwise each present instance of the first kind a bare
+  name or a scope's `of` gives, a union narrowed to an object of it that
+  a later one names, as `entail check` reads it (`Formal.reach.bound`).
+  A short trigger names an event of the file's subject, so `formalize`
+  takes it. `child`, `descendant`, `parent`, and
+  `ancestor` reach from the bound instance or a single object. The frame
+  holds per instance. `evaluate` reports a step with two events
+  (`TwoEvents`), a group without exactly one value at a tick
+  (`NotOneValue`), a present instance under an absent one or itself
+  (`NotATree`), or an event without its one receiver (`NoReceiver`)
+  instead of judging it. The model is
   Event-B's, with three differences: a `while` that fails makes a
   requirement not apply rather than disabling the event; a step needs
   only some post-state and actions that meet every requirement, not every

@@ -472,6 +472,7 @@ impl Encoding {
     pub(crate) fn trace(&self, values: &[bool]) -> Trace {
         let mut trace = Trace {
             components: BTreeSet::new(),
+            slots: BTreeMap::new(),
             ticks: vec![BTreeSet::new(); 2],
         };
         for (atom, _) in self.free().zip(values).filter(|&(_, &value)| value) {
@@ -679,6 +680,7 @@ fn symbol(atom: &Atom) -> String {
                 object: None,
             } => format!("|{system}.{action}@{t}|"),
             Fact::State { subject, value } => format!("|{subject}={value}@{t}|"),
+            Fact::Receives(instance) => format!("|receives {instance}@{t}|"),
         },
     }
 }
@@ -740,6 +742,7 @@ pub(crate) mod tests {
                 let bit = |i: usize| mask >> i & 1 == 1;
                 let mut trace = Trace {
                     components: BTreeSet::new(),
+                    slots: Default::default(),
                     ticks: vec![BTreeSet::new(); 2],
                 };
                 for (i, fact) in states.iter().enumerate() {
@@ -786,6 +789,7 @@ pub(crate) mod tests {
                                 negated,
                                 response: Vec::from([response.clone()]),
                                 quantifier: Quantifier::Some,
+                                reach: Default::default(),
                             });
                         }
                     }
@@ -805,6 +809,7 @@ pub(crate) mod tests {
             negated: true,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         !matches!(
             evaluate(&any, groups, trace),
@@ -884,6 +889,7 @@ pub(crate) mod tests {
                             negated,
                             response: response.clone(),
                             quantifier: *quantifier,
+                            reach: Default::default(),
                         });
                     }
                 }
@@ -988,6 +994,7 @@ pub(crate) mod tests {
             negated: true,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         });
         let single = encoding.single_event(&two);
         let none = encoding.single_event(&two[..1]);
@@ -1052,6 +1059,7 @@ pub(crate) mod tests {
                 object: Some(s("Reading")),
             }]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let mut encoding = Encoding::step();
         let holds = encoding.holds(&formal);
@@ -1111,6 +1119,7 @@ pub(crate) mod tests {
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         encoding.pin(Some(Pin {
             side: Side::System,
@@ -1145,6 +1154,7 @@ pub(crate) mod tests {
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let mut encoding = Encoding::step();
         let fired = encoding.event("E");

@@ -131,7 +131,8 @@ where
 {
     let mut definitions: Vec<Definition> = Vec::new();
     let mut refinements = Vec::new();
-    let mut requirements: Vec<(usize, Requirement)> = Vec::new();
+    // Each requirement, with its file and the file's subject.
+    let mut requirements: Vec<(usize, Option<String>, Requirement)> = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let (spec, _) = entail_dsl::parse(&file.text);
         match file.role {
@@ -139,7 +140,11 @@ where
                 definitions.extend(spec.definitions);
                 refinements.extend(spec.refinements);
             }
-            Some(Role::Spec) => requirements.extend(spec.requirements.into_iter().map(|r| (i, r))),
+            Some(Role::Spec) => {
+                let subject = spec.subjects.first().map(|s| s.text.clone());
+                let found = spec.requirements.into_iter();
+                requirements.extend(found.map(|r| (i, subject.clone(), r)));
+            }
             None => {}
         }
     }
@@ -158,9 +163,10 @@ where
     let optional = entail_verify::optional(&definitions);
     let kinds = entail_verify::kinds(&definitions, &refinements);
     let mut kept = Vec::new();
-    for (file, requirement) in &requirements {
+    for (file, subject, requirement) in &requirements {
         // `entail check` flags every requirement this cannot formalize.
-        if let Some(mut formal) = entail_verify::formalize(requirement, &kinds) {
+        if let Some(mut formal) = entail_verify::formalize(requirement, subject.as_deref(), &kinds)
+        {
             // A requirement needs every optional component at or above its
             // `where` objects and its subject, which counts as a `where`.
             let named = formal.components.iter().chain([&requirement.system.text]);
@@ -1473,6 +1479,7 @@ mod tests {
             &entail_dsl::parse("requirement A { when e the T shall x }")
                 .0
                 .requirements[0],
+            None,
             &entail_verify::Kinds::default(),
         )
         .unwrap();

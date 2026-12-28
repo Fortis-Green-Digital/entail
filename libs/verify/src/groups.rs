@@ -297,6 +297,7 @@ mod tests {
             negated: false,
             response: Vec::from([response]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         }
     }
 

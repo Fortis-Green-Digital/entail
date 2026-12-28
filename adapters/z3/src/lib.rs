@@ -319,6 +319,7 @@ mod tests {
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         }
     }
 
@@ -369,6 +370,7 @@ mod tests {
             negated: false,
             response: Vec::from([state(value)]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let formals = [always("On"), formal(), always("Off")];
         let found = contradiction(&formals, &groups, &none, &mut z3).unwrap();
@@ -398,6 +400,7 @@ mod tests {
             negated: false,
             response: Vec::from([state("Off")]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let groups = [mode()];
         // `formal` needs the component `Display`, so it never applies in a

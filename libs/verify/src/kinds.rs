@@ -24,6 +24,13 @@ pub struct Kinds {
     typed: BTreeMap<String, Vec<String>>,
     /// The enum each action takes, by its object and name.
     takes: BTreeMap<(String, String), String>,
+    /// The objects an owning list holds, directly or through a union:
+    /// the kinds, which have instances.
+    held: BTreeSet<String>,
+    /// Each union's objects, in source order.
+    unions: BTreeMap<String, Vec<String>>,
+    /// Each object's events.
+    events: BTreeSet<(String, String)>,
 }
 
 impl Kinds {
@@ -74,6 +81,28 @@ impl Kinds {
         }
     }
 
+    /// The objects `name` stands for: a union's, or the object itself.
+    pub fn objects(&self, name: &str) -> Vec<String> {
+        self.unions
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Vec::from([String::from(name)]))
+    }
+
+    /// Whether `name` is a kind, which a list holds, or a union of kinds.
+    pub fn held(&self, name: &str) -> bool {
+        self.objects(name).iter().any(|o| self.held.contains(o))
+    }
+
+    /// The first of the objects `name` stands for that receives `event`,
+    /// or, when none does, the first of them.
+    pub fn receiver(&self, name: &str, event: &str) -> String {
+        let objects = self.objects(name);
+        let declares = |o: &&String| self.events.contains(&((*o).clone(), String::from(event)));
+        let found = objects.iter().find(declares).or(objects.first());
+        found.cloned().unwrap_or_else(|| String::from(name))
+    }
+
     /// Whether `value` is a value of enum `e`, its own or a kind below
     /// one, by a walk down from its own values.
     fn has(&self, e: &str, value: &str) -> bool {
@@ -107,6 +136,8 @@ pub fn kinds<'a>(
 ) -> Kinds {
     let mut found = Kinds::default();
     let mut objects = BTreeSet::new();
+    // The type of each owning list, which may be a union defined later.
+    let mut lists = Vec::new();
     for definition in definitions {
         match definition {
             Definition::Enum(e) => {
@@ -132,13 +163,30 @@ pub fn kinds<'a>(
                             let key = (name.clone(), property.name.text.clone());
                             found.takes.insert(key, e.text.clone());
                         }
+                        PropertyKind::Event => {
+                            let key = (name.clone(), property.name.text.clone());
+                            found.events.insert(key);
+                        }
+                        PropertyKind::List {
+                            element,
+                            owning: true,
+                        } => lists.push(element.text.clone()),
                         _ => {}
                     }
                 }
             }
-            // `verify` refuses a project with unions before it reads one.
-            Definition::Union(_) => {}
+            Definition::Union(union) => {
+                let alternatives = union.alternatives.iter().map(|a| a.text.clone());
+                found
+                    .unions
+                    .entry(union.name.text.clone())
+                    .or_insert_with(|| alternatives.collect());
+            }
         }
+    }
+    for element in lists {
+        let held = found.objects(&element);
+        found.held.extend(held);
     }
     for refinement in refinements {
         let key = (
@@ -210,5 +258,36 @@ mod tests {
         let kinds = parsed("enum E = A\nenum E.X = Y\nenum E.Y = X\nobject T { e: E }");
         assert_eq!(kinds.state("T", "X"), s(&["X"]));
         assert_eq!(kinds.state("T", "A"), s(&["A"]));
+    }
+
+    #[test]
+    fn finds_kinds_unions_and_receivers() {
+        let kinds = parsed(
+            "union Item = Folder | File\n\
+             object Drive { has items: Item[]\n on sync() }\n\
+             object Folder { has items: Item[]\n on lock() }\n\
+             object File { on edit()\n on lock() }\n\
+             object Shelf { has cars: Car }\nobject Car { on go() }\n\
+             object User { }\nobject Door { allowed: User[] }",
+        );
+        assert_eq!(kinds.objects("Item"), s(&["Folder", "File"]));
+        assert_eq!(kinds.objects("Drive"), s(&["Drive"]));
+        // An owning list's objects are kinds, through a union too; a
+        // component's and a reference list's are not.
+        for (name, held) in [
+            ("Folder", true),
+            ("File", true),
+            ("Item", true),
+            ("Drive", false),
+            ("Car", false),
+            ("User", false),
+        ] {
+            assert_eq!(kinds.held(name), held, "{name}");
+        }
+        // A union's receiver is the first object that declares the event.
+        assert_eq!(kinds.receiver("Item", "edit"), "File");
+        assert_eq!(kinds.receiver("Item", "lock"), "Folder");
+        assert_eq!(kinds.receiver("Item", "ghost"), "Folder");
+        assert_eq!(kinds.receiver("Drive", "lock"), "Drive");
     }
 }

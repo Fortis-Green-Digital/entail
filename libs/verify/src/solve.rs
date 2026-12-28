@@ -364,6 +364,7 @@ pub(crate) mod tests {
             negated: false,
             response: Vec::from([state("On")]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let never_on = Formal {
             components: Vec::new(),
@@ -372,6 +373,7 @@ pub(crate) mod tests {
             negated: true,
             response: Vec::from([state("On")]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let none = BTreeSet::new();
         let mut brute = Brute { downward: false };
@@ -426,6 +428,7 @@ pub(crate) mod tests {
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
+            reach: Default::default(),
         };
         let formals = [formal];
         let none = BTreeSet::new();
