@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use entail_check::Role;
-use entail_dsl::{Definition, Diagnostic, Related, Requirement, Text};
+use entail_dsl::{Definition, Diagnostic, PropertyKind, Related, Requirement, Text};
 use entail_verify::{Conflict, Contradiction, Fact, Formal, Group, Solver, Trace, Vacuity};
 
 use crate::config::Project;
@@ -142,6 +142,18 @@ where
             Some(Role::Spec) => requirements.extend(spec.requirements.into_iter().map(|r| (i, r))),
             None => {}
         }
+    }
+    // Lists and unions have instances, which `verify` cannot hold yet.
+    let instances = definitions.iter().any(|d| match d {
+        Definition::Union(_) => true,
+        Definition::Object(o) => o
+            .properties
+            .iter()
+            .any(|p| matches!(p.kind, PropertyKind::List { .. })),
+        Definition::Enum(_) => false,
+    });
+    if instances {
+        return Err("cannot verify lists or unions yet; `entail check` checks them".to_string());
     }
     let optional = entail_verify::optional(&definitions);
     let kinds = entail_verify::kinds(&definitions, &refinements);
@@ -979,6 +991,23 @@ mod tests {
             ]
         );
         assert_eq!(outcomes(&verified), [(None, Outcome::Conflict)]);
+    }
+
+    #[test]
+    fn refuses_lists_and_unions_until_it_can_hold_instances() {
+        for ontology in [
+            "object D {\n  has items: F[]\n}\nobject F {}\n",
+            "union U = A | B\nobject A {}\nobject B {}\n",
+        ] {
+            let mut files = files("");
+            files[0].text = ontology.to_string();
+            let found = verify(&files, &project(&[]), &mut Z3::on_path());
+            assert_eq!(
+                found.err().as_deref(),
+                Some("cannot verify lists or unions yet; `entail check` checks them"),
+                "{ontology}"
+            );
+        }
     }
 
     #[test]

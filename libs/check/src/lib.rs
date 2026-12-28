@@ -193,7 +193,7 @@ pub fn check_products(sources: &[Source], listed: &[Listed], pinned: &[Pinned]) 
         .flat_map(|s| &s.definitions)
         .filter_map(|d| match d {
             Definition::Enum(e) => Some((e.name.text.as_str(), e)),
-            Definition::Object(_) => None,
+            Definition::Object(_) | Definition::Union(_) => None,
         })
         .rev()
         .collect();
@@ -630,12 +630,14 @@ fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Di
                 let (start, keyword) = match definition {
                     Definition::Object(object) => (object.span.start, "object"),
                     Definition::Enum(e) => (e.span.start, "enum"),
+                    Definition::Union(union) => (union.span.start, "union"),
                 };
                 let label = match definition {
                     Definition::Object(_) => "move this block to a `.onto.entail` file, and name \
                                               the object here with `object Name` alone"
                         .to_string(),
                     Definition::Enum(_) => "move this enum to a `.onto.entail` file".to_string(),
+                    Definition::Union(_) => "move this union to a `.onto.entail` file".to_string(),
                 };
                 let message = "a spec file cannot hold definitions";
                 diagnostics[i].push(flag(start..start + keyword.len(), message, label));
@@ -1463,6 +1465,13 @@ mod tests {
             found[0]
                 .iter()
                 .all(|d| d.message == "a spec file cannot hold definitions")
+        );
+        let sources = [spec("union U = Ghost")];
+        let found = check_project(&sources).diagnostics;
+        assert_eq!(flagged(&sources, &found), [(0, "union")]);
+        assert_eq!(
+            found[0][0].label,
+            "move this union to a `.onto.entail` file"
         );
         // On its own, a file may hold both, and its definitions are checked.
         let alone: Vec<String> = check_source(text).into_iter().map(|d| d.message).collect();

@@ -41,6 +41,7 @@ pub struct Import {
 pub enum Definition {
     Object(Object),
     Enum(Enum),
+    Union(Union),
 }
 
 impl Definition {
@@ -49,6 +50,7 @@ impl Definition {
         match self {
             Self::Object(object) => &object.name,
             Self::Enum(e) => &e.name,
+            Self::Union(union) => &union.name,
         }
     }
 
@@ -57,6 +59,7 @@ impl Definition {
         match self {
             Self::Object(_) => "object",
             Self::Enum(_) => "enum",
+            Self::Union(_) => "union",
         }
     }
 }
@@ -78,6 +81,17 @@ pub struct Enum {
     pub name: Text,
     /// At least one value, in source order.
     pub values: Vec<Text>,
+    pub description: Option<Text>,
+    pub span: Span,
+}
+
+/// `union Name = A | B`: a choice between objects. Each instance of one
+/// of them is an instance of the union, as a kind of a value is the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Union {
+    pub name: Text,
+    /// At least one object, in source order.
+    pub alternatives: Vec<Text>,
     pub description: Option<Text>,
     pub span: Span,
 }
@@ -118,6 +132,10 @@ pub enum PropertyKind {
     /// `has name: Object`, or `has name?: Object` when optional: a
     /// component the object has.
     Component { object: Text, optional: bool },
+    /// `has name: Type[]`, a list that owns any number of instances of an
+    /// object or a union's objects, which makes them kinds; or, without
+    /// `has`, a reference list of instances owned elsewhere.
+    List { element: Text, owning: bool },
     /// `name()` or `name(Enum)`: an action the object does, with a value
     /// of the enum when it takes one.
     Action(Option<Text>),
@@ -142,7 +160,11 @@ pub struct Requirement {
     pub states: Vec<StateCondition>,
     /// Its `when` or `if … then` clause.
     pub trigger: Option<Trigger>,
+    /// The object, union, or kind the response is about, as written.
     pub system: Text,
+    /// How the response reaches instances of `system`, such as `each
+    /// descendant … of the Folder`.
+    pub reach: Reach,
     /// Whether it says `shall not`: the response does not happen.
     pub negated: bool,
     pub response: Response,
@@ -193,11 +215,64 @@ impl Quantifier {
     }
 }
 
-/// `[the] Subject is Value`, in a `while` clause.
+/// `[the] Subject is Value`, in a `while` clause, or `some File is
+/// Dirty` with a reach before the subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateCondition {
     pub subject: Text,
+    /// How it reaches instances of `subject`.
+    pub reach: Reach,
     pub value: Text,
+}
+
+/// How a reference reaches instances of the kind it names: with no
+/// quantifier and no scope it names one object, or the bound instance of
+/// a kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// `each`, `some`, or `one`, with its span.
+    pub quantifier: Option<(Quantifier, Span)>,
+    /// A scope such as `child … of the Folder`.
+    pub scope: Option<Scope>,
+}
+
+/// `child … of the Folder` and the like: where the instances are, from
+/// the instance or object after `of`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub relation: Relation,
+    /// The span of the relation's word or list name.
+    pub span: Span,
+    /// The bound instance or the object it starts from.
+    pub of: Text,
+}
+
+/// How a scope's instances sit relative to the one it starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Relation {
+    /// `child`: in one of its lists.
+    Child,
+    /// `descendant`: in its lists, their lists, and so on.
+    Descendant,
+    /// `parent`: holding it in a list.
+    Parent,
+    /// `ancestor`: its parent, that one's parent, and so on.
+    Ancestor,
+    /// A list it has, by name, such as `archived`.
+    List(Text),
+}
+
+impl Relation {
+    /// The word as written, or the list's name.
+    pub fn word(&self) -> &str {
+        match self {
+            Self::Child => "child",
+            Self::Descendant => "descendant",
+            Self::Parent => "parent",
+            Self::Ancestor => "ancestor",
+            Self::List(name) => &name.text,
+        }
+    }
 }
 
 /// The event a requirement responds to.

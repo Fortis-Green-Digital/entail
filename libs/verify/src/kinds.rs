@@ -136,6 +136,8 @@ pub fn kinds<'a>(
                     }
                 }
             }
+            // `verify` refuses a project with unions before it reads one.
+            Definition::Union(_) => {}
         }
     }
     for refinement in refinements {

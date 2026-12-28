@@ -5,7 +5,7 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Definition, Diagnostic, PropertyKind, Response, Span, Spec, Text};
+use entail_dsl::{Definition, Diagnostic, PropertyKind, Relation, Response, Span, Spec, Text};
 
 pub mod memory;
 
@@ -95,9 +95,9 @@ fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
                     names.push((&p.name, within.clone()));
                     let types: Vec<&Text> = match &p.kind {
                         PropertyKind::Values(values) => values.iter().collect(),
-                        PropertyKind::Typed(t) | PropertyKind::Component { object: t, .. } => {
-                            vec![t]
-                        }
+                        PropertyKind::Typed(t)
+                        | PropertyKind::Component { object: t, .. }
+                        | PropertyKind::List { element: t, .. } => vec![t],
                         PropertyKind::Action(argument) => argument.iter().collect(),
                         PropertyKind::Event => Vec::new(),
                     };
@@ -110,6 +110,11 @@ fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
                 names.push((&e.name, vec![&e.span]));
                 names.extend(e.values.iter().map(|v| (v, vec![&e.span])));
                 (&e.span, e.description.as_ref())
+            }
+            Definition::Union(u) => {
+                names.push((&u.name, vec![&u.span]));
+                names.extend(u.alternatives.iter().map(|a| (a, vec![&u.span])));
+                (&u.span, u.description.as_ref())
             }
         };
         let bad = || Err(format!("this definition does not match its source: {d:?}"));
@@ -172,7 +177,23 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
         let mut terms: Vec<&Text> = vec![&r.id, &r.system];
         terms.extend(&r.components);
         let states = r.configured.iter().chain(&r.states);
-        terms.extend(states.flat_map(|s| [&s.subject, &s.value]));
+        terms.extend(states.clone().flat_map(|s| [&s.subject, &s.value]));
+        // Each reach's scope names its list, if any, and what it starts
+        // from; the relation and quantifier words are checked below.
+        let reaches = states.map(|s| &s.reach).chain([&r.reach]);
+        let mut reached = Vec::new();
+        for reach in reaches.clone() {
+            if let Some(scope) = &reach.scope {
+                terms.push(&scope.of);
+                if let Relation::List(list) = &scope.relation {
+                    terms.push(list);
+                }
+                reached.push((&scope.span, scope.relation.word().to_string(), true));
+            }
+            if let Some((quantifier, span)) = &reach.quantifier {
+                reached.push((span, quantifier.word().to_string(), true));
+            }
+        }
         if let Some(trigger) = &r.trigger {
             let event = trigger.event();
             terms.extend(event.owner.iter().chain([&event.name]));
@@ -196,7 +217,7 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             words.push((span, quantifier.word().to_string(), true));
         }
         let texts = terms.iter().map(|t| (&t.span, t.text.clone(), true));
-        let texts = texts.chain(words);
+        let texts = texts.chain(words).chain(reached);
         // Attribute values sit above the requirement, in quotes.
         let attributes = r.note.iter().chain(&r.description);
         let quoted = attributes.map(|a| (&a.span, format!("\"{}\"", a.text), false));
@@ -242,8 +263,8 @@ fn recovery_reaches_the_sentinel(
 mod tests {
     use super::*;
     use entail_dsl::{
-        EventName, Import, Quantifier, Refinement, Related, Requirement, StateCondition, Trigger,
-        Value,
+        EventName, Import, Quantifier, Reach, Refinement, Related, Requirement, Scope,
+        StateCondition, Trigger, Value,
     };
 
     fn diagnostic(span: Span) -> Diagnostic {
@@ -290,10 +311,19 @@ mod tests {
             components: vec![term("F")],
             configured: vec![StateCondition {
                 subject: term("C"),
+                reach: Reach::default(),
                 value: term("Y"),
             }],
             states: vec![StateCondition {
                 subject: term("S"),
+                reach: Reach {
+                    quantifier: Some((Quantifier::Each, term("each").span)),
+                    scope: Some(Scope {
+                        relation: Relation::List(term("kids")),
+                        span: term("kids").span,
+                        of: term("P"),
+                    }),
+                },
                 value: term("X"),
             }],
             trigger: Some(Trigger::When(EventName {
@@ -301,6 +331,7 @@ mod tests {
                 name: term("E"),
             })),
             system: term("H"),
+            reach: Reach::default(),
             negated: false,
             response: Response::Action {
                 action: term("log"),
@@ -316,7 +347,7 @@ mod tests {
     }
 
     const SRC: &str = "#[note = \"on\", description = \"d\"]\n\
-                       requirement A-1 { where F and C is Y while S is X when O.E the H shall log some R }";
+                       requirement A-1 { where F and C is Y while each kids S of the P is X when O.E the H shall log some R }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -467,7 +498,7 @@ mod tests {
         // A part outside the span that must hold it.
         let object = |d: &mut Vec<Definition>| match &mut d[0] {
             Definition::Object(o) => o.clone(),
-            Definition::Enum(_) => panic!(),
+            Definition::Enum(_) | Definition::Union(_) => panic!(),
         };
         let mut d = definitions();
         let mut o = object(&mut d);
@@ -567,6 +598,22 @@ mod tests {
         let mut r = requirement();
         shift(&mut r.system);
         assert!(!matches(r), "system span");
+        // A scope's terms and a reach's words are checked too.
+        let scope = |r: &mut Requirement| r.states[0].reach.scope.clone().unwrap();
+        let mut r = requirement();
+        let mut s = scope(&mut r);
+        shift(&mut s.of);
+        r.states[0].reach.scope = Some(s);
+        assert!(!matches(r), "scope start span");
+        let mut r = requirement();
+        let mut s = scope(&mut r);
+        s.span = s.span.start + 1..s.span.end + 1;
+        r.states[0].reach.scope = Some(s);
+        assert!(!matches(r), "relation span");
+        let mut r = requirement();
+        let span = r.states[0].reach.quantifier.clone().unwrap().1;
+        r.states[0].reach.quantifier = Some((Quantifier::One, span));
+        assert!(!matches(r), "reach quantifier word");
         let action = |r: &mut Requirement| match &mut r.response {
             Response::Action { action, object } => (action.clone(), object.clone()),
             Response::State(_) => panic!(),

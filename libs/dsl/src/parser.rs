@@ -7,12 +7,14 @@ use alloc::vec::Vec;
 
 use chumsky::error::RichPattern;
 use chumsky::input::{Input, ValueInput};
+use chumsky::label::LabelError;
 use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
     Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Quantifier,
-    Refinement, Related, Requirement, Response, Span, Spec, StateCondition, Text, Trigger, Value,
+    Reach, Refinement, Related, Relation, Requirement, Response, Scope, Span, Spec, StateCondition,
+    Text, Trigger, Union, Value,
 };
 use crate::lexer::{Keyword, Token};
 
@@ -150,6 +152,7 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                 match &mut definition {
                     Definition::Object(object) => object.description = description,
                     Definition::Enum(e) => e.description = description,
+                    Definition::Union(union) => union.description = description,
                 }
                 spec.definitions.push(definition);
             }
@@ -281,6 +284,7 @@ struct Draft {
     id: Text,
     conditions: Vec<Condition>,
     system: Text,
+    reach: Reach,
     /// The span of `not` after `shall`.
     not: Option<Span>,
     response: Response,
@@ -478,6 +482,7 @@ fn requirement(
         states,
         trigger,
         system: draft.system,
+        reach: draft.reach,
         negated: draft.not.is_some(),
         response: draft.response,
         note,
@@ -520,28 +525,28 @@ fn keyword<'src>(keyword: Keyword) -> Token<'src> {
 
 /// Tokens that start an item, where recovery stops: the item keywords and
 /// the `#` of an attribute.
-fn item_starts<'src>() -> [Token<'src>; 7] {
-    let [a, b, c, d, e, f] = Keyword::ITEM_STARTS.map(Token::Keyword);
-    [Token::Hash, a, b, c, d, e, f]
+fn item_starts<'src>() -> [Token<'src>; 8] {
+    let [a, b, c, d, e, f, g] = Keyword::ITEM_STARTS.map(Token::Keyword);
+    [Token::Hash, a, b, c, d, e, f, g]
 }
 
 /// The tokens that start an item, plus `}`.
-fn item_starts_or_rbrace<'src>() -> [Token<'src>; 8] {
-    let [a, b, c, d, e, f, g] = item_starts();
-    [Token::RBrace, a, b, c, d, e, f, g]
+fn item_starts_or_rbrace<'src>() -> [Token<'src>; 9] {
+    let [a, b, c, d, e, f, g, h] = item_starts();
+    [Token::RBrace, a, b, c, d, e, f, g, h]
 }
 
 /// The keywords that start an item, plus `}`: where a broken block's
 /// recovery stops, since `#` starts a property's attribute inside it.
-fn keyword_starts_or_rbrace<'src>() -> [Token<'src>; 7] {
-    let [a, b, c, d, e, f] = Keyword::ITEM_STARTS.map(Token::Keyword);
-    [Token::RBrace, a, b, c, d, e, f]
+fn keyword_starts_or_rbrace<'src>() -> [Token<'src>; 8] {
+    let [a, b, c, d, e, f, g] = Keyword::ITEM_STARTS.map(Token::Keyword);
+    [Token::RBrace, a, b, c, d, e, f, g]
 }
 
 /// Where a broken attribute's recovery stops: its `]`, a `}`, or an item.
-fn attribute_stops<'src>() -> [Token<'src>; 9] {
-    let [a, b, c, d, e, f, g, h] = item_starts_or_rbrace();
-    [Token::RBracket, a, b, c, d, e, f, g, h]
+fn attribute_stops<'src>() -> [Token<'src>; 10] {
+    let [a, b, c, d, e, f, g, h, i] = item_starts_or_rbrace();
+    [Token::RBracket, a, b, c, d, e, f, g, h, i]
 }
 
 fn spec_parser<'tok, 'src: 'tok, I>()
@@ -620,15 +625,96 @@ where
         span: SimpleSpan::into_range(e.span()),
     });
 
-    // `[the] Subject is Value`, with a slot for a timing such as `for d`
-    // after it, so that `untimed` can report it.
-    let state = just(keyword(Keyword::The))
+    // `each`, `some`, or `one` before a reference, with its span.
+    let quantifier = select! {
+        Token::Keyword(Keyword::Some) => Quantifier::Some,
+        Token::Keyword(Keyword::Each) => Quantifier::Each,
+        Token::Keyword(Keyword::One) => Quantifier::One,
+    }
+    .map_with(|quantifier, e| (quantifier, SimpleSpan::into_range(e.span())));
+    // `the`, which reaches no further than the name after it, or a
+    // quantifier.
+    let article =
+        choice((just(keyword(Keyword::The)).to(None), quantifier.map(Some))).labelled(UNLISTED);
+    let relation = select! {
+        Token::Keyword(Keyword::Child) => Relation::Child,
+        Token::Keyword(Keyword::Descendant) => Relation::Descendant,
+        Token::Keyword(Keyword::Parent) => Relation::Parent,
+        Token::Keyword(Keyword::Ancestor) => Relation::Ancestor,
+    }
+    .map_with(|relation, e| (relation, SimpleSpan::into_range(e.span())))
+    .labelled(UNLISTED);
+    let of = just(keyword(Keyword::Of))
+        .ignore_then(just(keyword(Keyword::The)).or_not())
+        .ignore_then(name.labelled(OBJECT_NAME));
+    // What a reference names after its lead: `Name`, or a scope such as
+    // `child Name of the Owner` or `archived Name of the Owner`, which
+    // names a list instead of the relation.
+    // `next` is the keyword that follows the reference, which two names
+    // without `of`, such as a name with a space in it, are told to expect
+    // at the second name, as if the list branch were not there.
+    let reached = |label, next: Keyword| {
+        let second = select! { Token::Name(name) => name }.map_with(|name: &str, e| {
+            let span: SimpleSpan = e.span();
+            (name, span)
+        });
+        choice((
+            relation
+                .then(name.labelled(label))
+                .then(of)
+                .map(|(((relation, span), target), of)| {
+                    let scope = Scope { relation, span, of };
+                    (target, Some(scope))
+                }),
+            name.then(second).then(of.or_not()).validate(
+                move |((first, (word, at)), of), _, emitter| {
+                    let Some(of) = of else {
+                        let expected = [RichPattern::Token(keyword(next).into())];
+                        let found = Some(Token::Name(word).into());
+                        emitter.emit(<Rich<'tok, Token<'src>> as LabelError<
+                            'tok,
+                            I,
+                            RichPattern<'tok, Token<'src>>,
+                        >>::expected_found(
+                            expected, found, at
+                        ));
+                        return (first, None);
+                    };
+                    let span = first.span.clone();
+                    let target = Text {
+                        text: word.to_string(),
+                        span: at.into_range(),
+                    };
+                    let relation = Relation::List(first);
+                    (target, Some(Scope { relation, span, of }))
+                },
+            ),
+            name.labelled(label).map(|target| (target, None)),
+        ))
+    };
+    // `[the] Subject is Value`, or a reach such as `some File is Dirty`,
+    // with a slot for a timing such as `for d` after it, so that `untimed`
+    // can report it.
+    let state = article
         .or_not()
-        .ignore_then(name.labelled(OBJECT_NAME))
+        .then(reached(OBJECT_NAME, Keyword::Is))
         .then_ignore(just(keyword(Keyword::Is)))
         .then(name.labelled(VALUE_NAME))
         .then(time.labelled(UNLISTED).or_not())
-        .map(|((subject, value), time)| (StateCondition { subject, value }, time));
+        .map(|(((quantifier, (subject, scope)), value), time)| {
+            let reach = Reach {
+                quantifier: quantifier.flatten(),
+                scope,
+            };
+            (
+                StateCondition {
+                    subject,
+                    reach,
+                    value,
+                },
+                time,
+            )
+        });
     let and = just(keyword(Keyword::And));
     // `event`, or `Owner.event` for another object's.
     let event_name = name
@@ -670,7 +756,11 @@ where
                 for (subject, value) in items {
                     match value {
                         None => components.push(subject),
-                        Some(value) => configured.push(StateCondition { subject, value }),
+                        Some(value) => configured.push(StateCondition {
+                            subject,
+                            reach: Reach::default(),
+                            value,
+                        }),
                     }
                 }
                 Condition {
@@ -699,13 +789,6 @@ where
             }),
     ))
     .labelled(CONDITION);
-    // A response's value, with `some`, `each`, or `one` before it.
-    let quantifier = select! {
-        Token::Keyword(Keyword::Some) => Quantifier::Some,
-        Token::Keyword(Keyword::Each) => Quantifier::Each,
-        Token::Keyword(Keyword::One) => Quantifier::One,
-    }
-    .map_with(|quantifier, e| (quantifier, SimpleSpan::into_range(e.span())));
     let value = |label| {
         quantifier
             .labelled(UNLISTED)
@@ -717,7 +800,10 @@ where
     // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
     // after `shall`, the form most requirements take.
     let response = just(keyword(Keyword::The))
-        .ignore_then(name.labelled(SUBJECT_NAME))
+        .to(None)
+        .or(quantifier.labelled(UNLISTED).map(Some))
+        .then(reached(SUBJECT_NAME, Keyword::Shall))
+        .map(|(quantifier, (system, scope))| (system, Reach { quantifier, scope }))
         .then_ignore(just(keyword(Keyword::Shall)))
         .then(at(Keyword::Not).labelled(UNLISTED).or_not())
         .then(choice((
@@ -767,7 +853,7 @@ where
     .then(name.labelled(REQUIREMENT_ID))
     .then(body)
     .map_with(|((invariant, id), body), e| {
-        let Some((lead, (((((system, not), response), time), stray), last))) = body else {
+        let Some((lead, ((((((system, reach), not), response), time), stray), last))) = body else {
             return Some(Item::Broken(if invariant {
                 "invariant"
             } else {
@@ -788,6 +874,7 @@ where
             id,
             conditions,
             system,
+            reach,
             not,
             response,
             times,
@@ -802,29 +889,29 @@ where
         .or(just(Token::Comma).map_with(|_, e| Some(SimpleSpan::into_range(e.span()))))
         .labelled("`|`");
     // `A | B | …`, with a diagnostic for each `,` written instead of `|`.
-    let values = name
-        .labelled(VALUE_NAME)
-        .then(
-            separator
-                .then(name.labelled(VALUE_NAME))
-                .repeated()
-                .collect::<Vec<_>>(),
-        )
-        .map(|(first, rest)| {
-            let mut values = Vec::from([first]);
-            let mut problems = Vec::new();
-            for (comma, value) in rest {
-                if let Some(span) = comma {
-                    problems.push(problem(
-                        span,
-                        "values are separated by `|`".to_string(),
-                        "write `|`".to_string(),
-                    ));
+    let separated = |label, message: &'static str| {
+        name.labelled(label)
+            .then(
+                separator
+                    .clone()
+                    .then(name.labelled(label))
+                    .repeated()
+                    .collect::<Vec<_>>(),
+            )
+            .map(move |(first, rest)| {
+                let mut values = Vec::from([first]);
+                let mut problems = Vec::new();
+                for (comma, value) in rest {
+                    if let Some(span) = comma {
+                        problems.push(problem(span, message.to_string(), "write `|`".to_string()));
+                    }
+                    values.push(value);
                 }
-                values.push(value);
-            }
-            (values, problems)
-        });
+                (values, problems)
+            })
+    };
+    let values = separated(VALUE_NAME, "values are separated by `|`");
+    let alternatives = separated(OBJECT_NAME, "alternatives are separated by `|`");
     let span_of = |token| just(token).map_with(|_, e| SimpleSpan::into_range(e.span()));
 
     // `#[key = "text", …]`.
@@ -844,6 +931,12 @@ where
             span: SimpleSpan::into_range(e.span()),
         });
 
+    // `[]` after a type, which makes the property a list.
+    let list = just(Token::LBracket)
+        .then(just(Token::RBracket))
+        .labelled(UNLISTED)
+        .or_not()
+        .map(|brackets| brackets.is_some());
     // A property's name, then what follows it, which says what it is:
     // `(Enum?)` for an action, `?: Type` or `: Type` for a state group, and
     // `= A | B` for a state group with its own values.
@@ -860,7 +953,8 @@ where
             .or_not()
             .then_ignore(just(Token::Colon))
             .then(name.labelled(TYPE_NAME))
-            .map(|(optional, enumeration)| {
+            .then(list)
+            .map(|((optional, element), list)| {
                 let problems = optional
                     .map(|span| {
                         problem(
@@ -871,7 +965,15 @@ where
                     })
                     .into_iter()
                     .collect();
-                (PropertyKind::Typed(enumeration), problems)
+                let kind = if list {
+                    PropertyKind::List {
+                        element,
+                        owning: false,
+                    }
+                } else {
+                    PropertyKind::Typed(element)
+                };
+                (kind, problems)
             }),
         just(Token::Equals)
             .ignore_then(values.clone())
@@ -899,15 +1001,31 @@ where
         });
     let component = just(keyword(Keyword::Has))
         .ignore_then(name.labelled(PROPERTY_NAME))
-        .then(just(Token::Question).or_not())
+        .then(span_of(Token::Question).or_not())
         .then_ignore(just(Token::Colon))
-        .then(name.labelled(OBJECT_NAME))
-        .map(|((name, optional), object)| {
-            let optional = optional.is_some();
-            (
-                name,
-                (PropertyKind::Component { object, optional }, Vec::new()),
-            )
+        .then(name.labelled(TYPE_NAME))
+        .then(list)
+        .map(|(((name, optional), object), list)| {
+            if !list {
+                let optional = optional.is_some();
+                let kind = PropertyKind::Component { object, optional };
+                return (name, (kind, Vec::new()));
+            }
+            let problems = optional
+                .map(|span| {
+                    problem(
+                        span,
+                        "a list may be empty, so it is never optional".to_string(),
+                        "remove `?`".to_string(),
+                    )
+                })
+                .into_iter()
+                .collect();
+            let kind = PropertyKind::List {
+                element: object,
+                owning: true,
+            };
+            (name, (kind, problems))
         });
     // `input` before a property parses only for its diagnostic, and
     // `const` marks a state group a product decides.
@@ -1086,6 +1204,23 @@ where
             })
         });
 
+    // `union Name = A | B`, a choice between objects.
+    let union = just(keyword(Keyword::Union))
+        .ignore_then(name.labelled(TYPE_NAME))
+        .then_ignore(just(Token::Equals))
+        .then(alternatives)
+        .map_with(|(name, (alternatives, problems)), e| {
+            Some(Item::Definition(
+                Definition::Union(Union {
+                    name,
+                    alternatives,
+                    description: None,
+                    span: SimpleSpan::into_range(e.span()),
+                }),
+                problems,
+            ))
+        });
+
     let subject = just(keyword(Keyword::Subject))
         .ignore_then(name.labelled(SUBJECT_NAME))
         .map(|name| Some(Item::Subject(name)));
@@ -1101,24 +1236,32 @@ where
                 .to(None),
         ));
 
-    choice((import, attribute, requirement, object, enumeration, subject))
-        // Anything else skips ahead to the next item.
-        .recover_with(via_parser(
-            any()
-                .then(none_of(item_starts()).repeated())
-                .map(|(first, ())| match first {
-                    Token::Keyword(Keyword::Requirement) => Some(Item::Broken("requirement")),
-                    Token::Keyword(Keyword::Invariant) => Some(Item::Broken("invariant")),
-                    Token::Keyword(Keyword::Object | Keyword::Enum) => {
-                        Some(Item::Broken("definition"))
-                    }
-                    Token::Keyword(Keyword::Subject) => Some(Item::Broken("subject")),
-                    _ => Some(Item::Junk),
-                }),
-        ))
-        .repeated()
-        .collect::<Vec<_>>()
-        .map(|items| items.into_iter().flatten().collect())
+    choice((
+        import,
+        attribute,
+        requirement,
+        object,
+        enumeration,
+        union,
+        subject,
+    ))
+    // Anything else skips ahead to the next item.
+    .recover_with(via_parser(
+        any()
+            .then(none_of(item_starts()).repeated())
+            .map(|(first, ())| match first {
+                Token::Keyword(Keyword::Requirement) => Some(Item::Broken("requirement")),
+                Token::Keyword(Keyword::Invariant) => Some(Item::Broken("invariant")),
+                Token::Keyword(Keyword::Object | Keyword::Enum | Keyword::Union) => {
+                    Some(Item::Broken("definition"))
+                }
+                Token::Keyword(Keyword::Subject) => Some(Item::Broken("subject")),
+                _ => Some(Item::Junk),
+            }),
+    ))
+    .repeated()
+    .collect::<Vec<_>>()
+    .map(|items| items.into_iter().flatten().collect())
 }
 
 /// `, Name` after the one name a slot allows, such as a second argument.
@@ -1966,7 +2109,7 @@ mod tests {
             (
                 "requirement A { while is is X the T shall x }",
                 "is",
-                "expected `the` or object name",
+                "expected object name",
             ),
             (
                 "requirement A { while T is not the T shall x }",
@@ -2134,8 +2277,12 @@ object Thermostat {
   on reading()
   has display?: Display
   has panel: Panel
+  has items: Item[]
+  allowed: User[]
 }
 object Display {}
+#[description = "a file or a folder"]
+union Item = Folder | File
 "#;
 
     fn names(spec: &Spec) -> Vec<(&'static str, &str)> {
@@ -2164,6 +2311,9 @@ object Display {}
                         format!("({})", argument.as_ref().map_or("", |a| a.text.as_str()))
                     }
                     PropertyKind::Event => "on".to_string(),
+                    PropertyKind::List { element, owning } => {
+                        format!("{}: {}[]", if *owning { "has" } else { "" }, element.text)
+                    }
                 };
                 let kind = if p.constant {
                     format!("const {kind}")
@@ -2192,7 +2342,8 @@ object Display {}
             [
                 ("enum", "Message"),
                 ("object", "Thermostat"),
-                ("object", "Display")
+                ("object", "Display"),
+                ("union", "Item"),
             ]
         );
         assert_eq!(modules(&spec), ["devices"]);
@@ -2209,6 +2360,37 @@ object Display {}
                 ("reading", "on".to_string()),
                 ("display", "has?: Display".to_string()),
                 ("panel", "has: Panel".to_string()),
+                ("items", "has: Item[]".to_string()),
+                ("allowed", ": User[]".to_string()),
+            ]
+        );
+        let Definition::Union(item) = &spec.definitions[3] else {
+            panic!();
+        };
+        let alternatives: Vec<&str> = item.alternatives.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(alternatives, ["Folder", "File"]);
+        assert_eq!(
+            item.description.as_ref().unwrap().text,
+            "a file or a folder"
+        );
+        assert_eq!(&src[item.span.clone()], "union Item = Folder | File");
+        // A list is never optional, and alternatives take `|`, as values do.
+        let other = "object D {\n  has items?: F[]\n}\nunion U = A, B";
+        let (parsed, found) = parse(other);
+        assert_eq!(parsed.definitions.len(), 2);
+        let shown: Vec<(&str, &str, &str)> = found
+            .iter()
+            .map(|d| (d.message.as_str(), &other[d.span.clone()], d.label.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "a list may be empty, so it is never optional",
+                    "?",
+                    "remove `?`"
+                ),
+                ("alternatives are separated by `|`", ",", "write `|`"),
             ]
         );
         let at = |span: &Span| &src[span.clone()];
@@ -2273,6 +2455,97 @@ object Display {}
         assert_eq!(diagnostics[0].label, "move this above the first definition");
         let (_, diagnostics) = parse("enum M. = A");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    /// A reference as written, with its reach, such as `each child Item
+    /// of Folder`, and the spans of its quantifier and relation.
+    fn reached(src: &str, name: &Text, reach: &Reach) -> (String, Vec<String>) {
+        let mut words = Vec::new();
+        let mut spans = Vec::new();
+        if let Some((quantifier, span)) = &reach.quantifier {
+            words.push(quantifier.word().to_string());
+            spans.push(src[span.clone()].to_string());
+        }
+        if let Some(scope) = &reach.scope {
+            words.push(scope.relation.word().to_string());
+            spans.push(src[scope.span.clone()].to_string());
+        }
+        words.push(name.text.clone());
+        if let Some(scope) = &reach.scope {
+            words.push(format!("of {}", scope.of.text));
+            spans.push(src[scope.of.span.clone()].to_string());
+        }
+        (words.join(" "), spans)
+    }
+
+    #[test]
+    fn a_reference_may_reach_instances_by_quantifier_and_scope() {
+        let src = "requirement A { while each ancestor Folder of the Folder is Writable \
+                   when unlock the Folder shall be Writable }\n\
+                   invariant B { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }\n\
+                   requirement C { while some Car is Idle and the parent Folder of File is Open \
+                   when save one archived File of Drive shall backup }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(diagnostics, []);
+        let shown: Vec<Vec<(String, Vec<String>)>> = spec
+            .requirements
+            .iter()
+            .map(|r| {
+                let states = r.states.iter().map(|c| reached(src, &c.subject, &c.reach));
+                states.chain([reached(src, &r.system, &r.reach)]).collect()
+            })
+            .collect();
+        let line = |text: &str, spans: &[&str]| -> (String, Vec<String>) {
+            (
+                text.to_string(),
+                spans.iter().map(|s| s.to_string()).collect(),
+            )
+        };
+        assert_eq!(
+            shown,
+            [
+                Vec::from([
+                    line(
+                        "each ancestor Folder of Folder",
+                        &["each", "ancestor", "Folder"]
+                    ),
+                    line("Folder", &[]),
+                ]),
+                Vec::from([
+                    line("Folder", &[]),
+                    line("each child Item of Folder", &["each", "child", "Folder"]),
+                ]),
+                Vec::from([
+                    line("some Car", &["some"]),
+                    line("parent Folder of File", &["parent", "File"]),
+                    line("one archived File of Drive", &["one", "archived", "Drive"]),
+                ]),
+            ]
+        );
+        // Two names with no `of` are a typo in one name, reported at the
+        // second, as if no list could be named there. The requirement is
+        // kept, read without the second name, as a timing's is.
+        for (src, label) in [
+            (
+                "requirement A { while T Foo is X the T shall x }",
+                "expected `is`",
+            ),
+            ("requirement A { the T Foo shall x }", "expected `shall`"),
+        ] {
+            let (spec, found) = parse(src);
+            assert_eq!(spec.requirements[0].system.text, "T", "{src}");
+            assert_eq!(flagged(src, &found), ["Foo"], "{src}");
+            assert_eq!(found[0].message, "unexpected `Foo`", "{src}");
+            assert_eq!(found[0].label, label, "{src}");
+        }
+        // A response still starts with `the` or a quantifier, and a scope
+        // with `of`.
+        for (src, at) in [
+            ("requirement A { when e Folder shall x }", "Folder"),
+            ("requirement A { when e each child Item shall x }", "shall"),
+        ] {
+            assert_eq!(flagged(src, &broken(src)), [at], "{src}");
+        }
     }
 
     #[test]

@@ -183,12 +183,13 @@ pub(crate) enum Keyword {
 impl Keyword {
     /// Keywords that start a top-level item, where recovery stops. None
     /// appears inside an item.
-    pub(crate) const ITEM_STARTS: [Keyword; 6] = [
+    pub(crate) const ITEM_STARTS: [Keyword; 7] = [
         Keyword::Requirement,
         Keyword::Invariant,
         Keyword::Import,
         Keyword::Object,
         Keyword::Enum,
+        Keyword::Union,
         Keyword::Subject,
     ];
 

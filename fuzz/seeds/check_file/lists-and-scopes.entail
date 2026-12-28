@@ -1,0 +1,25 @@
+enum Access = Writable | ReadOnly
+union Item = Folder | File
+object Drive {
+  has items: Item[]
+  has archived: File[]
+  allowed: File[]
+}
+object Folder {
+  access: Access
+  has items: Item[]
+  warn()
+  on lock()
+}
+object File {
+  access: Access
+  changes = Clean | Dirty
+  on edit()
+}
+subject Item
+object File
+invariant FS-010 { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }
+requirement FS-011 { when lock each descendant Item of the Folder shall be ReadOnly }
+requirement FS-012 { while each ancestor Folder of the Folder is Writable when lock the Folder shall warn }
+requirement FS-013 { while the parent Folder of the File is ReadOnly when File.edit the File shall be Clean }
+requirement FS-014 { while some archived File of Drive is Dirty when lock some child Item of the Folder shall be ReadOnly }

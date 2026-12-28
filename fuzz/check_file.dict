@@ -94,3 +94,8 @@
 "shall a each"
 "const s = X | Y"
 "where A is X"
+"union U = A | B"
+"has l: U[]"
+"each child A of the B"
+"some descendant A of B"
+"the parent A of the B"

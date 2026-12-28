@@ -33,8 +33,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Definition, Diagnostic, Enum, Object, Property, PropertyKind, Quantifier, Refinement, Related,
-    Requirement, Response, Text, Value,
+    Definition, Diagnostic, Enum, Object, Property, PropertyKind, Quantifier, Reach, Refinement,
+    Related, Relation, Requirement, Response, Text, Union, Value,
 };
 
 use crate::Link;
@@ -114,6 +114,12 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
                     ontology.enum_index.insert(&name.text, ontology.enums.len());
                     ontology.enums.push((source, e));
                 }
+                Definition::Union(union) => {
+                    ontology
+                        .union_index
+                        .insert(&name.text, ontology.unions.len());
+                    ontology.unions.push((source, union));
+                }
             }
         }
     }
@@ -157,13 +163,19 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
         links: Vec::new(),
     };
     ontology.refine(&mut names);
-    ontology.typed = vec![BTreeSet::new(); ontology.objects.len()];
-    ontology.owner = vec![None; ontology.objects.len()];
-    for object in 0..ontology.objects.len() {
+    ontology.alternatives(&mut names);
+    let n = ontology.objects.len();
+    ontology.typed = vec![BTreeSet::new(); n];
+    ontology.owner = vec![None; n];
+    ontology.lists = vec![Vec::new(); n];
+    ontology.held = vec![None; n];
+    for object in 0..n {
         ontology.properties(object, &mut names);
     }
+    ontology.kind_rules(&mut names);
     names.found.extend(ontology.cycles());
     ontology.walk();
+    ontology.hold();
     for (source, file) in files.iter().enumerate() {
         names.file(source, file, &ontology);
     }
@@ -232,7 +244,15 @@ fn what(property: &Property) -> &'static str {
         PropertyKind::Component { .. } => "a component",
         PropertyKind::Action(_) => "an action",
         PropertyKind::Event => "an event",
+        PropertyKind::List { .. } => "a list",
     }
+}
+
+/// What a type names: an object or a union of objects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Object(usize),
+    Union(usize),
 }
 
 /// The project's objects and enums, first definitions only, and what their
@@ -247,6 +267,22 @@ struct Ontology<'a> {
     enums: Vec<(usize, &'a Enum)>,
     /// Each enum's index in `enums`, by name.
     enum_index: BTreeMap<&'a str, usize>,
+    /// Each union, with its source.
+    unions: Vec<(usize, &'a Union)>,
+    /// Each union's index in `unions`, by name.
+    union_index: BTreeMap<&'a str, usize>,
+    /// Each union's objects, each once, by index, in source order.
+    members: Vec<Vec<usize>>,
+    /// Each union and object it lists.
+    member: BTreeSet<(usize, usize)>,
+    /// Each object's lists: the property, what its type names, and
+    /// whether it owns its instances.
+    lists: Vec<Vec<(&'a Property, Target, bool)>>,
+    /// For each kind, an object that an owning list holds, the type at
+    /// the first such list, with its source.
+    held: Vec<Option<(usize, &'a Text)>>,
+    /// Each object's index, so one object can be a slice like a union's.
+    ids: Vec<usize>,
     /// The first value of each name in each enum, by the enum's index,
     /// with its source: the enum's own values and the kinds its
     /// refinements add below them.
@@ -351,11 +387,270 @@ impl<'a> Ontology<'a> {
                     let label = "an action takes a value of an enum";
                     names.enumeration(source, reference, label, self)
                 }
+                PropertyKind::List {
+                    element: reference,
+                    owning,
+                } => {
+                    let label = "a list holds an object, or a union of objects";
+                    let target = names.target(source, reference, label, self);
+                    if !owning {
+                        let message = format!(
+                            "`{}` is a reference list, which entail does not check yet",
+                            name.text
+                        );
+                        let label = format!(
+                            "write `has {}: {}[]` if this object owns what it holds",
+                            name.text, reference.text
+                        );
+                        names
+                            .found
+                            .push((source, at(name, message, &label, Vec::new())));
+                    }
+                    if let Some(target) = target {
+                        self.lists[object].push((property, target, *owning));
+                        if *owning {
+                            for held in self.objects_of(target).to_vec() {
+                                self.held[held].get_or_insert((source, reference));
+                            }
+                        }
+                    }
+                    None
+                }
                 PropertyKind::Action(None) | PropertyKind::Event => None,
             };
             self.properties
                 .insert((object, &name.text), (property, resolved));
         }
+    }
+
+    /// Resolves each union's objects, flagging an alternative that is no
+    /// object and one listed twice.
+    fn alternatives(&mut self, names: &mut Names<'a>) {
+        for u in 0..self.unions.len() {
+            let (source, union) = self.unions[u];
+            let mut seen: BTreeMap<usize, &Text> = BTreeMap::new();
+            let mut members = Vec::new();
+            for alternative in &union.alternatives {
+                let label = "a union lists objects; write `enum` for a choice of values";
+                let Some(object) = names.object(source, alternative, label, self) else {
+                    continue;
+                };
+                if let Some(&first) = seen.get(&object) {
+                    let message = format!("`{}` is already in this union", alternative.text);
+                    let first_here = vec![related(source, first, "first listed here")];
+                    let found = at(alternative, message, "remove this", first_here);
+                    names.found.push((source, found));
+                    continue;
+                }
+                seen.insert(object, alternative);
+                members.push(object);
+                self.member.insert((u, object));
+            }
+            self.members.push(members);
+        }
+        self.ids = (0..self.objects.len()).collect();
+    }
+
+    /// The objects `target` names: the object, or the union's objects.
+    fn objects_of(&self, target: Target) -> &[usize] {
+        match target {
+            Target::Object(object) => &self.ids[object..=object],
+            Target::Union(union) => &self.members[union],
+        }
+    }
+
+    /// Whether `target` names a kind, which a list holds: a union names
+    /// one when its objects are kinds, which they all are or none is.
+    fn is_kind(&self, target: Target) -> bool {
+        self.objects_of(target)
+            .first()
+            .is_some_and(|&object| self.held[object].is_some())
+    }
+
+    /// Whether some instance of `a` is an instance of `b`.
+    fn meets(&self, a: Target, b: Target) -> bool {
+        match (a, b) {
+            (Target::Object(x), Target::Object(y)) => x == y,
+            (Target::Union(u), Target::Object(x)) | (Target::Object(x), Target::Union(u)) => {
+                self.member.contains(&(u, x))
+            }
+            (Target::Union(u), Target::Union(v)) => {
+                u == v
+                    || self.members[u]
+                        .iter()
+                        .any(|&x| self.member.contains(&(v, x)))
+            }
+        }
+    }
+
+    /// Whether every instance of `inner` is an instance of `outer`.
+    fn contains(&self, outer: Target, inner: Target) -> bool {
+        match (outer, inner) {
+            (Target::Union(u), Target::Object(x)) => self.member.contains(&(u, x)),
+            _ => outer == inner,
+        }
+    }
+
+    /// Whether an owning list of one of `from` holds an instance of `to`,
+    /// or, when `deep`, of an object such lists hold, at any depth. Each
+    /// object is walked once, so the walk is linear in the lists.
+    fn reaches(&self, from: &[usize], to: Target, deep: bool) -> bool {
+        let mut seen = vec![false; self.objects.len()];
+        let mut stack: Vec<usize> = from.to_vec();
+        while let Some(holder) = stack.pop() {
+            for &(_, element, owning) in &self.lists[holder] {
+                if !owning {
+                    continue;
+                }
+                for &kind in self.objects_of(element) {
+                    if self.meets(Target::Object(kind), to) {
+                        return true;
+                    }
+                    // Two tests, so that no change to one operator can
+                    // push an object twice and loop on a cycle of lists.
+                    if !deep {
+                        continue;
+                    }
+                    if seen[kind] {
+                        continue;
+                    }
+                    seen[kind] = true;
+                    stack.push(kind);
+                }
+            }
+        }
+        false
+    }
+
+    /// Flags what a kind cannot be or have: a component, a component of
+    /// its own, or a `const` group; and a union that lists kinds and
+    /// single objects together.
+    fn kind_rules(&self, names: &mut Names<'a>) {
+        for (object, &(source, definition)) in self.objects.iter().enumerate() {
+            if let (Some((owner, reference, _)), Some((held_source, held))) =
+                (self.owner[object], self.held[object])
+            {
+                let message = format!(
+                    "`{}` is held by a list, so it cannot also be a component",
+                    reference.text
+                );
+                let label = "an object is one thing or a kind with many instances, not both";
+                let held_here = vec![related(held_source, held, "held by a list here")];
+                let found = at(reference, message, label, held_here);
+                names.found.push((self.objects[owner].0, found));
+            }
+            if self.held[object].is_none() {
+                continue;
+            }
+            for property in &definition.properties {
+                // Only the first property of a name, which is checked.
+                let first = self.properties.get(&(object, property.name.text.as_str()));
+                if !first.is_some_and(|&(p, _)| core::ptr::eq(p, property)) {
+                    continue;
+                }
+                if let PropertyKind::Component {
+                    object: reference, ..
+                } = &property.kind
+                {
+                    let message =
+                        "this object is a kind, which a list holds, so it has no components"
+                            .to_string();
+                    let label = format!(
+                        "hold `{}` in a list instead, as in `has {}: {}[]`",
+                        reference.text, property.name.text, reference.text
+                    );
+                    names
+                        .found
+                        .push((source, at(reference, message, &label, Vec::new())));
+                } else if property.constant {
+                    let message =
+                        "this object is a kind, which a list holds, so it has no `const` group"
+                            .to_string();
+                    let label = "remove `const`; only a single object is product configuration";
+                    names
+                        .found
+                        .push((source, at(&property.name, message, label, Vec::new())));
+                }
+            }
+        }
+        for (u, &(source, union)) in self.unions.iter().enumerate() {
+            let members = &self.members[u];
+            let kinds = members.iter().filter(|&&o| self.held[o].is_some()).count();
+            if kinds != 0 && kinds != members.len() {
+                let message = format!(
+                    "`{}` lists kinds and single objects together",
+                    union.name.text
+                );
+                let label = "a union's objects are all held by lists, or none is";
+                names
+                    .found
+                    .push((source, at(&union.name, message, label, Vec::new())));
+            }
+        }
+    }
+
+    /// Sets the lowest optional component above each kind, from the lists
+    /// that hold it: the lowest one that every holder sits below, or none
+    /// when a holder is in every product, since a product without that
+    /// component still holds instances.
+    fn hold(&mut self) {
+        let n = self.objects.len();
+        // What each kind's holders agree on so far: nothing yet, or the
+        // optional component, if any, they all sit below.
+        let mut agreed: Vec<Option<Option<usize>>> = vec![None; n];
+        // A round carries what holders agree on one list further, so after
+        // `n` rounds it has crossed every chain of lists, and a cycle of
+        // lists adds nothing. Rounds allocate nothing.
+        for _ in 0..=n {
+            let mut changed = false;
+            for holder in 0..n {
+                let above = if self.held[holder].is_some() {
+                    agreed[holder]
+                } else {
+                    Some(self.optional[holder])
+                };
+                let Some(above) = above else {
+                    continue;
+                };
+                for &(_, target, owning) in &self.lists[holder] {
+                    if !owning {
+                        continue;
+                    }
+                    for &kind in self.objects_of(target) {
+                        let next = match agreed[kind] {
+                            None => above,
+                            Some(seen) => self.meet(seen, above),
+                        };
+                        changed |= agreed[kind] != Some(next);
+                        agreed[kind] = Some(next);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (kind, agreed) in agreed.into_iter().enumerate() {
+            if self.held[kind].is_some() {
+                self.optional[kind] = agreed.flatten();
+            }
+        }
+    }
+
+    /// The lowest optional component that `a` and `b`, each one or none,
+    /// both sit at or below: none when either is none.
+    fn meet(&self, a: Option<usize>, b: Option<usize>) -> Option<usize> {
+        let (mut at, b) = (a?, b?);
+        // Each step climbs to a lower optional component's owner's, so a
+        // chain ends within `n` steps.
+        for _ in 0..self.objects.len() {
+            if self.within(b, at) {
+                return Some(at);
+            }
+            let (owner, _, _) = self.owner[at]?;
+            at = self.optional[owner]?;
+        }
+        None
     }
 
     /// Flags a state group of `object` typed by `e`, at `reference`, that
@@ -763,9 +1058,10 @@ struct Names<'a> {
 /// objects it names.
 struct Context<'a> {
     file: usize,
-    /// The `subject` line, with the object it names if it names one, or
-    /// `None` when the file has no subject line.
-    line: Option<(Option<usize>, &'a Text)>,
+    /// The `subject` line, with the objects it names: one, a union's, or
+    /// none when it names neither; or `None` when the file has no subject
+    /// line.
+    line: Option<(&'a [usize], &'a Text)>,
     /// The objects the file names, its subject among them.
     named: BTreeSet<usize>,
 }
@@ -837,16 +1133,21 @@ impl<'a> Names<'a> {
         &mut self,
         file: usize,
         reference: &Text,
-        kind: &str,
+        kinds: &[&str],
         label: &str,
     ) -> Option<Placed<'a>> {
         let name = &reference.text;
+        let kind = kinds
+            .iter()
+            .map(|kind| with_article(kind))
+            .collect::<Vec<_>>()
+            .join(" or ");
         let Some(&(source, definition)) = self.defined.get(name.as_str()) else {
             // Names only the kind, never the value's owner, so many such
             // references keep memory linear.
             if let Some(&(source, value)) = self.value_names.get(name.as_str()) {
                 self.link(file, reference, source, value);
-                let message = format!("`{name}` is a value, not {}", with_article(kind));
+                let message = format!("`{name}` is a value, not {kind}");
                 let defined_here = vec![related(source, value, "defined here")];
                 self.found
                     .push((file, at(reference, message, label, defined_here)));
@@ -858,11 +1159,10 @@ impl<'a> Names<'a> {
             return None;
         };
         self.link(file, reference, source, definition.name());
-        if definition.kind() != kind {
+        if !kinds.contains(&definition.kind()) {
             let message = format!(
-                "`{name}` is {}, not {}",
-                with_article(definition.kind()),
-                with_article(kind)
+                "`{name}` is {}, not {kind}",
+                with_article(definition.kind())
             );
             let defined_here = vec![related(source, definition.name(), "defined here")];
             self.found
@@ -881,11 +1181,27 @@ impl<'a> Names<'a> {
         label: &str,
         ontology: &Ontology,
     ) -> Option<usize> {
-        let (_, definition) = self.resolve(file, reference, "object", label)?;
+        let (_, definition) = self.resolve(file, reference, &["object"], label)?;
         ontology
             .object_index
             .get(definition.name().text.as_str())
             .copied()
+    }
+
+    /// The object or union `reference` in `file` names, if it names one.
+    fn target(
+        &mut self,
+        file: usize,
+        reference: &Text,
+        label: &str,
+        ontology: &Ontology,
+    ) -> Option<Target> {
+        let (_, definition) = self.resolve(file, reference, &["object", "union"], label)?;
+        let name = definition.name().text.as_str();
+        match definition {
+            Definition::Union(_) => ontology.union_index.get(name).copied().map(Target::Union),
+            _ => ontology.object_index.get(name).copied().map(Target::Object),
+        }
     }
 
     /// The enum `reference` in `file` names, as its index, if it is one.
@@ -896,7 +1212,7 @@ impl<'a> Names<'a> {
         label: &str,
         ontology: &Ontology,
     ) -> Option<usize> {
-        let (_, definition) = self.resolve(file, reference, "enum", label)?;
+        let (_, definition) = self.resolve(file, reference, &["enum"], label)?;
         ontology
             .enum_index
             .get(definition.name().text.as_str())
@@ -912,11 +1228,12 @@ impl<'a> Names<'a> {
             named: BTreeSet::new(),
         };
         for subject in file.subjects {
-            let label = "a subject must be an object";
-            let object = self.object(source, subject, label, ontology);
+            let label = "a subject must be an object or a union";
+            let target = self.target(source, subject, label, ontology);
             let Some((_, first)) = context.line else {
-                context.line = Some((object, subject));
-                context.named.extend(object);
+                let objects = target.map_or(&[][..], |t| ontology.objects_of(t));
+                context.line = Some((objects, subject));
+                context.named.extend(objects);
                 continue;
             };
             let message = "a spec file has one subject".to_string();
@@ -929,10 +1246,10 @@ impl<'a> Names<'a> {
                 .push((source, at(subject, message, &label, first_here)));
         }
         for named in file.named {
-            let label = "an `object` line names an object";
-            context
-                .named
-                .extend(self.object(source, named, label, ontology));
+            let label = "an `object` line names an object or a union";
+            if let Some(target) = self.target(source, named, label, ontology) {
+                context.named.extend(ontology.objects_of(target));
+            }
         }
         if context.line.is_none()
             && let Some(first) = file.requirements.first()
@@ -950,8 +1267,21 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The object `reference` names, as one a `while` or a trigger reads,
-    /// which the file must name unless it has no subject line.
+    /// Flags `reference`, which names `target`, unless the file names it
+    /// or has no subject line.
+    fn named(&mut self, context: &Context, reference: &Text, target: Target, ontology: &Ontology) {
+        let objects = ontology.objects_of(target);
+        let named = objects.iter().all(|o| context.named.contains(o));
+        if context.line.is_some() && !named {
+            let message = format!("`{}` is not named in this file", reference.text);
+            let label = format!("add `object {}` after the subject", reference.text);
+            self.found
+                .push((context.file, at(reference, message, &label, Vec::new())));
+        }
+    }
+
+    /// The object `reference` names, as one a trigger reads, which the
+    /// file must name unless it has no subject line.
     fn read(
         &mut self,
         context: &Context,
@@ -960,12 +1290,7 @@ impl<'a> Names<'a> {
         ontology: &Ontology,
     ) -> Option<usize> {
         let object = self.object(context.file, reference, label, ontology)?;
-        if context.line.is_some() && !context.named.contains(&object) {
-            let message = format!("`{}` is not named in this file", reference.text);
-            let label = format!("add `object {}` after the subject", reference.text);
-            self.found
-                .push((context.file, at(reference, message, &label, Vec::new())));
-        }
+        self.named(context, reference, Target::Object(object), ontology);
         Some(object)
     }
 
@@ -979,36 +1304,29 @@ impl<'a> Names<'a> {
     ) {
         let file = context.file;
         let system = &requirement.system;
-        let resolved = self.object(file, system, "the system must be an object", ontology);
-        // The subject the response is checked against: the system, when it
-        // is the file's subject or the file names none.
-        let subject = match context.line {
-            None => resolved,
-            Some((line, first)) => match (resolved, line) {
-                (Some(s), Some(l)) if s != l => {
-                    let message = format!("`{}` is not this file's subject", system.text);
-                    let label = "a requirement makes only its file's subject do or be something";
-                    let subject_here = vec![related(file, first, "the subject is named here")];
-                    self.found
-                        .push((file, at(system, message, label, subject_here)));
-                    None
-                }
-                (Some(_), Some(_)) => resolved,
-                _ => None,
-            },
-        };
         // What the requirement's `where` covers: its own objects and the
         // file's subject, which counts as one.
-        let mut covers: Vec<usize> = match context.line {
-            Some((line, _)) => line.into_iter().collect(),
-            None => resolved.into_iter().collect(),
+        let line: &[usize] = context.line.map_or(&[], |(objects, _)| objects);
+        let label = "the system must be an object or a union";
+        let resolved = self.target(file, system, label, ontology);
+        // With no subject line, the system stands in for the subject.
+        let mut covers: Vec<usize> = match (context.line, resolved) {
+            (None, Some(target)) => ontology.objects_of(target).to_vec(),
+            _ => line.to_vec(),
         };
         for component in &requirement.components {
             let label = "`where` names an optional component";
             let Some(object) = self.object(file, component, label, ontology) else {
                 continue;
             };
-            if ontology.enter[object] != UNSEEN && ontology.optional[object].is_none() {
+            if ontology.held[object].is_some() {
+                let message = format!(
+                    "`{}` is a kind, which a list holds, not a component",
+                    component.text
+                );
+                self.found
+                    .push((file, at(component, message, label, Vec::new())));
+            } else if ontology.enter[object] != UNSEEN && ontology.optional[object].is_none() {
                 let message = format!(
                     "`{}` is in every product, so `where` cannot depend on it",
                     component.text
@@ -1022,53 +1340,74 @@ impl<'a> Names<'a> {
         let mut needs = Needs {
             covers,
             told: BTreeSet::new(),
+            bound: None,
         };
-        let configured = requirement.configured.iter().map(|c| (c, true));
-        let states = requirement.states.iter().map(|c| (c, false));
-        for (condition, configured) in configured.chain(states) {
-            let reference = &condition.subject;
-            let label = "a state's subject must be an object";
-            let Some(object) = self.read(context, reference, label, ontology) else {
-                continue;
-            };
-            self.need(file, &mut needs, object, reference, ontology);
-            let value = &condition.value;
-            if let Some((source, defined)) = ontology.value(object, &value.text) {
-                self.link(file, value, source, defined);
-                let constant = ontology.constant(object, &value.text);
-                if constant != configured {
-                    self.found
-                        .push((file, misread(reference, value, configured)));
-                }
-            } else if !self.files[file].incomplete {
-                let message = format!("`{}` is not a state of `{}`", value.text, reference.text);
-                let label = "expected a value of one of its state groups";
-                let (source, defined) = ontology.objects[object];
-                let defined_here =
-                    vec![related(source, &defined.name, "the object is defined here")];
-                self.found
-                    .push((file, at(value, message, label, defined_here)));
-            }
-        }
+        // The trigger comes first, because the instance it brings is the
+        // one the requirement binds.
         if let Some(trigger) = &requirement.trigger {
             let event = trigger.event();
             let owner = match &event.owner {
-                None => subject,
+                None => self.receiver(file, line, event, ontology),
                 Some(reference) => {
                     let label = "a trigger's object must be an object";
                     let owner = self.read(context, reference, label, ontology);
                     if let Some(owner) = owner {
-                        self.need(file, &mut needs, owner, reference, ontology);
+                        self.need(file, &mut needs, owner, reference, false, ontology);
                     }
                     owner
                 }
             };
             if let Some(owner) = owner {
                 self.event(file, owner, event, ontology);
+                if ontology.held[owner].is_some() {
+                    needs.bound = Some((Target::Object(owner), &event.name, true));
+                }
             }
         }
-        let Some(subject) = subject else {
-            return;
+        let configured = requirement.configured.iter().map(|c| (c, true));
+        let states = requirement.states.iter().map(|c| (c, false));
+        for (condition, configured) in configured.chain(states) {
+            let reference = &condition.subject;
+            let label = "a state's subject must be an object or a union";
+            let reach = &condition.reach;
+            let Some(target) =
+                self.reference(context, &mut needs, reference, reach, label, ontology)
+            else {
+                continue;
+            };
+            let value = &condition.value;
+            let Some(object) = self.state(file, target, reference, value, false, ontology) else {
+                continue;
+            };
+            let constant = ontology.constant(object, &value.text);
+            if constant != configured {
+                self.found
+                    .push((file, misread(reference, value, configured)));
+            }
+        }
+        let reach = &requirement.reach;
+        // The response's subject needs no `where`: unless it is flagged,
+        // it is the file's subject, which counts as one.
+        if let Some(target) = resolved {
+            self.reach(context, &mut needs, target, system, reach, ontology);
+        }
+        // The objects the response is checked against: the system's, when
+        // the file's subject has them or the file names none.
+        let subject = match (context.line, resolved) {
+            (_, None) => return,
+            (None, Some(target)) => target,
+            (Some(([], _)), Some(_)) => return,
+            (Some((line, first)), Some(target)) => {
+                if !ontology.objects_of(target).iter().all(|o| line.contains(o)) {
+                    let message = format!("`{}` is not this file's subject", system.text);
+                    let label = "a requirement makes only its file's subject do or be something";
+                    let subject_here = vec![related(file, first, "the subject is named here")];
+                    self.found
+                        .push((file, at(system, message, label, subject_here)));
+                    return;
+                }
+                target
+            }
         };
         let negated = requirement.negated;
         match &requirement.response {
@@ -1079,35 +1418,405 @@ impl<'a> Names<'a> {
                 }
             }
             Response::State(written) => {
+                if let Some((Quantifier::Some | Quantifier::One, span)) = &reach.quantifier {
+                    let word = reach.quantifier.as_ref().map_or("", |(q, _)| q.word());
+                    let found = Diagnostic {
+                        message: format!(
+                            "a state response sets every instance it names, so it cannot take \
+                             `{word}`"
+                        ),
+                        label: "write `each`, or name the bound instance".to_string(),
+                        span: span.clone(),
+                        related: Vec::new(),
+                    };
+                    self.found.push((file, found));
+                }
                 let value = &written.name;
-                if let Some((source, defined)) = ontology.value(subject, &value.text) {
-                    self.link(file, value, source, defined);
-                    if ontology.constant(subject, &value.text) {
-                        let message = format!(
-                            "`{}` is a `const` state: a product decides it, and no requirement \
-                             may set it",
-                            value.text
-                        );
-                        let label = "remove this response, or pin the value in a product in \
-                                     `entail.toml`";
-                        self.found
-                            .push((file, at(value, message, label, Vec::new())));
-                    }
-                    let kinds = ontology.kinds_of_state(subject, &value.text);
-                    self.quantified(file, negated, written, kinds, true);
-                } else if !self.files[file].incomplete {
-                    let message = format!("`{}` is not a state of `{}`", value.text, system.text);
-                    let label = "expected a value of one of the subject's state groups";
-                    let (source, defined) = ontology.objects[subject];
-                    let defined_here = vec![related(
-                        source,
-                        &defined.name,
-                        "the subject is defined here",
-                    )];
+                let Some(object) = self.state(file, subject, system, value, true, ontology) else {
+                    return;
+                };
+                if ontology.constant(object, &value.text) {
+                    let message = format!(
+                        "`{}` is a `const` state: a product decides it, and no requirement may \
+                         set it",
+                        value.text
+                    );
+                    let label = "remove this response, or pin the value in a product in \
+                                 `entail.toml`";
                     self.found
-                        .push((file, at(value, message, label, defined_here)));
+                        .push((file, at(value, message, label, Vec::new())));
+                }
+                let kinds = ontology.kinds_of_state(object, &value.text);
+                self.quantified(file, negated, written, kinds, true);
+            }
+        }
+    }
+
+    /// The object among `line`, the file's subject, that receives
+    /// `event`, a short trigger's: the one that declares it. When none
+    /// does, the first is checked, so the trigger is flagged.
+    fn receiver(
+        &mut self,
+        file: usize,
+        line: &[usize],
+        event: &entail_dsl::EventName,
+        ontology: &Ontology,
+    ) -> Option<usize> {
+        let name = &event.name;
+        let declares = |&&object: &&usize| {
+            ontology
+                .property(object, &name.text)
+                .is_some_and(|(p, _)| matches!(p.kind, PropertyKind::Event))
+        };
+        let mut found = line.iter().filter(declares);
+        let Some(&first) = found.next() else {
+            return line.first().copied();
+        };
+        if let Some(&second) = found.next() {
+            let message = format!(
+                "`{}` is an event of more than one of this file's subjects",
+                name.text
+            );
+            let label = format!(
+                "name the object that receives it, as in `when Object.{}`",
+                name.text
+            );
+            let places = [first, second].map(|o| {
+                let (source, object) = ontology.objects[o];
+                related(source, &object.name, "receives it")
+            });
+            self.found
+                .push((file, at(name, message, &label, Vec::from(places))));
+            return None;
+        }
+        Some(first)
+    }
+
+    /// Checks `reference`, which `reach` reaches, as a `while` state or the
+    /// response names it, and returns what it names. A bare kind is the
+    /// bound instance; a quantifier or scope reaches others.
+    fn reference(
+        &mut self,
+        context: &Context,
+        needs: &mut Needs<'a>,
+        reference: &'a Text,
+        reach: &'a Reach,
+        label: &str,
+        ontology: &Ontology,
+    ) -> Option<Target> {
+        let file = context.file;
+        let target = self.target(file, reference, label, ontology)?;
+        self.named(context, reference, target, ontology);
+        self.needs(file, needs, target, reference, ontology);
+        self.reach(context, needs, target, reference, reach, ontology);
+        Some(target)
+    }
+
+    /// Checks how `reach` reaches `target`, named at `reference`.
+    fn reach(
+        &mut self,
+        context: &Context,
+        needs: &mut Needs<'a>,
+        target: Target,
+        reference: &'a Text,
+        reach: &'a Reach,
+        ontology: &Ontology,
+    ) {
+        let file = context.file;
+        let kind = ontology.is_kind(target);
+        match (&reach.quantifier, &reach.scope) {
+            (_, Some(_)) => self.scope(context, needs, target, reference, reach, ontology),
+            (None, None) => {
+                if kind {
+                    self.bind(file, needs, target, reference, ontology);
                 }
             }
+            (Some((_, span)), None) => {
+                if !kind {
+                    let found = Diagnostic {
+                        message: format!(
+                            "`{}` is one object, so it takes no quantifier",
+                            reference.text
+                        ),
+                        label: format!("write `the {}`", reference.text),
+                        span: span.clone(),
+                        related: Vec::new(),
+                    };
+                    self.found.push((file, found));
+                }
+            }
+        }
+    }
+
+    /// Records `reference`, a bare kind naming `target`, as the instance
+    /// the requirement binds, or flags it if it binds another already.
+    fn bind(
+        &mut self,
+        file: usize,
+        needs: &mut Needs<'a>,
+        target: Target,
+        reference: &'a Text,
+        ontology: &Ontology,
+    ) {
+        let Some((first, at_first, trigger)) = needs.bound else {
+            needs.bound = Some((target, reference, false));
+            return;
+        };
+        if ontology.contains(target, first) {
+            return;
+        }
+        // A union bound first narrows to the object a later bare name
+        // gives, unless its trigger bound it.
+        if !trigger && ontology.contains(first, target) {
+            needs.bound = Some((target, reference, false));
+            return;
+        }
+        let name = &reference.text;
+        let message = format!("`{name}` would bind a second instance");
+        let label =
+            format!("a requirement binds one instance; write `each {name}` or `some {name}`");
+        let what = if trigger {
+            "the trigger binds the instance that receives it"
+        } else {
+            "the instance it binds"
+        };
+        let first_here = vec![related(file, at_first, what)];
+        self.found
+            .push((file, at(reference, message, &label, first_here)));
+    }
+
+    /// Checks the scope of `reach`, such as `child … of the Folder`, that
+    /// reaches instances of `target`, named at `reference`.
+    fn scope(
+        &mut self,
+        context: &Context,
+        needs: &mut Needs<'a>,
+        target: Target,
+        reference: &'a Text,
+        reach: &'a Reach,
+        ontology: &Ontology,
+    ) {
+        let Some(scope) = &reach.scope else {
+            return;
+        };
+        let quantifier = reach.quantifier.as_ref();
+        let file = context.file;
+        let of = &scope.of;
+        let label = "a scope starts from an object, or the instance the requirement binds";
+        let Some(from) = self.target(file, of, label, ontology) else {
+            return;
+        };
+        self.named(context, of, from, ontology);
+        self.needs(file, needs, from, of, ontology);
+        let from_kind = ontology.is_kind(from);
+        if from_kind {
+            self.bind(file, needs, from, of, ontology);
+        }
+        let name = &reference.text;
+        if !ontology.is_kind(target) {
+            let message = format!("`{name}` is one object, so no scope reaches it");
+            let label = format!("a scope reaches instances a list holds; write `the {name}`");
+            self.found
+                .push((file, at(reference, message, &label, Vec::new())));
+            return;
+        }
+        let word = scope.relation.word();
+        let flag = |span: &entail_dsl::Span, message: String, label: String| Diagnostic {
+            message,
+            label,
+            span: span.clone(),
+            related: Vec::new(),
+        };
+        let found = match (&scope.relation, quantifier) {
+            (Relation::Parent, Some((_, span))) => Some(flag(
+                span,
+                "an instance has one parent, so `parent` takes no quantifier".to_string(),
+                format!("write `the parent {name}`"),
+            )),
+            (Relation::Parent, None) => None,
+            (_, None) => Some(flag(
+                &scope.span,
+                format!("`{word}` can reach many instances, so it needs a quantifier"),
+                format!("write `each {word}` or `some {word}`"),
+            )),
+            _ => None,
+        };
+        if let Some(found) = found {
+            self.found.push((file, found));
+            return;
+        }
+        let objects = ontology.objects_of(from);
+        let deep = matches!(scope.relation, Relation::Ancestor | Relation::Descendant);
+        let found = match &scope.relation {
+            Relation::Parent | Relation::Ancestor if !from_kind => Some(at(
+                of,
+                format!("`{}` is held by no list, so it has no {word}", of.text),
+                "a parent holds a kind in a list",
+                Vec::new(),
+            )),
+            Relation::Parent | Relation::Ancestor
+                if !ontology.reaches(ontology.objects_of(target), from, deep) =>
+            {
+                Some(at(
+                    reference,
+                    format!("no `{name}` holds `{}`, so none is its {word}", of.text),
+                    "name a kind whose lists hold the object after `of`",
+                    Vec::new(),
+                ))
+            }
+            Relation::Descendant if !ontology.reaches(objects, target, true) => Some(at(
+                reference,
+                format!("`{}` holds no `{name}` at any depth", of.text),
+                "a descendant sits in a list of it, or of one of its descendants",
+                Vec::new(),
+            )),
+            Relation::Child => self.child(from, target, reference, of, ontology),
+            Relation::List(list) => {
+                let holds = |&o: &usize| {
+                    ontology.lists[o].iter().any(|&(property, element, _)| {
+                        property.name.text == list.text && ontology.meets(element, target)
+                    })
+                };
+                (!objects.iter().any(holds)).then(|| {
+                    at(
+                        list,
+                        format!("`{}` is not a list of `{name}` in `{}`", list.text, of.text),
+                        "name a list of the object after `of` that holds them",
+                        Vec::new(),
+                    )
+                })
+            }
+            _ => None,
+        };
+        self.found.extend(found.map(|found| (file, found)));
+    }
+
+    /// What is wrong with `child`, reaching `target`, named at
+    /// `reference`, from `from`, named at `of`: no owning list of it holds
+    /// `target`, or one of its objects has two.
+    fn child(
+        &self,
+        from: Target,
+        target: Target,
+        reference: &Text,
+        of: &Text,
+        ontology: &Ontology,
+    ) -> Option<Diagnostic> {
+        let mut any = false;
+        for &object in ontology.objects_of(from) {
+            let holding = ontology.lists[object]
+                .iter()
+                .filter(|&&(_, element, owning)| owning && ontology.meets(element, target))
+                .count();
+            if holding > 1 {
+                let (source, definition) = ontology.objects[object];
+                let message = format!(
+                    "`{}` has more than one list of `{}`",
+                    of.text, reference.text
+                );
+                let label = format!(
+                    "name one, as in `each <list> {} of the {}`",
+                    reference.text, of.text
+                );
+                let lists_here = vec![related(source, &definition.name, "its lists are here")];
+                return Some(at(reference, message, &label, lists_here));
+            }
+            any |= holding == 1;
+        }
+        (!any).then(|| {
+            let message = format!("`{}` has no list of `{}`", of.text, reference.text);
+            let label = "a child sits in a list the object after `of` owns, marked `has`";
+            at(reference, message, label, Vec::new())
+        })
+    }
+
+    /// The object whose state group has `value`, the first of `target`'s,
+    /// named at `reference`, flagging a value it lacks, or one that not
+    /// every object of a union has.
+    fn state(
+        &mut self,
+        file: usize,
+        target: Target,
+        reference: &Text,
+        value: &Text,
+        subject: bool,
+        ontology: &Ontology,
+    ) -> Option<usize> {
+        let objects = ontology.objects_of(target);
+        let &object = objects.first()?;
+        let Some((source, defined)) = ontology.value(object, &value.text) else {
+            if !self.files[file].incomplete {
+                let message = format!("`{}` is not a state of `{}`", value.text, reference.text);
+                let (label, defined_label) = if subject {
+                    (
+                        "expected a value of one of the subject's state groups",
+                        "the subject is defined here",
+                    )
+                } else {
+                    (
+                        "expected a value of one of its state groups",
+                        "the object is defined here",
+                    )
+                };
+                if let Target::Union(union) = target {
+                    let (source, union) = ontology.unions[union];
+                    return self.missing(file, source, &union.name, value, message, label);
+                }
+                let (source, defined) = ontology.objects[object];
+                let defined_here = vec![related(source, &defined.name, defined_label)];
+                self.found
+                    .push((file, at(value, message, label, defined_here)));
+            }
+            return None;
+        };
+        self.link(file, value, source, defined);
+        if let Target::Union(union) = target
+            && objects[1..]
+                .iter()
+                .any(|&o| ontology.value(o, &value.text).is_none())
+        {
+            let message = format!(
+                "`{}` is not a state every `{}` has",
+                value.text, reference.text
+            );
+            let label = "expected a value that each of the union's objects has";
+            let (source, union) = ontology.unions[union];
+            return self.missing(file, source, &union.name, value, message, label);
+        }
+        Some(object)
+    }
+
+    /// Flags `value`, which the union defined at `union` lacks.
+    fn missing(
+        &mut self,
+        file: usize,
+        source: usize,
+        union: &Text,
+        value: &Text,
+        message: String,
+        label: &str,
+    ) -> Option<usize> {
+        let union_here = vec![related(source, union, "the union is defined here")];
+        self.found
+            .push((file, at(value, message, label, union_here)));
+        None
+    }
+
+    /// Flags `reference`, naming `target`, as [`Names::need`] does: for a
+    /// union, through the first of its objects that is optional.
+    fn needs(
+        &mut self,
+        file: usize,
+        needs: &mut Needs<'a>,
+        target: Target,
+        reference: &Text,
+        ontology: &Ontology,
+    ) {
+        let objects = ontology.objects_of(target);
+        let optional = objects.iter().find(|&&o| ontology.optional[o].is_some());
+        if let Some(&object) = optional.or(objects.first()) {
+            let union = matches!(target, Target::Union(_));
+            self.need(file, needs, object, reference, union, ontology);
         }
     }
 
@@ -1117,23 +1826,44 @@ impl<'a> Names<'a> {
     fn need(
         &mut self,
         file: usize,
-        needs: &mut Needs,
+        needs: &mut Needs<'a>,
         object: usize,
         reference: &Text,
+        union: bool,
         ontology: &Ontology,
     ) {
         let Some(optional) = ontology.optional[object] else {
             return;
         };
-        if !needs.told.insert(object) || needs.covers.iter().any(|&w| ontology.within(w, optional))
-        {
+        // An object it covers is present only with that object's lowest
+        // optional component, so it covers what that one sits below.
+        let covered = |&w: &usize| {
+            ontology.optional[w].is_some_and(|lowest| ontology.within(lowest, optional))
+        };
+        if !needs.told.insert(object) || needs.covers.iter().any(covered) {
             return;
         }
         let name = &reference.text;
-        let message = format!("`{name}` is optional, so this requirement needs `where {name}`");
-        let label = format!("add `where {name}`, so it applies only in products with it");
+        if ontology.held[object].is_none() && !union {
+            let message = format!("`{name}` is optional, so this requirement needs `where {name}`");
+            let label = format!("add `where {name}`, so it applies only in products with it");
+            self.found
+                .push((file, at(reference, message, &label, Vec::new())));
+            return;
+        }
+        // A kind is no component, so `where` names the one it sits in.
+        let message =
+            format!("`{name}` sits in an optional component, so this requirement needs `where`");
+        let label = "add `where` with the optional component it sits in";
+        let places = ontology.owner[optional]
+            .map(|(owner, component, _)| {
+                let source = ontology.objects[owner].0;
+                related(source, component, "the optional component")
+            })
+            .into_iter()
+            .collect();
         self.found
-            .push((file, at(reference, message, &label, Vec::new())));
+            .push((file, at(reference, message, label, places)));
     }
 
     /// Checks that `event` is an event of `owner`.
@@ -1247,12 +1977,36 @@ impl<'a> Names<'a> {
     fn action<'o>(
         &mut self,
         file: usize,
-        subject: usize,
+        target: Target,
         system: &Text,
         action: &Text,
         argument: Option<&Value>,
         ontology: &Ontology<'o>,
     ) -> Option<(usize, &'o Refinement)> {
+        let objects = ontology.objects_of(target);
+        let &subject = objects.first()?;
+        // Each other object of a union must have the same action.
+        let same = |&o: &usize| {
+            let theirs = ontology.property(o, &action.text);
+            let ours = ontology.property(subject, &action.text);
+            matches!((theirs, ours), (Some((p, t)), Some((_, u)))
+                if matches!(p.kind, PropertyKind::Action(_)) && t == u)
+        };
+        if let Target::Union(union) = target
+            && ontology.property(subject, &action.text).is_some()
+            && !objects[1..].iter().all(same)
+        {
+            let message = format!(
+                "`{}` is not an action every `{}` has",
+                action.text, system.text
+            );
+            let label = "expected an action each of the union's objects declares alike";
+            let (source, union) = ontology.unions[union];
+            let union_here = vec![related(source, &union.name, "the union is defined here")];
+            self.found
+                .push((file, at(action, message, label, union_here)));
+            return None;
+        }
         let argument = argument.map(|value| &value.name);
         let (source, object) = ontology.objects[subject];
         let Some((property, takes)) = ontology.property(subject, &action.text) else {
@@ -1309,11 +2063,13 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The optional objects one requirement's `where` covers, and those it
-/// has been told to add.
-struct Needs {
+/// The optional objects one requirement's `where` covers, those it has
+/// been told to add, and the instance it binds so far: what it names, the
+/// text that first named it, and whether that is the trigger's event.
+struct Needs<'a> {
     covers: Vec<usize>,
     told: BTreeSet<usize>,
+    bound: Option<(Target, &'a Text, bool)>,
 }
 
 #[cfg(test)]
@@ -1384,6 +2140,467 @@ mod tests {
     /// `ONTOLOGY`, a subject line, and `rest`.
     fn spec(subject: &str, rest: &str) -> String {
         format!("{ONTOLOGY}subject {subject}\n{rest}")
+    }
+
+    /// Checks `sources` together, each seeing every other, and returns
+    /// each diagnostic as its source, message, and the text at its span.
+    fn across(sources: &[&str]) -> Vec<(usize, String, String)> {
+        let parsed: Vec<_> = sources.iter().map(|src| entail_dsl::parse(src)).collect();
+        for (spec, diagnostics) in &parsed {
+            assert_eq!(diagnostics, &[], "{spec:?}");
+        }
+        let files: Vec<File> = parsed
+            .iter()
+            .enumerate()
+            .map(|(i, (spec, _))| File {
+                module: None,
+                definitions: &spec.definitions,
+                refinements: &spec.refinements,
+                requirements: &spec.requirements,
+                subjects: &spec.subjects,
+                named: &spec.named,
+                imports: (0..sources.len()).filter(|&j| j != i).collect(),
+                incomplete: false,
+            })
+            .collect();
+        let (mut found, _) = check(&files);
+        found.sort_by_key(|(source, d)| (*source, d.span.start));
+        found
+            .into_iter()
+            .map(|(i, d)| (i, d.message, sources[i][d.span].to_string()))
+            .collect()
+    }
+
+    /// The proposal's shared drive: folders hold files and folders.
+    const DRIVE: &str = "enum Access = Writable | ReadOnly\n\
+                         union Item = Folder | File\n\
+                         object Drive {\n  has items: Item[]\n}\n\
+                         object Folder {\n  access: Access\n  has items: Item[]\n  warn()\n  \
+                         on lock()\n  on unlock()\n}\n\
+                         object File {\n  access: Access\n  changes = Clean | Dirty\n  backup()\n  \
+                         on edit()\n  on save()\n}\n";
+
+    #[test]
+    fn the_shared_drive_checks() {
+        let folder = "subject Folder\nobject File\n\
+             requirement FS-001 { when lock the Folder shall be ReadOnly }\n\
+             requirement FS-002 { while each ancestor Folder of the Folder is Writable \
+             when unlock the Folder shall be Writable }\n\
+             requirement FS-003 { while some descendant File of the Folder is Dirty \
+             when lock the Folder shall warn }";
+        let item = "subject Item\n\
+             invariant FS-010 { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }\n\
+             requirement FS-011 { when lock each descendant Item of the Folder shall be ReadOnly }\n\
+             requirement FS-012 { while each ancestor Folder of the Folder is Writable when unlock \
+             each descendant Item of the Folder shall be Writable }";
+        let file = "subject File\nobject Folder\n\
+             requirement FS-020 { while File is Writable when edit the File shall be Dirty }\n\
+             requirement FS-021 { when save the File shall be Clean }\n\
+             requirement FS-022 { when save the File shall backup }\n\
+             requirement FS-023 { while the parent Folder of the File is ReadOnly \
+             when edit the File shall not be Dirty }";
+        assert_eq!(across(&[DRIVE, folder, item, file]), []);
+    }
+
+    #[test]
+    fn lists_make_kinds_and_unions_list_objects() {
+        let src = "enum Access = Writable | ReadOnly\n\
+                   union Item = Folder | File | Folder | Access\n\
+                   union Mixed = Drive | File\n\
+                   object Drive {\n  has items: Item[]\n  allowed: File[]\n  has spare: File\n  \
+                   has codes: Access[]\n}\n\
+                   object Folder {\n  has items: Item[]\n  const tier = Gold | Free\n  has meta: Meta\n}\n\
+                   object Meta {}\nobject File {}\n";
+        let brief = |(_, message, at): (usize, String, String)| (message, at);
+        let found: Vec<(String, String)> = across(&[src]).into_iter().map(brief).collect();
+        assert_eq!(
+            found,
+            [
+                pair("`Folder` is already in this union", "Folder"),
+                pair("`Access` is an enum, not an object", "Access"),
+                pair("`Mixed` lists kinds and single objects together", "Mixed"),
+                pair(
+                    "`allowed` is a reference list, which entail does not check yet",
+                    "allowed"
+                ),
+                pair(
+                    "`File` is held by a list, so it cannot also be a component",
+                    "File"
+                ),
+                pair("`Access` is an enum, not an object or a union", "Access"),
+                pair(
+                    "this object is a kind, which a list holds, so it has no `const` group",
+                    "tier"
+                ),
+                pair(
+                    "this object is a kind, which a list holds, so it has no components",
+                    "Meta"
+                ),
+            ]
+        );
+        let d = checked(src);
+        let allowed = d
+            .iter()
+            .find(|d| d.message.contains("reference list"))
+            .unwrap();
+        assert_eq!(
+            allowed.label,
+            "write `has allowed: File[]` if this object owns what it holds"
+        );
+    }
+
+    /// The drive with a second list of files, a state of its own, and an
+    /// event both kinds receive.
+    const LISTS: &str = "enum Access = Writable | ReadOnly\n\
+                         union Item = Folder | File\n\
+                         object Drive {\n  online = Up | Down\n  has items: Item[]\n  \
+                         has archived: File[]\n}\n\
+                         object Folder {\n  access: Access\n  has items: Item[]\n  warn()\n  \
+                         on lock()\n  on rename()\n}\n\
+                         object File {\n  access: Access\n  changes = Clean | Dirty\n  backup()\n  \
+                         on rename()\n}\n";
+
+    #[test]
+    fn a_requirement_binds_one_instance_and_scopes_reach_others() {
+        let cases = [
+            (
+                "subject Folder\nobject File\nobject Drive",
+                "requirement A { while each Drive is Up when lock the Folder shall warn }",
+                pair("`Drive` is one object, so it takes no quantifier", "each"),
+            ),
+            (
+                "subject Folder\nobject File",
+                "requirement A { while File is Dirty when lock the Folder shall warn }",
+                pair("`File` would bind a second instance", "File"),
+            ),
+            (
+                "subject Folder\nobject File",
+                "requirement A { while Folder is ReadOnly and File is Dirty the Folder shall not warn }",
+                pair("`File` would bind a second instance", "File"),
+            ),
+            (
+                "subject Folder\nobject File",
+                "requirement A { while the child File of the Folder is Dirty when lock the Folder shall warn }",
+                pair(
+                    "`child` can reach many instances, so it needs a quantifier",
+                    "child",
+                ),
+            ),
+            (
+                "subject Folder",
+                "requirement A { while each parent Folder of the Folder is ReadOnly when lock the Folder shall warn }",
+                pair(
+                    "an instance has one parent, so `parent` takes no quantifier",
+                    "each",
+                ),
+            ),
+            (
+                "subject Folder\nobject Drive",
+                "requirement A { while the parent Folder of the Drive is ReadOnly when lock the Folder shall warn }",
+                pair("`Drive` is held by no list, so it has no parent", "Drive"),
+            ),
+            (
+                "subject File",
+                "requirement A { while some descendant File of the File is Dirty the File shall not backup }",
+                pair("`File` holds no `File` at any depth", "File"),
+            ),
+            (
+                "subject Drive\nobject File",
+                "requirement A { while some child File of the Drive is Dirty the Drive shall be Down }",
+                pair("`Drive` has more than one list of `File`", "File"),
+            ),
+            (
+                "subject Drive\nobject Folder",
+                "invariant A { while some archived Folder of the Drive is ReadOnly the Drive shall be Down }",
+                pair(
+                    "`archived` is not a list of `Folder` in `Drive`",
+                    "archived",
+                ),
+            ),
+            (
+                "subject Folder\nobject Drive",
+                "requirement A { while some child Drive of the Folder is Up when lock the Folder shall warn }",
+                pair("`Drive` is one object, so no scope reaches it", "Drive"),
+            ),
+            (
+                "subject Item",
+                "requirement A { when lock some child Item of the Folder shall be ReadOnly }",
+                pair(
+                    "a state response sets every instance it names, so it cannot take `some`",
+                    "some",
+                ),
+            ),
+            (
+                "subject Item",
+                "requirement A { when lock the Item shall warn }",
+                pair("`warn` is not an action every `Item` has", "warn"),
+            ),
+            (
+                "subject Item",
+                "requirement A { while some Item is Dirty when lock the Folder shall warn }",
+                pair("`Dirty` is not a state of `Item`", "Dirty"),
+            ),
+            (
+                "subject Item",
+                "requirement A { when rename the Item shall be ReadOnly }",
+                pair(
+                    "`rename` is an event of more than one of this file's subjects",
+                    "rename",
+                ),
+            ),
+            (
+                "subject Folder",
+                "requirement A { where Folder when lock the Folder shall warn }",
+                pair(
+                    "`Folder` is a kind, which a list holds, not a component",
+                    "Folder",
+                ),
+            ),
+        ];
+        for (head, body, expected) in cases {
+            let spec = format!("{head}\n{body}");
+            let found: Vec<(String, String)> = across(&[LISTS, &spec])
+                .into_iter()
+                .map(|(_, message, at)| (message, at))
+                .collect();
+            assert_eq!(found, [expected], "{body}");
+        }
+        // Each scope that reaches what it names checks.
+        let fine = "subject Drive\nobject Folder\nobject File\n\
+             invariant A { while some child Folder of the Drive is ReadOnly the Drive shall be Down }\n\
+             invariant B { while some archived File of the Drive is Dirty the Drive shall be Down }\n\
+             requirement C { when Folder.lock the Drive shall be Down }\n\
+             requirement D { when File.rename the Drive shall be Up }\n\
+             requirement E { while some descendant File of the Folder is Dirty when Folder.lock \
+             the Drive shall be Down }";
+        assert_eq!(across(&[LISTS, fine]), []);
+    }
+
+    #[test]
+    fn a_kind_in_an_optional_component_needs_where() {
+        let ontology = "object Thermostat {\n  heat()\n  has display?: Display\n}\n\
+                        object Display {\n  has buttons: Button[]\n}\n\
+                        object Button {\n  on press()\n}\n";
+        let spec = "subject Thermostat\nobject Button\nobject Display\n\
+                    requirement A { when Button.press the Thermostat shall heat }\n\
+                    requirement B { where Display when Button.press the Thermostat shall heat }";
+        let parsed = [ontology, spec].map(entail_dsl::parse);
+        let files: Vec<File> = parsed
+            .iter()
+            .enumerate()
+            .map(|(i, (s, _))| File {
+                module: None,
+                definitions: &s.definitions,
+                refinements: &s.refinements,
+                requirements: &s.requirements,
+                subjects: &s.subjects,
+                named: &s.named,
+                imports: Vec::from([1 - i]),
+                incomplete: false,
+            })
+            .collect();
+        let (found, _) = check(&files);
+        let shown: Vec<(&str, &str, &str, Vec<&str>)> = found
+            .iter()
+            .map(|(_, d)| {
+                let related = d
+                    .related
+                    .iter()
+                    .map(|r| &ontology[r.span.clone()])
+                    .collect();
+                (
+                    d.message.as_str(),
+                    &spec[d.span.clone()],
+                    d.label.as_str(),
+                    related,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [(
+                "`Button` sits in an optional component, so this requirement needs `where`",
+                "Button",
+                "add `where` with the optional component it sits in",
+                Vec::from(["Display"]),
+            )]
+        );
+    }
+
+    /// The text each of `spec`'s diagnostics marks, checked with
+    /// `ontology`, as its message and that text.
+    fn with(ontology: &str, spec: &str) -> Vec<(String, String)> {
+        across(&[ontology, spec])
+            .into_iter()
+            .map(|(_, message, at)| (message, at))
+            .collect()
+    }
+
+    #[test]
+    fn a_kind_is_optional_with_the_lowest_component_all_its_lists_sit_below() {
+        let needs = |name: &str| {
+            pair(
+                &format!(
+                    "`{name}` sits in an optional component, so this requirement needs `where`"
+                ),
+                name,
+            )
+        };
+        // Lists in `A` and in `B`, which sits in `A`, both need `A`; the
+        // kind's events are declared after its holders, and a kind it
+        // holds is optional with it.
+        // `Item` comes before its holders, so what it passes to `Leaf`
+        // takes a second round.
+        let nested = "object Leaf {\n  on tap()\n}\n\
+                      object Item {\n  on press()\n  has files: Leaf[]\n}\n\
+                      object Root {\n  heat()\n  has a?: A\n  has p: P\n}\n\
+                      object A {\n  has b?: B\n  has items: Item[]\n}\n\
+                      object B {\n  has items: Item[]\n  has more: Item[]\n}\n\
+                      object P {\n  has loose: Loose[]\n}\n\
+                      object C {\n  has loose: Loose[]\n}\n\
+                      object Loose {\n  on drop()\n}\n";
+        let spec = "subject Root\nobject Item\nobject Leaf\nobject Loose\n\
+                    requirement R { when Item.press the Root shall heat }\n\
+                    requirement S { when Leaf.tap the Root shall heat }\n\
+                    requirement T { where A when Leaf.tap the Root shall heat }\n\
+                    requirement U { when Loose.drop the Root shall heat }";
+        assert_eq!(with(nested, spec), [needs("Item"), needs("Leaf")]);
+        // With one holder, the first round only sets what was unset, and
+        // still the kind `Item` holds needs a second.
+        let single = "object Leaf {\n  on tap()\n}\n\
+                      object Item {\n  has files: Leaf[]\n}\n\
+                      object Root {\n  heat()\n  has a?: A\n}\n\
+                      object A {\n  has items: Item[]\n}\n";
+        let spec = "subject Root\nobject Leaf\n\
+                    requirement S { when Leaf.tap the Root shall heat }";
+        assert_eq!(with(single, spec), [needs("Leaf")]);
+        // Holders in two sibling optional components share no component.
+        let siblings = "object Root {\n  heat()\n  has a?: A\n  has b?: B\n}\n\
+                        object A {\n  has items: Item[]\n}\n\
+                        object B {\n  has items: Item[]\n}\n\
+                        object Item {\n  on press()\n}\n";
+        let spec = "subject Root\nobject Item\n\
+                    requirement R { when Item.press the Root shall heat }";
+        assert_eq!(with(siblings, spec), []);
+        // A union's objects need `where` too, at the union's name.
+        let keys = "union Key = Button | Knob\n\
+                    object Root {\n  heat()\n  on tick()\n  has display?: Display\n}\n\
+                    object Display {\n  has keys: Key[]\n}\n\
+                    object Button {\n  state = Up | Down\n}\n\
+                    object Knob {\n  state = Up | Down\n}\n";
+        let spec = "subject Root\nobject Key\n\
+                    requirement R { while some Key is Down when tick the Root shall heat }\n\
+                    requirement S { where Display while some Key is Down when tick the Root shall heat }";
+        assert_eq!(with(keys, spec), [needs("Key")]);
+    }
+
+    #[test]
+    fn a_file_without_a_subject_line_lets_the_system_cover_itself() {
+        let src = format!(
+            "{ONTOLOGY}requirement A {{ while Display is Lit when press the Display shall show Reading }}"
+        );
+        assert_eq!(
+            brief(&src),
+            [pair("this file has no `subject` line", "Display")]
+        );
+    }
+
+    #[test]
+    fn tree_scopes_follow_the_lists_that_connect_their_kinds() {
+        let tree = "object Drive {\n  has folders: Folder[]\n  has files: File[]\n  heat()\n}\n\
+                    object Folder {\n  mode = Open | Shut\n  has folders: Folder[]\n  on lock()\n}\n\
+                    object File {\n  changes = Clean | Dirty\n  on edit()\n}\n";
+        let head = "subject Drive\nobject Folder\nobject File\n";
+        for (body, expected) in [
+            (
+                "requirement A { while the parent Folder of the File is Open when File.edit the Drive shall heat }",
+                Some(pair(
+                    "no `Folder` holds `File`, so none is its parent",
+                    "Folder",
+                )),
+            ),
+            (
+                "requirement A { while each ancestor Folder of the File is Open when File.edit the Drive shall heat }",
+                Some(pair(
+                    "no `Folder` holds `File`, so none is its ancestor",
+                    "Folder",
+                )),
+            ),
+            (
+                "requirement A { while some descendant File of the Folder is Dirty when Folder.lock the Drive shall heat }",
+                Some(pair("`Folder` holds no `File` at any depth", "File")),
+            ),
+            (
+                "requirement A { while some child File of the Folder is Dirty when Folder.lock the Drive shall heat }",
+                Some(pair("`Folder` has no list of `File`", "File")),
+            ),
+            (
+                "requirement A { while the parent Folder of the Folder is Open when Folder.lock the Drive shall heat }",
+                None,
+            ),
+            (
+                "requirement A { while each ancestor Folder of the Folder is Open when Folder.lock the Drive shall heat }",
+                None,
+            ),
+        ] {
+            let spec = format!("{head}{body}");
+            assert_eq!(with(tree, &spec), Vec::from_iter(expected), "{body}");
+        }
+        // Deeper: a file two lists down is a descendant, not a child.
+        let deep = "object Drive {\n  has folders: Folder[]\n  heat()\n}\n\
+                    object Folder {\n  mode = Open | Shut\n  has boxes: Box[]\n  on lock()\n}\n\
+                    object Box {\n  has files: File[]\n}\n\
+                    object File {\n  changes = Clean | Dirty\n}\n";
+        let spec = "subject Drive\nobject Folder\nobject File\n\
+                    requirement A { while some descendant File of the Folder is Dirty when Folder.lock the Drive shall heat }\n\
+                    requirement B { while each ancestor Folder of the File is Open the Drive shall not heat }\n\
+                    requirement C { while the parent Folder of the File is Open the Drive shall not heat }";
+        assert_eq!(
+            with(deep, spec),
+            [pair(
+                "no `Folder` holds `File`, so none is its parent",
+                "Folder"
+            )]
+        );
+    }
+
+    #[test]
+    fn unions_meet_through_a_shared_object() {
+        // `Folder` is in both unions, so a list of `Lockable` holds the
+        // `Item`s the scope names; `Volume` alone holds none.
+        let src = "union Item = Folder | File\nunion Lockable = Folder | Volume\n\
+                   union Loose = Disk | Tape\n\
+                   object Drive {\n  has items: Item[]\n  has locks: Lockable[]\n  has spares: Loose[]\n  \
+                   heat()\n  on tick()\n}\n\
+                   object Folder {\n  mode = Open | Shut\n  lit = On | Off\n}\n\
+                   object File {\n  mode = Open | Shut\n}\n\
+                   object Volume {\n  mode = Open | Shut\n}\nobject Disk {\n  mode = Open | Shut\n}\n\
+                   object Tape {\n  mode = Open | Shut\n}\n";
+        let spec = "subject Drive\nobject Item\nobject Loose\n\
+                    requirement A { while some locks Item of the Drive is Open when tick the Drive shall heat }\n\
+                    requirement B { while some locks Loose of the Drive is Open when tick the Drive shall heat }\n\
+                    requirement C { while some Item is On when tick the Drive shall heat }";
+        assert_eq!(
+            with(src, spec),
+            [
+                pair("`locks` is not a list of `Loose` in `Drive`", "locks"),
+                pair("`On` is not a state every `Item` has", "On"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_union_bound_first_narrows_to_one_of_its_objects() {
+        let spec = "subject Item\n\
+                    requirement A { while Item is ReadOnly and Folder is Writable when lock the Folder shall warn }\n\
+                    requirement B { while Folder is Writable and Item is ReadOnly when lock the Folder shall warn }\n\
+                    invariant C { while Item is ReadOnly and File is Dirty the Item shall be ReadOnly }\n\
+                    invariant D { while Item is ReadOnly and File is Dirty and Folder is Writable \
+                    the Item shall be ReadOnly }";
+        assert_eq!(
+            with(LISTS, spec),
+            [pair("`Folder` would bind a second instance", "Folder")]
+        );
     }
 
     #[test]
@@ -1663,10 +2880,10 @@ mod tests {
             brief(&src),
             [
                 pair("a spec file has one subject", "Display"),
-                pair("`Health` is an enum, not an object", "Health"),
+                pair("`Health` is an enum, not an object or a union", "Health"),
                 pair("a spec file has one subject", "Health"),
                 pair("`Ghost` is not defined", "Ghost"),
-                pair("`Message` is an enum, not an object", "Message"),
+                pair("`Message` is an enum, not an object or a union", "Message"),
                 pair("`Display` is not named in this file", "Display"),
                 pair(
                     "`Display` is optional, so this requirement needs `where Display`",
@@ -1706,7 +2923,10 @@ mod tests {
         // Neither response is checked further: one mistake, one diagnostic.
         assert_eq!(
             brief(&src)[1..],
-            [pair("`Message` is an enum, not an object", "Message")]
+            [pair(
+                "`Message` is an enum, not an object or a union",
+                "Message"
+            )]
         );
         // A subject line that names no object checks no response.
         let src = spec(
@@ -1740,9 +2960,9 @@ mod tests {
                 ),
                 line("", "Display", "the object is defined here"),
                 line(
-                    "`Message` is an enum, not an object",
+                    "`Message` is an enum, not an object or a union",
                     "Message",
-                    "a state's subject must be an object"
+                    "a state's subject must be an object or a union"
                 ),
                 line("", "Message", "defined here"),
             ]

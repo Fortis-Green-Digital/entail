@@ -214,7 +214,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `requirement`, `invariant`,
   the ontology definitions `object Name { … }`, `enum Name = A | B`, and
-  `enum Name.A = C | D`, and a spec's `subject Name` and `object Name`
+  `enum Name.A = C | D`, `union Name = A | B`, and a spec's `subject Name` and `object Name`
   lines), each starting
   with its own keyword, and attributes (`#[key = "text", …]`), which the
   pass after parsing in `parse` attaches to the item after them; it reports one before
@@ -234,14 +234,32 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   Health` are state groups, `heat()` and `log(Message)` are actions,
   which take at most one value of an enum, `on reading()` is an event
   the object receives, and `has display?: Display` is a component, which
-  `?` makes optional. Objects and enums share one namespace across the
-  project; property names are scoped by their object and values by
+  `?` makes optional. Objects, enums, and unions share one namespace
+  across the project; property names are scoped by their object and values by
   their enum or group, matching the `Owner.group` IRIs. A value is
   unique among one object's state groups, so `while Thermostat is
   Heating` finds its group. An object is a component of at most one
   owner and never of itself, so components form a forest, and an object
   is optional when it, or an owner above it, is an optional component.
-  A spec file names one `subject`, the only object its requirements make
+  **Lists make kinds.** `has items: Item[]` owns any number of unnamed
+  instances of an object, or of a `union Item = Folder | File`'s
+  objects, which makes them kinds; a kind may hold itself through a
+  list, has no components and no `const` group, and is never also a
+  component. A union lists objects only, all kinds or none, and an
+  object may sit in several unions. A kind is optional with the lowest
+  optional component that every list holding it sits below. An unmarked `allowed:
+  User[]` is a reference list, which the checker reports as not checked
+  yet. A bare kind in a requirement is the instance it binds: its
+  trigger's receiver, or else the first bare kind named, and a second is
+  flagged. `each`, `some`, and `one` reach other instances, and a scope
+  reaches them from the bound instance or an object: `child`,
+  `descendant`, `the parent`, `ancestor`, or a list's name, as in `each
+  archived File of the Drive`, which `child` needs when two owning lists
+  hold the kind; `parent` takes no quantifier, and each scope must
+  follow lists that connect its kinds. A state response over instances takes `each` or the
+  bound instance only. `entail verify` refuses a project with lists or
+  unions until it can hold instances.
+  A spec file names one `subject`, an object or a union, the only one its requirements make
   do or be something, and `object` lines for the others they read;
   naming an object brings its values, so values need no import. A short
   trigger, `when reading`, is the subject's own event, and another
