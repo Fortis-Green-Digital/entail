@@ -17,7 +17,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Definition, Diagnostic, PropertyKind, Related, Requirement, Response, Span, Spec,
+    Definition, Diagnostic, Enum, Object, PropertyKind, Related, Requirement, Response, Span, Spec,
+    Text,
 };
 
 mod ontology;
@@ -82,12 +83,23 @@ pub struct Listed<'a> {
     pub span: Span,
 }
 
+/// One pin a product in `entail.toml` lists, `owner.group = value`, at
+/// `span` in that file.
+#[derive(Debug, Clone)]
+pub struct Pinned<'a> {
+    pub owner: &'a str,
+    pub group: &'a str,
+    pub value: &'a str,
+    pub span: Span,
+}
+
 /// A diagnostic, with spans into `entail.toml`, for each of `listed` that
 /// is not an optional component in `sources`' ontology files, or that
-/// sits below an optional component its product does not list, in order
-/// of span. A product's components belong to no file, so they follow no
-/// imports: a component anywhere in the ontology counts.
-pub fn check_products(sources: &[Source], listed: &[Listed]) -> Vec<Diagnostic> {
+/// sits below an optional component its product does not list, and for
+/// each of `pinned` that is not a value of a `const` group, in order of
+/// span. A product's entries belong to no file, so they follow no
+/// imports: a component or group anywhere in the ontology counts.
+pub fn check_products(sources: &[Source], listed: &[Listed], pinned: &[Pinned]) -> Vec<Diagnostic> {
     let specs: Vec<Spec> = sources
         .iter()
         .filter(|s| s.role == Role::Ontology)
@@ -108,6 +120,7 @@ pub fn check_products(sources: &[Source], listed: &[Listed]) -> Vec<Diagnostic> 
             objects.push((name, object));
         }
     }
+    let by_name: BTreeMap<&str, &Object> = objects.iter().copied().collect();
     // Only a component whose type is an object has an owner; `entail
     // check` flags any other.
     for (name, object) in objects {
@@ -175,8 +188,98 @@ pub fn check_products(sources: &[Source], listed: &[Listed]) -> Vec<Diagnostic> 
             "list an optional component, one marked `has name?:` in its owner".to_string(),
         ));
     }
+    let enums: BTreeMap<&str, &Enum> = specs
+        .iter()
+        .flat_map(|s| &s.definitions)
+        .filter_map(|d| match d {
+            Definition::Enum(e) => Some((e.name.text.as_str(), e)),
+            Definition::Object(_) => None,
+        })
+        .rev()
+        .collect();
+    let mut refined: BTreeMap<(&str, &str), &[Text]> = BTreeMap::new();
+    for r in specs.iter().flat_map(|s| &s.refinements) {
+        let key = (r.enumeration.text.as_str(), r.value.text.as_str());
+        refined.entry(key).or_insert(&r.values);
+    }
+    for pin in pinned {
+        if let Some((message, label)) = pin_problem(pin, &by_name, &enums, &refined) {
+            found.push(Diagnostic {
+                message,
+                label,
+                span: pin.span.clone(),
+                related: Vec::new(),
+            });
+        }
+    }
     found.sort_by_key(|d| d.span.start);
     found
+}
+
+/// What is wrong with `pin`, as a message and a label, given the first
+/// object and enum of each name and the kinds each refinement lists, or
+/// `None` when it names a value of a `const` group.
+fn pin_problem(
+    pin: &Pinned,
+    objects: &BTreeMap<&str, &Object>,
+    enums: &BTreeMap<&str, &Enum>,
+    refined: &BTreeMap<(&str, &str), &[Text]>,
+) -> Option<(String, String)> {
+    let (owner, group, value) = (pin.owner, pin.group, pin.value);
+    let Some(object) = objects.get(owner) else {
+        return Some((
+            format!("`{owner}` is not an object the ontology defines"),
+            "pin a `const` group of an object, as `Owner.group = Value`".to_string(),
+        ));
+    };
+    let property = object.properties.iter().find(|p| p.name.text == group);
+    let const_label = || "pin a group marked `const` in its object's block".to_string();
+    let Some(property) = property else {
+        return Some((
+            format!("`{owner}` has no state group `{group}`"),
+            const_label(),
+        ));
+    };
+    // The group's own values, and for one typed by an enum, its name.
+    let (own, e): (Vec<&Text>, Option<&str>) = match &property.kind {
+        PropertyKind::Values(values) => (values.iter().collect(), None),
+        PropertyKind::Typed(e) => match enums.get(e.text.as_str()) {
+            Some(found) => (
+                found.values.iter().collect(),
+                Some(found.name.text.as_str()),
+            ),
+            None => (Vec::new(), None),
+        },
+        _ => {
+            return Some((
+                format!("`{owner}.{group}` is not a state group"),
+                const_label(),
+            ));
+        }
+    };
+    if !property.constant {
+        return Some((
+            format!("`{owner}.{group}` is not `const`, so no product can set it"),
+            const_label(),
+        ));
+    }
+    // A walk down from the group's own values, each value once.
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<&str> = own.iter().map(|v| v.text.as_str()).collect();
+    while let Some(at) = stack.pop() {
+        if at == value {
+            return None;
+        }
+        if seen.insert(at)
+            && let Some(kinds) = e.and_then(|e| refined.get(&(e, at)))
+        {
+            stack.extend(kinds.iter().map(|k| k.text.as_str()));
+        }
+    }
+    Some((
+        format!("`{value}` is not a value of `{owner}.{group}`"),
+        "pin one of its values, or a kind below one".to_string(),
+    ))
 }
 
 /// Checks one file on its own, as source 0, whatever it holds: its
@@ -782,6 +885,73 @@ mod tests {
     }
 
     #[test]
+    fn a_product_pins_only_a_value_of_a_const_group() {
+        let sources = [
+            ontology(
+                "a",
+                "enum Market = EU | US\nenum Market.EU = Germany | France\n\
+                 object T {\n  const market: Market\n  const tier = Gold | Free\n  \
+                 mode = On | Off\n  x()\n}",
+            ),
+            // A refinement elsewhere is flagged by `entail check`, and
+            // still read here, as every product's entry is.
+            ontology("b", "enum Market.US = Texas"),
+        ];
+        let entries = [
+            ("T", "market", "Germany"),
+            ("T", "market", "EU"),
+            ("T", "market", "Texas"),
+            ("T", "tier", "Gold"),
+            ("T", "market", "UK"),
+            ("T", "tier", "Silver"),
+            ("T", "mode", "On"),
+            ("T", "x", "On"),
+            ("T", "speed", "On"),
+            ("Market", "a", "B"),
+            ("Ghost", "a", "B"),
+        ];
+        let pinned: Vec<Pinned> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(owner, group, value))| Pinned {
+                owner,
+                group,
+                value,
+                // Out of order, so the result must be sorted.
+                span: 20 - i..21 - i,
+            })
+            .collect();
+        let found = check_products(&sources, &[], &pinned);
+        let shown: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (d.message.as_str(), d.label.as_str()))
+            .collect();
+        let not_const = "pin a group marked `const` in its object's block";
+        let object = "pin a `const` group of an object, as `Owner.group = Value`";
+        assert_eq!(
+            shown,
+            [
+                ("`Ghost` is not an object the ontology defines", object),
+                ("`Market` is not an object the ontology defines", object),
+                ("`T` has no state group `speed`", not_const),
+                ("`T.x` is not a state group", not_const),
+                (
+                    "`T.mode` is not `const`, so no product can set it",
+                    not_const
+                ),
+                (
+                    "`Silver` is not a value of `T.tier`",
+                    "pin one of its values, or a kind below one"
+                ),
+                (
+                    "`UK` is not a value of `T.market`",
+                    "pin one of its values, or a kind below one"
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_product_may_list_only_optional_components() {
         let sources = [
             ontology(
@@ -807,7 +977,7 @@ mod tests {
                 .collect()
         };
         let mut all = listed("full", &["D", "T", "E", "H", "On", "P", "L", "B"]);
-        let found = check_products(&sources, &all);
+        let found = check_products(&sources, &all, &[]);
         let shown: Vec<(usize, &str)> = found
             .iter()
             .map(|d| (d.span.start, d.message.as_str()))
@@ -835,7 +1005,7 @@ mod tests {
         // `B` sits below the optional `D`, which `full` lists, so passes;
         // a product without `D` is told to list it.
         all.extend(listed("bare", &["B"]));
-        let found = check_products(&sources, &all[all.len() - 1..]);
+        let found = check_products(&sources, &all[all.len() - 1..], &[]);
         let shown: Vec<(&str, &str)> = found
             .iter()
             .map(|d| (d.message.as_str(), d.label.as_str()))
@@ -848,13 +1018,13 @@ mod tests {
             )]
         );
         let both = [listed("p", &["D"]), listed("p", &["B"])].concat();
-        assert_eq!(check_products(&sources, &both), []);
+        assert_eq!(check_products(&sources, &both, &[]), []);
         // Another product's `D` does not count.
         let apart = [listed("p", &["D"]), listed("q", &["B"])].concat();
-        assert_eq!(check_products(&sources, &apart).len(), 1);
+        assert_eq!(check_products(&sources, &apart, &[]).len(), 1);
         // An enum marked as an optional component is still an enum.
         let wrong = [ontology("e", "object T { has h?: H }\nenum H = X")];
-        let found = check_products(&wrong, &listed("p", &["H"]));
+        let found = check_products(&wrong, &listed("p", &["H"]), &[]);
         assert_eq!(
             found[0].message,
             "product `p` lists `H`, which is an enum, not an optional component"
@@ -864,9 +1034,9 @@ mod tests {
             "c",
             "object A { has b?: B }\nobject B { has a: A }",
         )];
-        assert_eq!(check_products(&cycle, &listed("p", &["B"])), []);
+        assert_eq!(check_products(&cycle, &listed("p", &["B"]), &[]), []);
         let cycle = [ontology("c", "object A { has a?: A }")];
-        assert_eq!(check_products(&cycle, &listed("p", &["A"])), []);
+        assert_eq!(check_products(&cycle, &listed("p", &["A"]), &[]), []);
     }
 
     #[test]

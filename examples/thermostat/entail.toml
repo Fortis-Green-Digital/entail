@@ -7,8 +7,11 @@ base_iri = "https://example.com/thermostat#"
 specs = ["specs"]
 ontology = ["ontology"]
 
-# The products that ship, by name, with their optional components. Left
-# out, every optional component counts as shipping together.
+# The products that ship, by name, with their optional components and the
+# value they pin each `const` group to. A group a product leaves open is
+# checked for every value, fixed for each run. Left out, every optional
+# component counts as shipping together.
 [products]
-basic = []
+basic = ["Thermostat.market = US"]
+eu = ["Thermostat.market = EU"]
 with-display = ["Display"]

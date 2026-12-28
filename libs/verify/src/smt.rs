@@ -719,6 +719,7 @@ pub(crate) mod tests {
             subject: s("T"),
             name: s(name),
             values: values.map(s).into(),
+            constant: false,
         };
         Vec::from([group("Mode", ["On", "Off"]), group("Heat", ["Hot", "Cold"])])
     }
@@ -818,6 +819,7 @@ pub(crate) mod tests {
             subject: s("T"),
             name: s(name),
             values: values.iter().map(|v| s(v)).collect(),
+            constant: false,
         };
         Vec::from([
             group("Mode", &["Low", "High", "Off"]),

@@ -1,0 +1,22 @@
+enum Market = EU | US
+enum Market.EU = Germany | France
+object Thermostat {
+  const market: Market
+  const tier = Gold | Free
+  mode = On | Off
+  const heat()
+  const has display?: Display
+  const on e()
+  on reading()
+  log(Message)
+}
+object Display {}
+enum Message = Reading | Error
+subject Thermostat
+requirement A { where Thermostat is Germany and Thermostat is Gold when reading the Thermostat shall log Reading }
+requirement B { while Thermostat is EU when reading the Thermostat shall log Reading }
+requirement C { where Thermostat is On when reading the Thermostat shall log Reading }
+requirement D { when reading the Thermostat shall be US }
+requirement E { where Thermostat is EU and Display the Thermostat shall not log Reading }
+requirement F { where Thermostat is when reading the Thermostat shall log Reading }
+invariant G { where Thermostat is Free while Thermostat is On the Thermostat shall be On }

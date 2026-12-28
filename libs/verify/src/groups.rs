@@ -19,6 +19,9 @@ pub struct Group {
     pub name: String,
     /// Its values, in source order.
     pub values: Vec<String>,
+    /// Whether it is `const`: a product, never a requirement, decides it,
+    /// so it keeps its value through every step of a run.
+    pub constant: bool,
 }
 
 /// The groups of each subject that a state of `formals` names: the state
@@ -78,10 +81,68 @@ pub fn groups<'a>(
                 subject: String::from(subject),
                 name: property.name.text.clone(),
                 values: kept,
+                constant: property.constant,
             });
         }
     }
     found
+}
+
+/// The leaves of `groups` that a product's `pins` rule out, each pin a
+/// `const` group's subject, name, and the value the product gives it: the
+/// group's leaves that are not at or below that value, as `kinds` reads
+/// it. A pin of a group no requirement reads rules out nothing.
+pub fn ruled_out(groups: &[Group], kinds: &Kinds, pins: &[(&str, &str, &str)]) -> BTreeSet<Fact> {
+    let mut found = BTreeSet::new();
+    for &(subject, name, value) in pins {
+        let leaves = kinds.state(subject, value);
+        let group = groups
+            .iter()
+            .find(|g| g.subject == subject && g.name == name);
+        for other in group.into_iter().flat_map(|g| &g.values) {
+            if !leaves.contains(other) {
+                found.insert(Fact::State {
+                    subject: String::from(subject),
+                    value: other.clone(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// `formal` in a product whose pins rule out `facts`, which hold at no
+/// tick: each state its `where` and `while` clauses read keeps only the
+/// leaves the product allows, or `None` when one keeps none, since it then
+/// never applies. With [`restrict_groups`], each step of the product is
+/// judged as the original is, provided no response names a fact ruled
+/// out, as `entail check` holds for the `const` groups pins name.
+pub fn restrict(formal: &Formal, facts: &BTreeSet<Fact>) -> Option<Formal> {
+    let mut restricted = formal.clone();
+    for leaves in &mut restricted.scope {
+        leaves.retain(|fact| !facts.contains(fact));
+        if leaves.is_empty() {
+            return None;
+        }
+    }
+    Some(restricted)
+}
+
+/// `groups` in a product whose pins rule out `facts`: each keeps only the
+/// values the product allows, so one of them holds at each tick.
+pub fn restrict_groups(groups: &[Group], facts: &BTreeSet<Fact>) -> Vec<Group> {
+    let restricted = groups.iter().map(|group| {
+        let mut group = group.clone();
+        group.values.retain(|value| {
+            let fact = Fact::State {
+                subject: group.subject.clone(),
+                value: value.clone(),
+            };
+            !facts.contains(&fact)
+        });
+        group
+    });
+    restricted.collect()
 }
 
 /// The project's optional components, which decide the products a
@@ -216,6 +277,7 @@ fn index<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Vec<(&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::Trace;
     use alloc::string::ToString;
     use entail_dsl::Quantifier;
 
@@ -282,6 +344,116 @@ mod tests {
         let formals = [formal(&[], state("Pump", "On"))];
         assert_eq!(shown(ONTOLOGY, &formals), Vec::<String>::new());
         assert_eq!(shown(ONTOLOGY, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pin_rules_out_the_leaves_its_value_does_not_cover() {
+        let src = "enum Market = EU | US\nenum Market.EU = Germany | France\n\
+                   object T { const market: Market\n mode = On | Off }";
+        let (spec, _) = entail_dsl::parse(src);
+        let kinds = crate::kinds(&spec.definitions, &spec.refinements);
+        let formals = [formal(&[state("T", "US")], state("T", "On"))];
+        let groups = groups(&spec.definitions, &kinds, &formals);
+        assert!(groups[0].constant && !groups[1].constant);
+        let shown = |pins: &[(&str, &str, &str)]| -> Vec<String> {
+            let out = ruled_out(&groups, &kinds, pins).into_iter();
+            out.map(|f| match f {
+                Fact::State { value, .. } => value,
+                _ => panic!(),
+            })
+            .collect()
+        };
+        assert_eq!(shown(&[("T", "market", "EU")]), ["US"]);
+        assert_eq!(shown(&[("T", "market", "Germany")]), ["France", "US"]);
+        assert_eq!(shown(&[("T", "market", "US")]), ["France", "Germany"]);
+        // A pin of a group no requirement reads, or of another subject's.
+        assert_eq!(
+            shown(&[("T", "tier", "Gold"), ("U", "market", "EU")]),
+            Vec::<String>::new()
+        );
+        assert_eq!(shown(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_restricted_product_judges_each_of_its_steps_as_before() {
+        use crate::eval::{Verdict, applies, evaluate, moved};
+        use crate::smt::tests::{
+            groups, judged, kind_groups, kind_pool, kind_universe, pool, universe,
+        };
+        let ruled =
+            |values: &[&str]| -> BTreeSet<Fact> { values.iter().map(|v| state("T", v)).collect() };
+        let cases = [
+            (groups(), universe(), pool(), ruled(&["Cold"])),
+            (
+                kind_groups(),
+                kind_universe(),
+                kind_pool(),
+                ruled(&["High"]),
+            ),
+            (
+                kind_groups(),
+                kind_universe(),
+                kind_pool(),
+                ruled(&["Low", "Off"]),
+            ),
+        ];
+        let mut dropped = 0;
+        for (groups, universe, pool, facts) in cases {
+            let restricted = restrict_groups(&groups, &facts);
+            // The product's steps: none holds a fact it rules out.
+            let steps: Vec<&Trace> = universe
+                .iter()
+                .filter(|t| judged(&groups, t))
+                .filter(|t| t.ticks.iter().all(|tick| tick.is_disjoint(&facts)))
+                .collect();
+            for t in &steps {
+                assert!(judged(&restricted, t));
+            }
+            // A step that holds one leaves the restricted groups no value,
+            // so the encoding never finds it.
+            let excluded = universe
+                .iter()
+                .filter(|t| judged(&groups, t) && !steps.contains(t));
+            for t in excluded {
+                assert!(!judged(&restricted, t), "{t:?}");
+            }
+            // A response never names a `const` group, so never a fact a
+            // pin rules out.
+            let pool: Vec<&Formal> = pool
+                .iter()
+                .filter(|f| f.response.iter().all(|fact| !facts.contains(fact)))
+                .collect();
+            let narrowed: Vec<Option<Formal>> = pool.iter().map(|f| restrict(f, &facts)).collect();
+            dropped += narrowed.iter().filter(|r| r.is_none()).count();
+            for (formal, narrowed) in pool.iter().zip(&narrowed) {
+                for &t in &steps {
+                    let verdict = evaluate(formal, &groups, t);
+                    let (now, on) = match narrowed {
+                        Some(r) => (evaluate(r, &restricted, t), applies(r, t)),
+                        None => (Verdict::Holds, false),
+                    };
+                    assert_eq!(now, verdict, "{formal:?} {t:?}");
+                    assert_eq!(on, applies(formal, t), "{formal:?} {t:?}");
+                }
+            }
+            for (i, a) in pool.iter().enumerate().step_by(7) {
+                let original: Vec<Formal> = [*a, pool[(i * 5 + 3) % pool.len()]]
+                    .map(Formal::clone)
+                    .into();
+                let kept: Vec<Formal> = original
+                    .iter()
+                    .filter_map(|f| restrict(f, &facts))
+                    .collect();
+                for &t in &steps {
+                    assert_eq!(
+                        moved(&kept, &restricted, t).is_none(),
+                        moved(&original, &groups, t).is_none(),
+                        "{original:?} {t:?}"
+                    );
+                }
+            }
+        }
+        assert!(dropped > 0);
     }
 
     #[test]

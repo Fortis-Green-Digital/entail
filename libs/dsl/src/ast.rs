@@ -101,6 +101,9 @@ pub struct Refinement {
 pub struct Property {
     pub name: Text,
     pub kind: PropertyKind,
+    /// Whether it is written `const`: a state group that a product, never
+    /// a requirement, decides.
+    pub constant: bool,
     pub description: Option<Text>,
     pub span: Span,
 }
@@ -132,6 +135,9 @@ pub struct Requirement {
     pub id: Text,
     /// The optional objects of its `where` clause, joined with `and`.
     pub components: Vec<Text>,
+    /// The `const` states of its `where` clause, such as `Thermostat is
+    /// EU`, joined with `and` among its components.
+    pub configured: Vec<StateCondition>,
     /// The states of its `while` clause, joined with `and`.
     pub states: Vec<StateCondition>,
     /// Its `when` or `if … then` clause.

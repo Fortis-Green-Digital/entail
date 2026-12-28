@@ -199,6 +199,32 @@ fn at(at: &Text, message: String, label: &str, related: Vec<Related>) -> Diagnos
     }
 }
 
+/// A `const` state that a `while` reads, or, when `configured`, another
+/// state that a `where` reads, at `value` of `subject`.
+fn misread(subject: &Text, value: &Text, configured: bool) -> Diagnostic {
+    let (message, label) = if configured {
+        (
+            format!(
+                "`{}` is a state that can change in a run, so `where` cannot read it",
+                value.text
+            ),
+            format!(
+                "write `while {} is {}`; `where` reads `const` states, which a product decides",
+                subject.text, value.text
+            ),
+        )
+    } else {
+        (
+            format!(
+                "`{}` is a `const` state, so it is product configuration",
+                value.text
+            ),
+            format!("write `where {} is {}`", subject.text, value.text),
+        )
+    };
+    at(value, message, &label, Vec::new())
+}
+
 /// What a property is, as an author would say it.
 fn what(property: &Property) -> &'static str {
     match property.kind {
@@ -237,6 +263,10 @@ struct Ontology<'a> {
     properties: BTreeMap<(usize, &'a str), (&'a Property, Option<usize>)>,
     /// The values of each object's own state groups, `mode = A | B`.
     inline: BTreeMap<(usize, &'a str), &'a Text>,
+    /// The values of each object's `const` groups of its own values, and
+    /// the enums that type its `const` groups.
+    constant_values: BTreeSet<(usize, &'a str)>,
+    constant_enums: BTreeSet<(usize, usize)>,
     /// The enums that type each object's state groups.
     typed: Vec<BTreeSet<usize>>,
     /// The enums that have each value.
@@ -288,6 +318,9 @@ impl<'a> Ontology<'a> {
                         }
                         seen.values.insert(&value.text, (source, value));
                         self.inline.insert((object, &value.text), value);
+                        if property.constant {
+                            self.constant_values.insert((object, &value.text));
+                        }
                     }
                     None
                 }
@@ -296,6 +329,9 @@ impl<'a> Ontology<'a> {
                                  property for a component";
                     let e = names.enumeration(source, reference, label, self);
                     if let Some(e) = e {
+                        if property.constant && !seen.enums.contains_key(&e) {
+                            self.constant_enums.insert((object, e));
+                        }
                         self.typed_group(object, e, reference, &mut seen, names);
                     }
                     e
@@ -552,6 +588,16 @@ impl<'a> Ontology<'a> {
         // many groups costs nothing per lookup.
         let e = self.typing(object, value)?;
         Some(self.enum_values[&(e, value)])
+    }
+
+    /// Whether `value`, a value of `object`'s state groups, is in a
+    /// `const` one.
+    fn constant(&self, object: usize, value: &str) -> bool {
+        if self.inline.contains_key(&(object, value)) {
+            return self.constant_values.contains(&(object, value));
+        }
+        self.typing(object, value)
+            .is_some_and(|e| self.constant_enums.contains(&(object, e)))
     }
 
     /// The enum of the state group of `object` that has `value`, if a
@@ -977,7 +1023,9 @@ impl<'a> Names<'a> {
             covers,
             told: BTreeSet::new(),
         };
-        for condition in &requirement.states {
+        let configured = requirement.configured.iter().map(|c| (c, true));
+        let states = requirement.states.iter().map(|c| (c, false));
+        for (condition, configured) in configured.chain(states) {
             let reference = &condition.subject;
             let label = "a state's subject must be an object";
             let Some(object) = self.read(context, reference, label, ontology) else {
@@ -987,6 +1035,11 @@ impl<'a> Names<'a> {
             let value = &condition.value;
             if let Some((source, defined)) = ontology.value(object, &value.text) {
                 self.link(file, value, source, defined);
+                let constant = ontology.constant(object, &value.text);
+                if constant != configured {
+                    self.found
+                        .push((file, misread(reference, value, configured)));
+                }
             } else if !self.files[file].incomplete {
                 let message = format!("`{}` is not a state of `{}`", value.text, reference.text);
                 let label = "expected a value of one of its state groups";
@@ -1029,6 +1082,17 @@ impl<'a> Names<'a> {
                 let value = &written.name;
                 if let Some((source, defined)) = ontology.value(subject, &value.text) {
                     self.link(file, value, source, defined);
+                    if ontology.constant(subject, &value.text) {
+                        let message = format!(
+                            "`{}` is a `const` state: a product decides it, and no requirement \
+                             may set it",
+                            value.text
+                        );
+                        let label = "remove this response, or pin the value in a product in \
+                                     `entail.toml`";
+                        self.found
+                            .push((file, at(value, message, label, Vec::new())));
+                    }
                     let kinds = ontology.kinds_of_state(subject, &value.text);
                     self.quantified(file, negated, written, kinds, true);
                 } else if !self.files[file].incomplete {
@@ -1902,6 +1966,69 @@ mod tests {
                     "remove `some`: `shall not` rules out every kind of `Error`"
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn where_reads_const_states_and_nothing_sets_them() {
+        let src = "enum Market = EU | US\nenum Market.EU = Germany | France\n\
+                   object T {\n  const market: Market\n  const tier = Gold | Free\n  \
+                   mode = On | Off\n  on e()\n  x()\n}\nsubject T\n\
+                   requirement A { where T is Germany and T is Gold when e the T shall x }\n\
+                   requirement B { while T is EU when e the T shall x }\n\
+                   requirement C { where T is On when e the T shall x }\n\
+                   requirement D { when e the T shall be US }\n\
+                   requirement E { when e the T shall not be Free }\n\
+                   requirement F { where T is Ghost when e the T shall x }";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line(
+                    "`EU` is a `const` state, so it is product configuration",
+                    "EU",
+                    "write `where T is EU`"
+                ),
+                line(
+                    "`On` is a state that can change in a run, so `where` cannot read it",
+                    "On",
+                    "write `while T is On`; `where` reads `const` states, which a product decides"
+                ),
+                line(
+                    "`US` is a `const` state: a product decides it, and no requirement may set it",
+                    "US",
+                    "remove this response, or pin the value in a product in `entail.toml`"
+                ),
+                line(
+                    "`Free` is a `const` state: a product decides it, and no requirement may \
+                     set it",
+                    "Free",
+                    "remove this response, or pin the value in a product in `entail.toml`"
+                ),
+                line(
+                    "`Ghost` is not a state of `T`",
+                    "Ghost",
+                    "expected a value of one of its state groups"
+                ),
+                line("", "T", "the object is defined here"),
+            ]
+        );
+        // A `where` state's object is read like a `while` state's: named in
+        // the file, and covered by `where` when it is optional.
+        let src = spec(
+            "Thermostat",
+            "requirement A { where Display is Lit when reading the Thermostat shall heat }",
+        );
+        let found = brief(&src);
+        assert!(
+            found.contains(&pair("`Display` is not named in this file", "Display")),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&pair(
+                "`Display` is optional, so this requirement needs `where Display`",
+                "Display"
+            )),
+            "{found:?}"
         );
     }
 

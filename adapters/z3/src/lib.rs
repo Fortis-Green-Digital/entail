@@ -306,6 +306,7 @@ mod tests {
             subject: "T".to_string(),
             name: "Mode".to_string(),
             values: Vec::from(["On".to_string(), "Off".to_string()]),
+            constant: false,
         }
     }
 

@@ -252,6 +252,7 @@ mod tests {
             subject: s("T"),
             name: s("Mode"),
             values: vec![s("On"), s("Off")],
+            constant: false,
         }
     }
 
@@ -317,6 +318,7 @@ mod tests {
             subject: s("T"),
             name: s("Heat"),
             values: vec![s("Hot"), s("Cold")],
+            constant: false,
         };
         let groups = [mode(), heat];
         let f = formal(None, &[state("T", "On")], false, state("T", "Hot"));
@@ -438,6 +440,7 @@ mod tests {
             subject: s("T"),
             name: s("Mode"),
             values: vec![s("Low"), s("High"), s("Off")],
+            constant: false,
         }];
         let on = || vec![state("T", "Low"), state("T", "High")];
         let log = |value: &str| Fact::Action {

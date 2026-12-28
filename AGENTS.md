@@ -264,9 +264,23 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   (exactly one); `shall be` takes only `some`, since a state holds one
   value. A requirement that names any value of a group sets the group,
   so the frame rule frees it. A requirement applies only in products with
-  every optional object it names, and must say `where` for each one,
+  every optional object it names, and pins that can meet its `where`
+  states, and must say `where` for each optional object,
   except the file's subject, which counts as one. The system sets every
-  state group. In the verifier each group holds exactly one value at
+  state group but a `const` one, such as `const market = EU | US`, which
+  is product configuration: no requirement sets it, so the frame rule
+  keeps it through every step, `where Thermostat is EU` reads it in the
+  pre-state, as `formalize` reads a `while` state, and `while` may not.
+  A product may pin it; one that leaves it open is checked for every
+  value, one per run, so the CLI also asks `contradiction` once per leaf
+  of each open `const` group, and a conflict note names a `const` value
+  only when every product it is in starts there. The CLI applies a
+  product's pins with `ruled_out`, `restrict`, and `restrict_groups`:
+  each pinned group keeps only the leaves its value covers, each
+  requirement's states keep only those, and a requirement whose `where`
+  keeps none is not in the product, so the encoding needs no pins. Products with the same
+  requirements share one check only when they rule out the same facts.
+  In the verifier each group holds exactly one value at
   both ticks of a step: `groups` collects a subject's groups,
   `Encoding::exclusive` asserts it, and `evaluate` reports a step that
   breaks it as `NotOneValue` instead of judging it, as it does for two
@@ -303,11 +317,14 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   ending in `#` or `/`, only IRI characters), `[paths] specs` and
   `ontology`, defaulting to `["specs"]` and `["ontology"]`, and an optional
   `[products]` table naming each product that ships with its optional
-  components, such as `with-display = ["Display"]`; ontology roots may not
+  components and pins, such as `with-display = ["Display"]` and `eu =
+  ["Thermostat.market = EU"]`, an entry with `=` being a pin; a product
+  sets each group once; ontology roots may not
   overlap, so each file has one module name. Every name a product lists
   must be an optional component the ontology defines, whatever the
   imports, and a product that lists one below another optional component
-  must list that one too. Only a run over the
+  must list that one too, and every pin must give a `const` group one of
+  its values or a kind below one. Only a run over the
   whole project checks that, since named files load only what they import,
   and the run then reports `entail.toml` as a file of its own. With no files, `entail
   check` finds `entail.toml` in the current directory or a parent and checks
@@ -452,12 +469,13 @@ in its project.
 
 `entail verify --format json` prints `{"products", "files"}`: each
 product's `name` (null for the one with every optional component),
-sorted `components`,
+sorted `components`, `pins` from `Owner.group` to value,
 `conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
 none proven, or `"empty"` when it has no requirement to check), and
 each file with findings as `{"path",
 "findings"}`, sorted by path. A finding is a diagnostic as above plus
-`severity` (`"error"` or `"warning"`) and `notes`, such as the state a
+`severity` (`"error"` or `"warning"`) and `notes`, such as the value of
+each `const` group a conflict starts from, the state a
 conflict starts from and each state that keeps its value because no
 requirement that applies in the step sets it. A conflict's message names its event, as in "`A` and
 `B` conflict on `E`"; invariants no state meets "contradict". A

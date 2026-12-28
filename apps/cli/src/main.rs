@@ -125,6 +125,8 @@ struct JsonProduct {
     name: Option<String>,
     /// Its components, sorted.
     components: Vec<String>,
+    /// The value it pins each `const` group to, by `Owner.group`.
+    pins: BTreeMap<String, String>,
     /// `"none"`, `"found"`, `"unknown"` when none was found but none
     /// proven either, or `"empty"` when it has no
     /// requirement to check.
@@ -735,7 +737,7 @@ fn check_group(group: &Group, cwd: &Path, open: &Open, found: &mut Found) {
 }
 
 /// A diagnostic for each component a product lists that the project does not
-/// define as a component.
+/// define as a component, and each pin of what is not a `const` group's value.
 fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Diagnostic> {
     let listed: Vec<entail_check::Listed> = products
         .iter()
@@ -749,7 +751,18 @@ fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Dia
                 })
         })
         .collect();
-    entail_check::check_products(sources, &listed)
+    let pinned: Vec<entail_check::Pinned> = products
+        .iter()
+        .flat_map(|p| {
+            p.pins.iter().map(|pin| entail_check::Pinned {
+                owner: &pin.owner,
+                group: &pin.group,
+                value: &pin.value,
+                span: pin.span.clone(),
+            })
+        })
+        .collect();
+    entail_check::check_products(sources, &listed, &pinned)
 }
 
 /// Writes every entry to `err`, with each problem's source, in colour if
@@ -841,6 +854,7 @@ fn json_verified(files: &[File], verified: &Verified) -> JsonVerified {
     let products = verified.products.iter().map(|p| JsonProduct {
         name: p.name.clone(),
         components: p.components.iter().cloned().collect(),
+        pins: p.pins.clone(),
         conflict: match p.outcome {
             verify::Outcome::Clear => "none",
             verify::Outcome::Conflict => "found",
@@ -1041,7 +1055,7 @@ pub(crate) mod tests {
         assert_eq!(
             json["products"],
             serde_json::json!([
-                {"name": null, "components": ["D"], "conflict": "found"}
+                {"name": null, "components": ["D"], "pins": {}, "conflict": "found"}
             ])
         );
         let file = &json["files"][0];

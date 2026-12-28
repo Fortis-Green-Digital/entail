@@ -330,7 +330,8 @@ struct Condition {
 
 #[derive(Clone)]
 enum Clause {
-    Where(Vec<Text>),
+    /// Each optional component, and each `const` state.
+    Where(Vec<Text>, Vec<StateCondition>),
     /// Each state, with any timing after it.
     While(Vec<(StateCondition, Option<RawTiming>)>),
     When(EventName),
@@ -343,7 +344,7 @@ impl Clause {
     /// come in. `when` and `if` share a place: a requirement has only one.
     fn keyword(&self) -> (&'static str, u8) {
         match self {
-            Self::Where(_) => ("where", 0),
+            Self::Where(..) => ("where", 0),
             Self::While(_) => ("while", 1),
             Self::When(_) => ("when", 2),
             Self::If(..) => ("if", 2),
@@ -372,6 +373,7 @@ fn requirement(
     // What it says about timings, which does not drop it.
     let mut timings = Vec::new();
     let mut components = Vec::new();
+    let mut configured = Vec::new();
     let mut states = Vec::new();
     let mut trigger = None;
     // The clause furthest along the order so far: its keyword, place, and span.
@@ -414,7 +416,10 @@ fn requirement(
         // not reveal new errors. Any diagnostic but a timing's drops the
         // requirement, so what it stores here does not matter then.
         match clause {
-            Clause::Where(names) => components = names,
+            Clause::Where(names, pins) => {
+                components = names;
+                configured = pins;
+            }
             Clause::While(timed) => {
                 for (state, time) in timed {
                     if let Some(time) = time {
@@ -469,6 +474,7 @@ fn requirement(
         invariant: draft.invariant,
         id: draft.id,
         components,
+        configured,
         states,
         trigger,
         system: draft.system,
@@ -645,16 +651,32 @@ where
     // Clauses parse in any order and number, so `requirement` can say what
     // is wrong with them rather than what token was expected.
     let condition = choice((
+        // An optional component, or `Object is Value` for a `const` state.
         at(Keyword::Where)
             .then(
                 name.labelled(OBJECT_NAME)
+                    .then(
+                        just(keyword(Keyword::Is))
+                            .ignore_then(name.labelled(VALUE_NAME))
+                            .or_not(),
+                    )
                     .separated_by(and)
                     .at_least(1)
-                    .collect(),
+                    .collect::<Vec<_>>(),
             )
-            .map(|(keyword, components)| Condition {
-                keyword,
-                clause: Clause::Where(components),
+            .map(|(keyword, items)| {
+                let mut components = Vec::new();
+                let mut configured = Vec::new();
+                for (subject, value) in items {
+                    match value {
+                        None => components.push(subject),
+                        Some(value) => configured.push(StateCondition { subject, value }),
+                    }
+                }
+                Condition {
+                    keyword,
+                    clause: Clause::Where(components, configured),
+                }
             }),
         at(Keyword::While)
             .then(state.separated_by(and).at_least(1).collect())
@@ -887,35 +909,48 @@ where
                 (PropertyKind::Component { object, optional }, Vec::new()),
             )
         });
-    // `input` before a property parses only for its diagnostic.
+    // `input` before a property parses only for its diagnostic, and
+    // `const` marks a state group a product decides.
     let property = attribute
         .repeated()
         .collect::<Vec<_>>()
         .then(span_of(keyword(Keyword::Input)).or_not())
+        .then(span_of(keyword(Keyword::Const)).or_not())
         .then(choice((
             event,
             component,
             name.labelled(PROPERTY_NAME).then(shaped),
         )))
-        .map_with(|((attributes, input), (name, (kind, mut problems))), e| {
-            if let Some(span) = input {
-                problems.push(problem(
-                    span,
-                    "entail has no input states".to_string(),
-                    "remove `input`; to record a change the system does not make, add an \
+        .map_with(
+            |(((attributes, input), constant), (name, (kind, mut problems))), e| {
+                let state = matches!(kind, PropertyKind::Values(_) | PropertyKind::Typed(_));
+                if let Some(span) = constant.clone().filter(|_| !state) {
+                    problems.push(problem(
+                        span,
+                        "only a state group can be `const`".to_string(),
+                        "remove `const`".to_string(),
+                    ));
+                }
+                if let Some(span) = input {
+                    problems.push(problem(
+                        span,
+                        "entail has no input states".to_string(),
+                        "remove `input`; to record a change the system does not make, add an \
                      `on` event and a requirement that sets the state when it occurs"
-                        .to_string(),
-                ));
-            }
-            let [description] = keys(attributes, DEFINITION_KEYS, &mut problems);
-            let property = Property {
-                name,
-                kind,
-                description,
-                span: SimpleSpan::into_range(e.span()),
-            };
-            (Some(property), problems)
-        });
+                            .to_string(),
+                    ));
+                }
+                let [description] = keys(attributes, DEFINITION_KEYS, &mut problems);
+                let property = Property {
+                    name,
+                    kind,
+                    constant: constant.is_some(),
+                    description,
+                    span: SimpleSpan::into_range(e.span()),
+                };
+                (Some(property), problems)
+            },
+        );
     // Attributes with no property after them, at the block's end or before
     // an item keyword, are reported where they stand.
     let dangling = attribute
@@ -1257,12 +1292,18 @@ mod tests {
 
     #[test]
     fn parses_every_condition_in_the_canonical_order() {
-        let src = "requirement A { where Display and Remote \
+        let src = "requirement A { where Display and T is EU and Remote and Door is Shut \
                    while the T is Heating and Door is Open \
                    when ReadingArrives the T shall log Reading }";
         let req = one(src);
         let components: Vec<&str> = req.components.iter().map(|f| at(src, f)).collect();
         assert_eq!(components, ["Display", "Remote"]);
+        let configured: Vec<(&str, &str)> = req
+            .configured
+            .iter()
+            .map(|s| (at(src, &s.subject), at(src, &s.value)))
+            .collect();
+        assert_eq!(configured, [("T", "EU"), ("Door", "Shut")]);
         let states: Vec<(&str, &str)> = req
             .states
             .iter()
@@ -1720,7 +1761,7 @@ mod tests {
         let src = "requirement A { where F oops }";
         assert_eq!(
             broken(src)[0].label,
-            "expected `and` or a `where`, `while`, `when`, or `if` clause or `the`"
+            "expected `is` or `and` or a `where`, `while`, `when`, or `if` clause or `the`"
         );
     }
 
@@ -2085,6 +2126,8 @@ enum Message = Reading | Error
 object Thermostat {
   health: Health
   mode = Idle | Heating
+  const market = EU | US
+  const tier: Tier
   #[description = "the power switch"]
   heat()
   log(Message)
@@ -2122,6 +2165,11 @@ object Display {}
                     }
                     PropertyKind::Event => "on".to_string(),
                 };
+                let kind = if p.constant {
+                    format!("const {kind}")
+                } else {
+                    kind
+                };
                 (p.name.text.as_str(), kind)
             })
             .collect()
@@ -2154,6 +2202,8 @@ object Display {}
             [
                 ("health", ": Health".to_string()),
                 ("mode", "= Idle | Heating".to_string()),
+                ("market", "const = EU | US".to_string()),
+                ("tier", "const : Tier".to_string()),
                 ("heat", "()".to_string()),
                 ("log", "(Message)".to_string()),
                 ("reading", "on".to_string()),
@@ -2168,7 +2218,7 @@ object Display {}
         );
         assert!(at(&thermostat.span).starts_with("object Thermostat {"));
         assert!(at(&thermostat.span).ends_with('}'));
-        let heat = &thermostat.properties[2];
+        let heat = &thermostat.properties[4];
         assert_eq!(heat.description.as_ref().unwrap().text, "the power switch");
         assert_eq!(
             at(&heat.span),
@@ -2321,6 +2371,22 @@ object Display {}
         );
         let (_, diagnostics) = parse("object A { #[note = \"x\"] m = X }");
         assert_eq!(diagnostics[0].label, "expected `description`");
+    }
+
+    #[test]
+    fn only_a_state_group_can_be_const() {
+        let src = "object T {\n  const heat()\n  const has d: D\n  const on e()\n  const m = A }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["const", "const", "const"]);
+        assert!(diagnostics.iter().all(
+            |d| d.message == "only a state group can be `const`" && d.label == "remove `const`"
+        ));
+        let constant: Vec<bool> = object(&spec, 0)
+            .properties
+            .iter()
+            .map(|p| p.constant)
+            .collect();
+        assert_eq!(constant, [true, true, true, true]);
     }
 
     #[test]

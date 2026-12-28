@@ -49,7 +49,7 @@ pub use conflict::{Conflict, Contradiction, conflict, contradiction};
 pub use entail_dsl::Quantifier;
 pub use eval::{Trace, Verdict, applies, evaluate, moved};
 pub use formal::{Fact, Formal, events, formalize};
-pub use groups::{Group, Optional, groups, optional};
+pub use groups::{Group, Optional, groups, optional, restrict, restrict_groups, ruled_out};
 pub use kinds::{Kinds, kinds};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Solver, Vacuity, vacuity};

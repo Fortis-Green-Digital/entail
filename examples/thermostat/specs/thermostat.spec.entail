@@ -40,6 +40,15 @@ requirement THERM-007 { when sensorFault the Thermostat shall be Faulted }
 // each step.
 requirement THERM-010 { while Thermostat is Off the Thermostat shall not heat }
 
+// Optional feature. `where` reads how the product is built: a `const`
+// state, which `entail.toml` pins per product, or an optional component.
+#[note = "EU product rules ask for a fault record"]
+requirement THERM-013 {
+  where Thermostat is EU
+  when sensorFault
+  the Thermostat shall log some Error
+}
+
 // Reset turns the Thermostat back on and clears the fault; its mode stays.
 requirement THERM-011 { when reset the Thermostat shall be On }
 requirement THERM-012 { when reset the Thermostat shall be Healthy }

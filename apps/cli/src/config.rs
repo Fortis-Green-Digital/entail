@@ -22,12 +22,45 @@ pub struct Project {
     pub products: Vec<Product>,
 }
 
-/// One product a project ships, and its components.
+/// One product a project ships: its components and its pins.
 pub struct Product {
     /// Its key in `[products]`.
     pub name: String,
     /// Each component's name, with its span in `entail.toml`.
     pub components: Vec<(String, Range<usize>)>,
+    /// Each `const` group it pins, from entries such as
+    /// `"Thermostat.market = EU"`.
+    pub pins: Vec<Pin>,
+}
+
+/// `Owner.group = Value` in a product: the product gives the `const`
+/// group that value in every state.
+pub struct Pin {
+    /// The object whose group it is.
+    pub owner: String,
+    /// The `const` group's name.
+    pub group: String,
+    /// The value it gives the group, which may have kinds below it.
+    pub value: String,
+    /// The entry's span in `entail.toml`.
+    pub span: Range<usize>,
+}
+
+/// The pin `entry` writes, as owner, group, and value, if it is one.
+fn pin(entry: &str) -> Option<(&str, &str, &str)> {
+    let (left, value) = entry.split_once('=')?;
+    let (owner, group) = left.trim().split_once('.')?;
+    let name = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    };
+    let value = value.trim();
+    [owner, group, value]
+        .into_iter()
+        .all(name)
+        .then_some((owner, group, value))
 }
 
 /// The `entail.toml` in `dir` or the nearest of its parents, as cargo finds
@@ -153,9 +186,43 @@ fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Ve
         let name = name.into_inner();
         let mut seen: BTreeMap<String, Range<usize>> = BTreeMap::new();
         let mut kept = Vec::new();
+        let mut pins: Vec<Pin> = Vec::new();
         for component in components {
             let span = component.span();
             let component = component.into_inner();
+            if component.contains('=') {
+                let Some((owner, group, value)) = pin(&component) else {
+                    problems.push(Diagnostic {
+                        message: format!("`{component}` is neither a component nor a pin"),
+                        label: "write a pin as `Owner.group = Value`, as in \
+                                `\"Thermostat.market = EU\"`"
+                            .to_string(),
+                        span,
+                        related: Vec::new(),
+                    });
+                    continue;
+                };
+                if let Some(first) = pins.iter().find(|p| p.owner == owner && p.group == group) {
+                    problems.push(Diagnostic {
+                        message: format!("`{owner}.{group}` is set twice in product `{name}`"),
+                        label: "a product sets each `const` group once".to_string(),
+                        span,
+                        related: Vec::from([Related {
+                            source: 0,
+                            span: first.span.clone(),
+                            label: "set here".to_string(),
+                        }]),
+                    });
+                    continue;
+                }
+                pins.push(Pin {
+                    owner: owner.to_string(),
+                    group: group.to_string(),
+                    value: value.to_string(),
+                    span,
+                });
+                continue;
+            }
             if let Some(first) = seen.get(&component) {
                 problems.push(Diagnostic {
                     message: format!("`{component}` is listed twice in product `{name}`"),
@@ -175,6 +242,7 @@ fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Ve
         products.push(Product {
             name,
             components: kept,
+            pins,
         });
     }
     products
@@ -634,6 +702,64 @@ mod tests {
         assert_eq!(
             problems(&dir, &text)[0].1,
             "write a list of folders, such as `[\"specs\"]`"
+        );
+    }
+
+    #[test]
+    fn reads_each_pin_of_a_const_group() {
+        let dir = tree("config-pins", &[]);
+        let text = "[project]\nbase_iri = \"x:#\"\n[products]\n\
+                    eu = [\"Display\", \" Thermostat.market= EU \", \"T.tier = Gold\", \"T.heat_mode = Low-Power\"]\n";
+        let products = parse(&dir, text).ok().unwrap().products;
+        let pins: Vec<(&str, &str, &str, &str)> = products[0]
+            .pins
+            .iter()
+            .map(|p| {
+                (
+                    p.owner.as_str(),
+                    p.group.as_str(),
+                    p.value.as_str(),
+                    &text[p.span.clone()],
+                )
+            })
+            .collect();
+        assert_eq!(
+            pins,
+            [
+                ("Thermostat", "market", "EU", "\" Thermostat.market= EU \""),
+                ("T", "tier", "Gold", "\"T.tier = Gold\""),
+                ("T", "heat_mode", "Low-Power", "\"T.heat_mode = Low-Power\""),
+            ]
+        );
+        assert_eq!(products[0].components.len(), 1);
+        let text = "[project]\nbase_iri = \"x:#\"\n[products]\n\
+                    eu = [\"T.m = A\", \"T.m = B\", \"T = A\", \"T.m = \", \"T.m.x = A\", \"T. = A\", \"T.m = A B\"]\n";
+        let Err(found) = parse(&dir, text) else {
+            panic!();
+        };
+        let shown: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (d.message.as_str(), &text[d.span.clone()]))
+            .collect();
+        let neither = |entry: &'static str| -> String {
+            format!("`{entry}` is neither a component nor a pin")
+        };
+        assert_eq!(
+            shown,
+            [
+                ("`T.m` is set twice in product `eu`", "\"T.m = B\""),
+                (neither("T = A").as_str(), "\"T = A\""),
+                (neither("T.m = ").as_str(), "\"T.m = \""),
+                (neither("T.m.x = A").as_str(), "\"T.m.x = A\""),
+                (neither("T. = A").as_str(), "\"T. = A\""),
+                (neither("T.m = A B").as_str(), "\"T.m = A B\""),
+            ]
+        );
+        assert_eq!(found[0].label, "a product sets each `const` group once");
+        assert_eq!(&text[found[0].related[0].span.clone()], "\"T.m = A\"");
+        assert_eq!(
+            found[1].label,
+            "write a pin as `Owner.group = Value`, as in `\"Thermostat.market = EU\"`"
         );
     }
 

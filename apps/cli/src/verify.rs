@@ -8,6 +8,7 @@
 //! requirements can be met in runs of any length. What it finds comes back
 //! as [`Finding`]s at requirement IDs, which the caller prints.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
@@ -62,6 +63,8 @@ pub struct Checked {
     pub name: Option<String>,
     /// The components it ships.
     pub components: BTreeSet<String>,
+    /// The value it gives each `const` group it pins, by `Owner.group`.
+    pub pins: BTreeMap<String, String>,
     /// What its conflict checks found.
     pub outcome: Outcome,
 }
@@ -103,6 +106,8 @@ struct Found {
     /// The state the step starts from, written out, or empty for invariants
     /// no state meets.
     state: String,
+    /// The value of each `const` group the step starts from, as notes.
+    settings: Vec<String>,
     /// A note for each group that keeps its value, because no requirement
     /// that applies in the step sets it, and so blocks the step.
     frames: Vec<String>,
@@ -168,7 +173,10 @@ where
     // conflict kept from being asked. Products with the same requirements
     // share one check, because components that no requirement names change
     // nothing.
-    let mut done: BTreeMap<Vec<usize>, (Outcome, Vec<Key>, Vec<usize>)> = BTreeMap::new();
+    // Products with the same requirements and pins share one check, so the
+    // cache is keyed on the facts the pins rule out as well.
+    type Shared = (Vec<usize>, BTreeSet<Fact>);
+    let mut done: BTreeMap<Shared, (Outcome, Vec<Key>, Vec<usize>)> = BTreeMap::new();
     // For each kept requirement, whether it applied in some product,
     // whether a product had it, whether a check could not decide, whether
     // a product found it can never apply there, whether one of those had
@@ -184,16 +192,31 @@ where
     let mut sure = vec![false; kept.len()];
     let mut unasked: Vec<Vec<Option<String>>> = vec![Vec::new(); kept.len()];
     let mut checked = Vec::new();
-    for (name, components) in products(project, &optional) {
+    for (name, components, pins) in products(project, &optional) {
+        // What the product's pins rule out holds at no tick, so each
+        // requirement and group keeps only what the product allows, and a
+        // requirement whose `where` the pins never meet is not in it.
+        let pinned: Vec<(&str, &str, &str)> = pins
+            .iter()
+            .map(|(o, g, v)| (o.as_str(), g.as_str(), v.as_str()))
+            .collect();
+        let ruled_out = entail_verify::ruled_out(&groups, &kinds, &pinned);
+        let groups = entail_verify::restrict_groups(&groups, &ruled_out);
+        let restricted: Vec<Option<Formal>> = formals
+            .iter()
+            .map(|f| entail_verify::restrict(f, &ruled_out))
+            .collect();
         let members: Vec<usize> = (0..kept.len())
             .filter(|&i| {
-                kept[i]
-                    .formal
-                    .components
-                    .iter()
-                    .all(|f| components.contains(f))
+                let has = |f: &String| components.contains(f);
+                restricted[i].is_some() && kept[i].formal.components.iter().all(has)
             })
             .collect();
+        let pins: BTreeMap<String, String> = pins
+            .into_iter()
+            .map(|(o, g, v)| (format!("{o}.{g}"), v))
+            .collect();
+        let shared = (members.clone(), ruled_out);
         for &i in &members {
             included[i] = true;
         }
@@ -201,7 +224,7 @@ where
             if members.is_empty() {
                 break 'check Outcome::Empty;
             }
-            if let Some((outcome, keys, blocked)) = done.get(&members) {
+            if let Some((outcome, keys, blocked)) = done.get(&shared) {
                 for key in keys {
                     if let Some(found) = conflicts.get_mut(key) {
                         found.products.push(name.clone());
@@ -212,7 +235,10 @@ where
                 }
                 break 'check *outcome;
             }
-            let chosen: Vec<Formal> = members.iter().map(|&i| formals[i].clone()).collect();
+            let chosen: Vec<Formal> = members
+                .iter()
+                .flat_map(|&i| restricted[i].clone())
+                .collect();
             let global =
                 |local: &[usize]| -> Vec<usize> { local.iter().map(|&i| members[i]).collect() };
             let mut keys = Vec::new();
@@ -222,7 +248,71 @@ where
             let found = entail_verify::contradiction(&chosen, &groups, &components, solver)
                 .map_err(fail)?;
             match found {
-                Contradiction::None { .. } => {}
+                Contradiction::None { .. } => {
+                    // A run keeps each `const` group's value, so invariants
+                    // that no state meets with one value contradict, even
+                    // when another value lets them hold: ask again for each
+                    // leaf of each `const` group. A pinned group's one leaf
+                    // asks the question above again.
+                    let open = groups.iter().filter(|g| g.constant);
+                    for group in open {
+                        for value in &group.values {
+                            let others = group.values.iter().filter(|v| *v != value);
+                            let facts: BTreeSet<Fact> = others
+                                .map(|v| Fact::State {
+                                    subject: group.subject.clone(),
+                                    value: v.clone(),
+                                })
+                                .collect();
+                            // Each requirement still in, by its index in `chosen`.
+                            let (at, local): (Vec<usize>, Vec<Formal>) = chosen
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, f)| {
+                                    entail_verify::restrict(f, &facts).map(|f| (i, f))
+                                })
+                                .unzip();
+                            let narrowed = entail_verify::restrict_groups(&groups, &facts);
+                            let found = entail_verify::contradiction(
+                                &local,
+                                &narrowed,
+                                &components,
+                                solver,
+                            )
+                            .map_err(fail)?;
+                            let back = |found: &[usize]| -> Vec<usize> {
+                                let positions: Vec<usize> = found.iter().map(|&i| at[i]).collect();
+                                global(&positions)
+                            };
+                            match found {
+                                Contradiction::None { .. } => {}
+                                Contradiction::Unknown => {
+                                    doubts.insert(None);
+                                }
+                                Contradiction::Mismatch { .. } => return Err(mismatch()),
+                                Contradiction::Found {
+                                    requirements,
+                                    undecided,
+                                } => {
+                                    let key = (back(&requirements), None);
+                                    let setting = format!(
+                                        "with `{}.{}` = {value}",
+                                        group.subject, group.name
+                                    );
+                                    let found = Found {
+                                        state: String::new(),
+                                        settings: Vec::from([setting]),
+                                        frames: Vec::new(),
+                                        undecided: back(&undecided),
+                                        products: Vec::new(),
+                                    };
+                                    record(&mut conflicts, &key, found, &name);
+                                    keys.push(key);
+                                }
+                            }
+                        }
+                    }
+                }
                 Contradiction::Unknown => {
                     doubts.insert(None);
                 }
@@ -234,12 +324,12 @@ where
                     let key = (global(&requirements), None);
                     let found = Found {
                         state: String::new(),
+                        settings: Vec::new(),
                         frames: Vec::new(),
                         undecided: global(&undecided),
                         products: Vec::new(),
                     };
-                    let entry = conflicts.entry(key.clone()).or_insert(found);
-                    entry.products.push(name.clone());
+                    record(&mut conflicts, &key, found, &name);
                     keys.push(key);
                 }
             }
@@ -266,19 +356,22 @@ where
                         framed,
                         witness,
                     } => {
+                        // No requirement may set a `const` group, so blaming
+                        // its frame would ask for a fix the checker forbids.
                         let frames = framed
                             .iter()
+                            .filter(|&&g| !groups[g].constant)
                             .map(|&g| kept_note(&groups[g], &witness, &event))
                             .collect();
                         let key = (global(&requirements), Some(event));
                         let found = Found {
-                            state: state(&witness),
+                            state: state(&witness, &groups),
+                            settings: settings(&witness, &groups),
                             frames,
                             undecided: global(&undecided),
                             products: Vec::new(),
                         };
-                        let entry = conflicts.entry(key.clone()).or_insert(found);
-                        entry.products.push(name.clone());
+                        record(&mut conflicts, &key, found, &name);
                         keys.push(key);
                     }
                 }
@@ -339,12 +432,13 @@ where
             for &i in &blocked {
                 unasked[i].push(name.clone());
             }
-            done.insert(members.clone(), (outcome, keys, blocked));
+            done.insert(shared, (outcome, keys, blocked));
             outcome
         };
         checked.push(Checked {
             name,
             components,
+            pins,
             outcome,
         });
     }
@@ -355,7 +449,8 @@ where
     }
     for (i, k) in kept.iter().enumerate() {
         let finding = if !included[i] {
-            let label = "list a product with all of its `where` components in `[products]`";
+            let label = "list a product with all of its `where` components, and pins that \
+                         meet its `where` states, in `[products]`";
             warning(k.file, &k.id, "is in no product", label.into())
         } else if applied[i] || conflicting.contains(&i) {
             continue;
@@ -397,19 +492,26 @@ where
     })
 }
 
-/// The products to check, each with its name and components: those
-/// `[products]` lists, or one with every optional component, given
-/// `optional`.
+/// A product's pins, each as a `const` group's owner, name, and value.
+type Pins = Vec<(String, String, String)>;
+
+/// The products to check, each with its name, components, and pins: those
+/// `[products]` lists, or one with every optional component and no pins,
+/// given `optional`.
 fn products(
     project: &Project,
     optional: &entail_verify::Optional,
-) -> Vec<(Option<String>, BTreeSet<String>)> {
+) -> Vec<(Option<String>, BTreeSet<String>, Pins)> {
     if project.products.is_empty() {
-        return Vec::from([(None, optional.components())]);
+        return Vec::from([(None, optional.components(), Vec::new())]);
     }
     let listed = project.products.iter().map(|p| {
         let components = p.components.iter().map(|(c, _)| c.clone()).collect();
-        (Some(p.name.clone()), components)
+        let pins = p
+            .pins
+            .iter()
+            .map(|pin| (pin.owner.clone(), pin.group.clone(), pin.value.clone()));
+        (Some(p.name.clone()), components, pins.collect())
     });
     listed.collect()
 }
@@ -455,16 +557,57 @@ fn listed(items: &[String]) -> String {
     }
 }
 
-/// The states of `witness`'s pre-state, as `T is Cold and T is Off`.
-fn state(witness: &Trace) -> String {
-    let states: Vec<String> = witness.ticks[0]
-        .iter()
-        .filter_map(|fact| match fact {
-            Fact::State { subject, value } => Some(format!("{subject} is {value}")),
-            _ => None,
-        })
+/// The values of `witness`'s pre-state of `groups` that are not `const`,
+/// as `T is Cold and T is Off`.
+fn state(witness: &Trace, groups: &[Group]) -> String {
+    let states: Vec<String> = values(witness, groups, false)
+        .map(|(group, value)| format!("{} is {value}", group.subject))
         .collect();
     listed(&states)
+}
+
+/// Records `found` in `conflicts` under `key` as found in product `name`.
+/// A conflict found again keeps its `const` notes only when they match, so
+/// no note names a value one of its products does not have.
+fn record(conflicts: &mut BTreeMap<Key, Found>, key: &Key, found: Found, name: &Option<String>) {
+    let entry = match conflicts.entry(key.clone()) {
+        Entry::Vacant(vacant) => vacant.insert(found),
+        Entry::Occupied(occupied) => {
+            let entry = occupied.into_mut();
+            if entry.settings != found.settings {
+                entry.settings.clear();
+            }
+            entry
+        }
+    };
+    entry.products.push(name.clone());
+}
+
+/// A note for the value of each `const` group in `witness`'s pre-state, as
+/// "with `T.market` = EU".
+fn settings(witness: &Trace, groups: &[Group]) -> Vec<String> {
+    let notes = values(witness, groups, true)
+        .map(|(group, value)| format!("with `{}.{}` = {value}", group.subject, group.name));
+    notes.collect()
+}
+
+/// Each of `groups` that is `const` exactly when `constant` is, with its
+/// value in `witness`'s pre-state.
+fn values<'a>(
+    witness: &'a Trace,
+    groups: &'a [Group],
+    constant: bool,
+) -> impl Iterator<Item = (&'a Group, &'a String)> {
+    let chosen = groups.iter().filter(move |g| g.constant == constant);
+    chosen.filter_map(|group| {
+        let value = group.values.iter().find(|value| {
+            witness.ticks[0].contains(&Fact::State {
+                subject: group.subject.clone(),
+                value: (*value).clone(),
+            })
+        });
+        value.map(|value| (group, value))
+    })
 }
 
 /// The note for `group`, which keeps its value in `witness` through a step
@@ -535,6 +678,7 @@ fn conflict(kept: &[Kept], set: &[usize], event: Option<&str>, found: &Found) ->
         });
     }
     notes.push(where_found(kept, set, &found.products));
+    notes.extend(found.settings.iter().cloned());
     notes.extend(found.frames.iter().cloned());
     for &i in &found.undecided {
         let id = &kept[i].id.text;
@@ -581,7 +725,7 @@ fn where_found(kept: &[Kept], set: &[usize], names: &[Option<String>]) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Product;
+    use crate::config::{Pin, Product};
     use entail_verify::Answer;
     use entail_z3::Z3;
 
@@ -590,7 +734,8 @@ mod tests {
                             enum Health = Healthy | Faulted\n\
                             enum Health.Faulted = SensorFailed | PowerLost\n\
                             object T {\n  mode = On | Off\n  heat = Hot | Cold\n  \
-                            lone = Only\n  health: Health\n  on e()\n  on f()\n  x()\n  y()\n  \
+                            lone = Only\n  health: Health\n  const market = EU | US\n  \
+                            on e()\n  on f()\n  x()\n  y()\n  \
                             show(Message)\n  has d?: D\n  has r?: R\n}\nobject D {}\nobject R {}\n";
 
     /// The ontology and a spec holding `reqs`, as files.
@@ -613,18 +758,32 @@ mod tests {
         ])
     }
 
-    /// Settings with `products`.
+    /// Settings with `products`, whose entries are components, or pins
+    /// such as `T.market = EU`.
     fn project(products: &[(&str, &[&str])]) -> Project {
+        let product = |(name, entries): &(&str, &[&str])| {
+            let (pins, components): (Vec<&str>, Vec<&str>) =
+                entries.iter().partition(|e| e.contains('='));
+            let pins = pins.iter().map(|pin| {
+                let (left, value) = pin.split_once(" = ").unwrap();
+                let (owner, group) = left.split_once('.').unwrap();
+                Pin {
+                    owner: owner.to_string(),
+                    group: group.to_string(),
+                    value: value.to_string(),
+                    span: 0..0,
+                }
+            });
+            Product {
+                name: name.to_string(),
+                components: components.iter().map(|f| (f.to_string(), 0..0)).collect(),
+                pins: pins.collect(),
+            }
+        };
         Project {
             specs: Vec::new(),
             ontology: Vec::new(),
-            products: products
-                .iter()
-                .map(|(name, components)| Product {
-                    name: name.to_string(),
-                    components: components.iter().map(|f| (f.to_string(), 0..0)).collect(),
-                })
-                .collect(),
+            products: products.iter().map(product).collect(),
         }
     }
 
@@ -702,7 +861,8 @@ mod tests {
         );
         assert_eq!(
             verified.findings[2].diagnostic.label,
-            "list a product with all of its `where` components in `[products]`"
+            "list a product with all of its `where` components, and pins that meet its `where` \
+             states, in `[products]`"
         );
         assert_eq!(
             outcomes(&verified),
@@ -716,6 +876,109 @@ mod tests {
             BTreeSet::from(["D".to_string()])
         );
         assert!(verified.failed());
+    }
+
+    #[test]
+    fn a_product_pins_a_const_group_for_every_state() {
+        // `B` forbids in the EU what `A` needs, so a product that never
+        // ships there has no conflict, and one that may has it.
+        let reqs = "requirement A { when e the T shall x }\n\
+                    requirement B { where T is EU the T shall not x }\n\
+                    requirement C { where T is EU and D when f the T shall y }";
+        let products: &[(&str, &[&str])] = &[
+            ("basic-us", &["T.market = US"]),
+            ("eu", &["T.market = EU"]),
+            ("global", &[]),
+        ];
+        let verified = run(reqs, products);
+        use Severity::{Error, Warning};
+        assert_eq!(
+            shown(&verified),
+            [
+                line(
+                    Error,
+                    "`A` and `B` conflict on `T.e`",
+                    &[
+                        "from any state",
+                        "in products `eu`, `global`",
+                        "with `T.market` = EU"
+                    ]
+                ),
+                line(Warning, "`C` is in no product", &[]),
+            ]
+        );
+        assert_eq!(
+            outcomes(&verified),
+            [
+                (Some("basic-us"), Outcome::Clear),
+                (Some("eu"), Outcome::Conflict),
+                (Some("global"), Outcome::Conflict),
+            ]
+        );
+        let pins = |i: usize| {
+            verified.products[i]
+                .pins
+                .clone()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pins(0), [("T.market".to_string(), "US".to_string())]);
+        assert_eq!(pins(2), []);
+        // Reading the US in `A` answers the EU's rule in every product.
+        let fixed = "requirement A { where T is US when e the T shall x }\n\
+                     requirement B { where T is EU the T shall not x }";
+        let verified = run(fixed, products);
+        assert_eq!(shown(&verified), []);
+        assert!(!verified.failed());
+        // A conflict found from the US and from the EU names neither.
+        let reqs = "requirement A { when e the T shall x }\n\
+                    requirement B { the T shall not x }";
+        let split: &[(&str, &[&str])] = &[("us", &["T.market = US"]), ("eu", &["T.market = EU"])];
+        assert_eq!(
+            shown(&run(reqs, split)),
+            [line(
+                Error,
+                "`A` and `B` conflict on `T.e`",
+                &["from any state", "in products `us`, `eu`"]
+            )]
+        );
+        // An open product may start from the EU, but the `const` group's
+        // frame is never blamed, since no requirement may set it.
+        let reqs = "invariant I { where T is EU the T shall be Off }\n\
+                    requirement J { when e the T shall be On }";
+        assert_eq!(
+            shown(&run(reqs, &[])),
+            [line(
+                Error,
+                "`I` and `J` conflict on `T.e`",
+                &[
+                    "from the state where T is Off",
+                    "in every product",
+                    "with `T.market` = EU"
+                ]
+            )]
+        );
+        // A run keeps its market, so invariants no EU state meets
+        // contradict in a product that may ship there, even though a US
+        // state meets them; the US's own pair does not.
+        let reqs = "invariant I { where T is EU the T shall be Off }\n\
+                    invariant J { where T is EU the T shall be On }\n\
+                    invariant K { where T is US the T shall be Off }\n\
+                    invariant L { where T is US the T shall be Hot }";
+        let verified = run(reqs, &[]);
+        assert_eq!(
+            shown(&verified),
+            [
+                line(
+                    Error,
+                    "`I` and `J` contradict",
+                    &["in every product", "with `T.market` = EU"]
+                ),
+                line(Warning, "`K` was not checked for whether it can apply", &[]),
+                line(Warning, "`L` was not checked for whether it can apply", &[]),
+            ]
+        );
+        assert_eq!(outcomes(&verified), [(None, Outcome::Conflict)]);
     }
 
     #[test]
@@ -758,7 +1021,7 @@ mod tests {
                 Severity::Error,
                 "`A` and `B` conflict on `T.e`",
                 &[
-                    "from the state where T is Cold and T is Off",
+                    "from the state where T is Off and T is Cold",
                     "in every product",
                     "`T` keeps `Off`, because no requirement that applies from this state sets it on `T.e`"
                 ]
@@ -1202,6 +1465,7 @@ mod tests {
         ];
         let found = Found {
             state: "T is On".to_string(),
+            settings: Vec::from(["with `T.market` = EU".to_string()]),
             frames: Vec::from(["kept".to_string()]),
             undecided: Vec::from([1]),
             products: Vec::from([Some("a".to_string())]),
@@ -1212,6 +1476,7 @@ mod tests {
             [
                 "from the state where T is On",
                 "in product `a`",
+                "with `T.market` = EU",
                 "kept",
                 "the solver could not decide whether `B` is needed",
             ]

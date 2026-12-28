@@ -51,9 +51,9 @@ pub struct Formal {
     ///
     /// [`optional`]: crate::optional
     pub components: Vec<String>,
-    /// The states of its `while` clause, which must all hold, each as the
-    /// [`Fact::State`]s of the leaves of the value it names: it holds when
-    /// one of them does.
+    /// The `const` states of its `where` clause, then the states of its
+    /// `while` clause, which must all hold, each as the [`Fact::State`]s
+    /// of the leaves of the value it names: it holds when one of them does.
     pub scope: Vec<Vec<Fact>>,
     /// The event of its `when` or `if` clause, as `Owner.name`: a short
     /// trigger names an event of the system, which `entail check` holds
@@ -91,9 +91,12 @@ pub fn formalize(requirement: &Requirement, kinds: &Kinds) -> Option<Formal> {
         };
         leaves.map(fact).collect()
     };
+    // A `const` state of the `where` clause is read like a `while` state:
+    // no requirement sets it, so it holds at both ticks alike.
     let scope = requirement
-        .states
+        .configured
         .iter()
+        .chain(&requirement.states)
         .map(|state| states(&state.subject.text, &state.value.text));
     let system = requirement.system.text.clone();
     let trigger = requirement.trigger.as_ref().map(|trigger| {
@@ -177,6 +180,17 @@ mod tests {
 
     #[test]
     fn keeps_every_part() {
+        assert_eq!(
+            formal(
+                "requirement A { where Display and T is EU while T is On \
+                 when E the T shall log Reading }"
+            )
+            .map(|f| f.scope),
+            Some(Vec::from([
+                Vec::from([state("T", "EU")]),
+                Vec::from([state("T", "On")])
+            ]))
+        );
         let f = formal(
             "requirement A { where Display and Remote while T is On and D is Shut \
              when E the T shall log Reading }",

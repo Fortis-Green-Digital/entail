@@ -92,3 +92,5 @@
 "enum E.X = Z | W"
 "shall be some"
 "shall a each"
+"const s = X | Y"
+"where A is X"

@@ -171,7 +171,8 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for r in &spec.requirements {
         let mut terms: Vec<&Text> = vec![&r.id, &r.system];
         terms.extend(&r.components);
-        terms.extend(r.states.iter().flat_map(|s| [&s.subject, &s.value]));
+        let states = r.configured.iter().chain(&r.states);
+        terms.extend(states.flat_map(|s| [&s.subject, &s.value]));
         if let Some(trigger) = &r.trigger {
             let event = trigger.event();
             terms.extend(event.owner.iter().chain([&event.name]));
@@ -287,6 +288,10 @@ mod tests {
             invariant: false,
             id: term("A-1"),
             components: vec![term("F")],
+            configured: vec![StateCondition {
+                subject: term("C"),
+                value: term("Y"),
+            }],
             states: vec![StateCondition {
                 subject: term("S"),
                 value: term("X"),
@@ -311,7 +316,7 @@ mod tests {
     }
 
     const SRC: &str = "#[note = \"on\", description = \"d\"]\n\
-                       requirement A-1 { where F while S is X when O.E the H shall log some R }";
+                       requirement A-1 { where F and C is Y while S is X when O.E the H shall log some R }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -627,6 +632,9 @@ mod tests {
         let mut r = requirement();
         shift(&mut r.components[0]);
         assert!(!matches(r), "component span");
+        let mut r = requirement();
+        shift(&mut r.configured[0].value);
+        assert!(!matches(r), "where state value span");
         let mut r = requirement();
         r.states[0].subject.text = "T".into();
         assert!(!matches(r), "state subject text");

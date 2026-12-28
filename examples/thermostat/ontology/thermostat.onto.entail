@@ -9,12 +9,14 @@ enum Message.Error = SensorError
 // Each property's shape says what it is: `health: Health` and `mode = …`
 // are state groups, `log(Message)` and `heat()` are actions, `on reading()`
 // is an event the thermostat receives, and `has display?: Display` is a
-// component that only some products ship.
+// component that only some products ship. `const market` is a state group
+// that a product decides, never a requirement, so it holds through a run.
 #[description = "Wall-mounted controller"]
 object Thermostat {
   health: Health
   mode = Idle | Heating
   power = On | Off
+  const market = EU | US
   on reading()
   on sensorFault()
   on reset()
