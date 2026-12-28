@@ -94,7 +94,7 @@ This is the second of the three diagnostics for the quickstart's `specs/bad.spec
 }
 ```
 
-This is the whole output after adding `req THERM-030 { when Reset the Thermostat shall be Off }` to the example, in `specs/extra.spec.entail`.
+This is the whole output after adding `requirement THERM-030 { when Reset the Thermostat shall be Off }` to the example, in `specs/extra.spec.entail`.
 
 | Field | Meaning |
 | --- | --- |

@@ -7,7 +7,7 @@ These internals decide what users see: how many problems one run reports, and wh
 
 ## The parser recovers item by item
 
-A file is a flat list of items, each starting with its own keyword: `import`, `req`, `class`, `action`, `state`, `event`, or `feature`. A malformed item gives a diagnostic, and parsing continues with the next item.
+A file is a flat list of items, each starting with its own keyword: `import`, `requirement`, `invariant`, `class`, `action`, `state`, `event`, or `feature`, or with `#` for an attribute, which the pass after parsing attaches to the next requirement. A malformed item gives a diagnostic, and parsing continues with the next item.
 
 Recovery skips flat to the next `}` or item keyword, never by balancing braces, so a broken block never swallows the ones after it. It stays iterative, because recursive recovery made memory grow with each `{`.
 

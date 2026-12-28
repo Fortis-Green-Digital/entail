@@ -5,6 +5,7 @@
   "fileTypes": ["entail"],
   "patterns": [
     { "include": "#comment" },
+    { "include": "#attribute" },
     { "include": "#string" },
     { "include": "#import" },
     { "include": "#requirement" },
@@ -24,6 +25,22 @@
     "comment": {
       "name": "comment.line.double-slash.entail",
       "match": "//.*$"
+    },
+    "attribute": {
+      "comment": "`#[note = \"…\", description = \"…\"]` above an item.",
+      "begin": "(#)(\\[)",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.attribute.entail" },
+        "2": { "name": "punctuation.section.brackets.begin.entail" }
+      },
+      "end": "\\]",
+      "endCaptures": { "0": { "name": "punctuation.section.brackets.end.entail" } },
+      "name": "meta.attribute.entail",
+      "patterns": [
+        { "include": "#string" },
+        { "name": "entity.other.attribute-name.entail", "match": "[A-Za-z][A-Za-z0-9_-]*" },
+        { "name": "punctuation.separator.entail", "match": "[=,]" }
+      ]
     },
     "string": {
       "patterns": [
@@ -45,9 +62,9 @@
       }
     },
     "requirement": {
-      "match": "(?<![A-Za-z0-9_-])(req)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
+      "match": "(?<![A-Za-z0-9_-])(requirement|invariant)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
       "captures": {
-        "1": { "name": "storage.type.req.entail" },
+        "1": { "name": "storage.type.$1.entail" },
         "2": { "name": "entity.name.tag.requirement.entail" }
       }
     },
@@ -135,7 +152,7 @@
         },
         {
           "name": "storage.type.entail",
-          "match": "(?<![A-Za-z0-9_-])(?:req|requirement|invariant|import|object|subject|enum|union|class|action|state|event|feature|input)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:requirement|invariant|import|object|subject|enum|union|class|action|state|event|feature|input)(?![A-Za-z0-9_-])"
         },
         {
           "name": "storage.modifier.entail",

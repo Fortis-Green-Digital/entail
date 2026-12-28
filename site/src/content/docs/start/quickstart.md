@@ -46,14 +46,15 @@ import devices
 import thermostat
 
 // Ubiquitous. With no trigger, this is an invariant: every state meets it.
-req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
 
 // Event-driven, with an unchecked note.
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log" }
+#[note = "to the audit log"]
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
 
 // A fault turns the Thermostat Off, and so Idle too.
-req THERM-005 { when SensorFault the Thermostat shall be Off }
-req THERM-006 { when SensorFault the Thermostat shall be Idle }
+requirement THERM-005 { when SensorFault the Thermostat shall be Off }
+requirement THERM-006 { when SensorFault the Thermostat shall be Idle }
 ```
 
 ## Check it
@@ -73,9 +74,10 @@ Add a spec file with three mistakes, `specs/bad.spec.entail`:
 import devices
 import thermostat
 
-req THERM-020 { when ReadingArrives where Display the Thermostat shall show Reading }
-req THERM-021 { when ReadingArive the Thermostat shall log Reading }
-req THERM-022 { when ReadingArrives the Thermostat shall "log every reading" }
+requirement THERM-020 { when ReadingArrives where Display the Thermostat shall show Reading }
+requirement THERM-021 { when ReadingArive the Thermostat shall log Reading }
+#[note = "log every reading"]
+requirement THERM-022 { when ReadingArrives the Thermostat shall }
 ```
 
 `entail check` now exits 1 and prints each one:

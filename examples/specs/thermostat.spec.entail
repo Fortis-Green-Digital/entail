@@ -7,39 +7,40 @@
 import devices
 import thermostat
 
-// Ubiquitous. With no trigger, this is an invariant: every state meets it.
-req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+// Ubiquitous. An invariant has no trigger: every state meets it.
+invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
 
-// Event-driven, with an unchecked note. The action happens in the event's
-// step; entail does not check how long it takes.
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log, within 1 s" }
+// Event-driven, with an unchecked note in an attribute. The action happens
+// in the event's step; entail does not check how long it takes.
+#[note = "to the audit log, within 1 s"]
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
 
 // State-driven. `while` reads the state before the event, and `shall be`
 // the state after it, so this is a state change.
-req THERM-003 {
+requirement THERM-003 {
   while Thermostat is On and Thermostat is Idle
   when ReadingArrives
   the Thermostat shall be Heating
 }
 
 // Unwanted behaviour
-req THERM-004 { if SensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if SensorFault then the Thermostat shall shut-down }
 
 // A state keeps its value through a step unless a requirement on that
 // event sets it. Without THERM-006, a fault while Heating would leave the
 // Thermostat Off but still Heating, which THERM-001 forbids, and
 // `entail verify` would say that `Thermostat` keeps `Heating`.
-req THERM-005 { when SensorFault the Thermostat shall be Off }
-req THERM-006 { when SensorFault the Thermostat shall be Idle }
+requirement THERM-005 { when SensorFault the Thermostat shall be Off }
+requirement THERM-006 { when SensorFault the Thermostat shall be Idle }
 
 // Health is the thermostat's own diagnosis, so it sets it, and this says when
-req THERM-007 { when SensorFault the Thermostat shall be Faulted }
+requirement THERM-007 { when SensorFault the Thermostat shall be Faulted }
 
 // Optional feature. `show` takes any `Message`, so a `Reading` fits.
-req THERM-008 { where Display when ReadingArrives the Thermostat shall show Reading }
+requirement THERM-008 { where Display when ReadingArrives the Thermostat shall show Reading }
 
 // Complex: conditions go in the order `where`, `while`, then `when` or `if`
-req THERM-009 {
+requirement THERM-009 {
   where Display
   while Thermostat is Heating and Thermostat is Healthy
   when SensorFault
@@ -48,8 +49,8 @@ req THERM-009 {
 
 // Never. With no trigger, `shall not` reads its `while` states before
 // each step.
-req THERM-010 { while Thermostat is Off the Thermostat shall not heat }
+requirement THERM-010 { while Thermostat is Off the Thermostat shall not heat }
 
 // Reset turns the Thermostat back on and clears the fault; its Mode stays.
-req THERM-011 { when Reset the Thermostat shall be On }
-req THERM-012 { when Reset the Thermostat shall be Healthy }
+requirement THERM-011 { when Reset the Thermostat shall be On }
+requirement THERM-012 { when Reset the Thermostat shall be Healthy }

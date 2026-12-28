@@ -1,0 +1,14 @@
+#[note = "to the audit log", description = "logs each reading"]
+requirement A-1 { when E the T shall log R }
+#[descripton = "x", note = "a"]
+#[note = "b"]
+requirement A-2 { when E the T shall log R "stray" within 1 s }
+#[note "x", note = "y"]
+requirement A-3 { when E the T shall log R }
+#[note = "unclosed"
+invariant A-4 { the T shall be On }
+#[when = "x"]
+class C
+#
+requirement A-5 { the T shall not log R }
+#[note = "nothing after"]

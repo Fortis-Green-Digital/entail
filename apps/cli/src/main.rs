@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
 
     #[test]
     fn verify_reports_conflicts_and_a_line_per_product() {
-        let reqs = "req A { when E the T shall x }\nreq B { the T shall not x }";
+        let reqs = "requirement A { when E the T shall x }\nrequirement B { the T shall not x }";
         let dir = verify_tree("verify-human", "", reqs);
         let mut z3 = entail_z3::Z3::on_path();
         let (code, out, err) = verified(&dir.join("specs"), Format::Human, &mut z3);
@@ -1013,7 +1013,11 @@ pub(crate) mod tests {
         assert_eq!(last, "the product with every feature: a conflict");
         // Without `B`, it passes, and a listed product is named.
         let toml = "[products]\nbasic = []\n";
-        let dir = verify_tree("verify-clean", toml, "req A { when E the T shall x }");
+        let dir = verify_tree(
+            "verify-clean",
+            toml,
+            "requirement A { when E the T shall x }",
+        );
         let (code, _, err) = verified(&dir, Format::Human, &mut z3);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(
@@ -1024,9 +1028,9 @@ pub(crate) mod tests {
 
     #[test]
     fn verify_prints_one_json_document() {
-        let reqs = "req A { when E the T shall x }\nreq B { the T shall not x }\n\
-                    req C { while T is On when F the T shall be Off }\n\
-                    req G { the T shall be Off }";
+        let reqs = "requirement A { when E the T shall x }\nrequirement B { the T shall not x }\n\
+                    requirement C { while T is On when F the T shall be Off }\n\
+                    invariant G { the T shall be Off }";
         let dir = verify_tree("verify-json", "", reqs);
         let (code, out, err) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
         assert_eq!((code, err.as_str()), (ExitCode::FAILURE, ""));
@@ -1059,7 +1063,7 @@ pub(crate) mod tests {
         let conflict = &findings[0];
         assert_eq!(
             (conflict["line"].clone(), conflict["column"].clone()),
-            (2.into(), 5.into())
+            (2.into(), 13.into())
         );
         assert_eq!(conflict["related"][0]["path"], "specs/a.spec.entail");
         assert_eq!(conflict["related"][0]["line"], 3);
@@ -1074,7 +1078,7 @@ pub(crate) mod tests {
         let dir = verify_tree(
             "verify-warn",
             toml,
-            "req C { where D when E the T shall x }",
+            "requirement C { where D when E the T shall x }",
         );
         let (code, out, _) = verified(&dir, Format::Json, &mut Broken);
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1092,7 +1096,7 @@ pub(crate) mod tests {
 
     #[test]
     fn verify_checks_first_and_needs_a_project() {
-        let dir = verify_tree("verify-bad", "", "req A { the T shall not q }");
+        let dir = verify_tree("verify-bad", "", "requirement A { the T shall not q }");
         for format in [Format::Human, Format::Json] {
             let (code, out, err) = verified(&dir, format, &mut Broken);
             assert_eq!(code, ExitCode::FAILURE);
@@ -1121,7 +1125,11 @@ pub(crate) mod tests {
             err.starts_with("error: there are no `.entail` files"),
             "{err}"
         );
-        let dir = verify_tree("verify-broken", "", "req A { when E the T shall x }");
+        let dir = verify_tree(
+            "verify-broken",
+            "",
+            "requirement A { when E the T shall x }",
+        );
         let (code, _, err) = verified(&dir, Format::Human, &mut Broken);
         assert_eq!(
             (code, err.as_str()),
@@ -1135,8 +1143,11 @@ pub(crate) mod tests {
             "fails",
             &[
                 ("h.onto.entail", "class H\naction x"),
-                ("good.spec.entail", "import h\nreq A { the H shall not x }"),
-                ("bad.spec.entail", r#"req B { the H "x" }"#),
+                (
+                    "good.spec.entail",
+                    "import h\nrequirement A { the H shall not x }",
+                ),
+                ("bad.spec.entail", r#"requirement B { the H "x" }"#),
             ],
         );
         let check = |files: &[&str]| human(&dir, files).0;
@@ -1160,12 +1171,16 @@ pub(crate) mod tests {
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
         // The error is on line 3, after a multi-byte `é` in the same span.
-        let bad_src = "import h\nreq A { the H shall not x }\nreq B { the H \"é\" }";
+        let bad_src =
+            "import h\nrequirement A { the H shall not x }\nrequirement B { the H \"é\" }";
         let dir = tree(
             "json",
             &[
                 ("h.onto.entail", "class H\naction x"),
-                ("good.spec.entail", "import h\nreq C { the H shall not x }"),
+                (
+                    "good.spec.entail",
+                    "import h\nrequirement C { the H shall not x }",
+                ),
                 ("bad.spec.entail", bad_src),
             ],
         );
@@ -1191,9 +1206,9 @@ pub(crate) mod tests {
         assert_eq!(d["label"], "expected `shall`");
         assert_eq!(d["span"]["start"], bad_src.find("\"é").unwrap());
         assert_eq!(d["span"]["end"], bad_src.len() - 2);
-        // `"é"` is 3 characters but 4 bytes, so a byte column would end at 19.
+        // `"é"` is 3 characters but 4 bytes, so a byte column would end at 27.
         let lines_columns = [&d["line"], &d["column"], &d["end_line"], &d["end_column"]];
-        assert_eq!(lines_columns, [3, 15, 3, 18]);
+        assert_eq!(lines_columns, [3, 23, 3, 26]);
         assert_eq!(d["related"], serde_json::json!([]));
         assert!(entries[2]["error"].is_string(), "{json}");
         assert!(entries[2].get("diagnostics").is_none(), "{json}");
@@ -1233,14 +1248,17 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import devices\nreq A-1 { the H shall not x }",
+                    "import devices\nrequirement A-1 { the H shall not x }",
                 ),
                 (
                     "specs/b/b.spec.entail",
-                    "import devices\nreq A-1 { the H shall not y }",
+                    "import devices\nrequirement A-1 { the H shall not y }",
                 ),
                 ("specs/old.entail", ""),
-                ("other/c.spec.entail", "req A-1 { the H shall not z }"),
+                (
+                    "other/c.spec.entail",
+                    "requirement A-1 { the H shall not z }",
+                ),
             ],
         );
         let cycle = |a: &str, b: &str| format!("import cycle: `{a}` already depends on `{b}`");
@@ -1267,8 +1285,8 @@ pub(crate) mod tests {
             &serde_json::json!([{
                 "path": "specs/a.spec.entail",
                 "label": "first used here",
-                "span": {"start": 19, "end": 22},
-                "line": 2, "column": 5, "end_line": 2, "end_column": 8,
+                "span": {"start": 27, "end": 30},
+                "line": 2, "column": 13, "end_line": 2, "end_column": 16,
             }])
         );
         // From a folder inside, paths are shown from there.
@@ -1297,11 +1315,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import hvac.sensors\nreq A-1 { the H shall not x }",
+                    "import hvac.sensors\nrequirement A-1 { the H shall not x }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import hvac.sensors\nreq A-1 { the H shall not y }",
+                    "import hvac.sensors\nrequirement A-1 { the H shall not y }",
                 ),
             ],
         );
@@ -1371,11 +1389,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "one/s.spec.entail",
-                    "import hvac.sensors\nreq A { the H shall not x }",
+                    "import hvac.sensors\nrequirement A { the H shall not x }",
                 ),
                 (
                     "two/t.spec.entail",
-                    "import devices\nreq A { the H shall not x }",
+                    "import devices\nrequirement A { the H shall not x }",
                 ),
             ],
         );
@@ -1400,7 +1418,7 @@ pub(crate) mod tests {
                     "entail.toml",
                     "[project]\nbase_iri = \"https://example.com/t\"\n",
                 ),
-                ("specs/a.spec.entail", "req A { }"),
+                ("specs/a.spec.entail", "requirement A { }"),
             ],
         );
         let (code, report) = json(&dir.join("specs"), &["a.spec.entail"]);
@@ -1429,7 +1447,7 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import t\nreq A { where Display the Reading shall not log }",
+                    "import t\nrequirement A { where Display the Reading shall not log }",
                 ),
             ],
         );
@@ -1478,11 +1496,11 @@ pub(crate) mod tests {
                 ("ontology/h.onto.entail", "class H\naction x"),
                 (
                     "specs/s.spec.entail",
-                    "import h\nreq A { the H shall not x }",
+                    "import h\nrequirement A { the H shall not x }",
                 ),
                 (
                     "specs/t.spec.entail",
-                    "import h\nreq A { the H shall not x }\nreq A { the H shall not x }",
+                    "import h\nrequirement A { the H shall not x }\nrequirement A { the H shall not x }",
                 ),
                 ("specs/x.entail", ""),
             ],
@@ -1503,11 +1521,11 @@ pub(crate) mod tests {
                 "╭─[ ontology/a.onto.entail:1:1 ]",
                 "├─[ ontology/b.onto.entail:1:1 ]",
                 "Error: duplicate requirement ID `A`",
-                "╭─[ specs/t.spec.entail:2:5 ]",
-                "├─[ specs/s.spec.entail:2:5 ]",
+                "╭─[ specs/t.spec.entail:2:13 ]",
+                "├─[ specs/s.spec.entail:2:13 ]",
                 "Error: duplicate requirement ID `A`",
-                "╭─[ specs/t.spec.entail:3:5 ]",
-                "├─[ specs/s.spec.entail:2:5 ]",
+                "╭─[ specs/t.spec.entail:3:13 ]",
+                "├─[ specs/s.spec.entail:2:13 ]",
                 "Error: `x.entail` does not say whether it holds definitions or requirements",
                 "╭─[ specs/x.entail:1:1 ]",
             ],
@@ -1538,11 +1556,11 @@ pub(crate) mod tests {
                 ("ontology/b.onto.entail", "import a\nclass X"),
                 (
                     "specs/a.spec.entail",
-                    "import a\nreq A { the X shall not go }",
+                    "import a\nrequirement A { the X shall not go }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import a\nreq A { the X shall not go }",
+                    "import a\nrequirement A { the X shall not go }",
                 ),
             ],
         );
@@ -1583,7 +1601,7 @@ pub(crate) mod tests {
                 ("p/ontology/devices.onto.entail", "class Device\naction go"),
                 (
                     "p/specs/s.spec.entail",
-                    "import devices\nreq A { the Device shall not go }",
+                    "import devices\nrequirement A { the Device shall not go }",
                 ),
                 ("p/specs/x.onto.entail", ""),
                 ("p/ontology/hvac.fan.onto.entail", ""),

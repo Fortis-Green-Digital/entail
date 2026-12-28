@@ -8,7 +8,7 @@ A project is a folder with an `entail.toml` and the `.entail` files under it. Ea
 - **`.onto.entail`** files hold definitions. Each is a module, named by its path under an ontology root: `ontology/hvac/sensors.onto.entail` is the module `hvac.sensors`.
 - **`.spec.entail`** files hold requirements. Nothing imports them.
 
-Any other name is an error that asks for one of the two. So is a `req` in an ontology file, a definition in a spec file, or an ontology file that no import could name, such as one outside the ontology roots or with a `.` in a folder or file name.
+Any other name is an error that asks for one of the two. So is a requirement or invariant in an ontology file, a definition in a spec file, or an ontology file that no import could name, such as one outside the ontology roots or with a `.` in a folder or file name.
 
 ## entail.toml
 

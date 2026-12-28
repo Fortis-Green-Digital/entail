@@ -870,7 +870,7 @@ mod tests {
 
     const TOML: &str = "[project]\nbase_iri = \"https://example.com/t#\"\n";
     const ONTOLOGY: &str = "class Door\nevent Knock\naction open-up\n";
-    const SPEC: &str = "import doors\nreq A { when Knock the Door shall open-up }\n";
+    const SPEC: &str = "import doors\nrequirement A { when Knock the Door shall open-up }\n";
 
     fn project(name: &str) -> (PathBuf, Uri, Uri) {
         let dir = tree(
@@ -892,15 +892,15 @@ mod tests {
         let mut client = Client::start(true, false);
         // Unsaved: the disk's spec has no problem, the editor's has two,
         // one after a character that takes two UTF-16 units.
-        let broken = "import doors\n// 😀\nreq A { when Bang the Door shall open-up }\n\
-                      req A { the Door shall not open-up }\n";
+        let broken = "import doors\n// 😀\nrequirement A { when Bang the Door shall open-up }\n\
+                      requirement A { the Door shall not open-up }\n";
         client.open(&spec, broken);
         let published = client.published(&spec);
         assert_eq!(published.version, Some(1));
         let published = published.diagnostics;
         let shown: Vec<_> = published.iter().map(|d| d.range.start).collect();
         let at = |line, character| Position { line, character };
-        assert_eq!(shown, [at(2, 13), at(3, 4)]);
+        assert_eq!(shown, [at(2, 21), at(3, 12)]);
         assert_eq!(
             published[0].message,
             "`Bang` is not defined\nexpected an event"
@@ -909,14 +909,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&published[1]).unwrap(),
             json!({
-                "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 5}},
+                "range": {"start": {"line": 3, "character": 12}, "end": {"line": 3, "character": 13}},
                 "severity": 1,
                 "source": "entail",
                 "message": "duplicate requirement ID `A`\nan earlier requirement already uses this ID",
                 "relatedInformation": [{
                     "location": {
                         "uri": spec,
-                        "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 5}}
+                        "range": {"start": {"line": 2, "character": 12}, "end": {"line": 2, "character": 13}}
                     },
                     "message": "first used here"
                 }]
@@ -941,15 +941,15 @@ mod tests {
         // Unsaved, with the requirement a line further down than on disk.
         client.open(
             &spec,
-            "import doors\n\nreq A { when Knock the Door shall open-up }\n",
+            "import doors\n\nrequirement A { when Knock the Door shall open-up }\n",
         );
         // Inside `open-up`, past its hyphen.
-        let found = client.definition(&spec, 2, 39);
+        let found = client.definition(&spec, 2, 47);
         let range = |line: u32, from: u32, to: u32| json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}});
         assert_eq!(
             found,
             json!([{
-                "originSelectionRange": range(2, 34, 41),
+                "originSelectionRange": range(2, 42, 49),
                 "targetUri": ontology,
                 "targetRange": range(2, 7, 14),
                 "targetSelectionRange": range(2, 7, 14),
@@ -957,7 +957,7 @@ mod tests {
         );
         // At the end of `Knock`, and the module an import names.
         assert_eq!(
-            found_range(&client.definition(&spec, 2, 18)),
+            found_range(&client.definition(&spec, 2, 26)),
             (json!(ontology), range(1, 6, 11))
         );
         assert_eq!(
@@ -965,14 +965,14 @@ mod tests {
             (json!(ontology), range(0, 0, 0))
         );
         // Between names, and on a keyword, nothing.
-        assert_eq!(client.definition(&spec, 2, 19), Value::Null);
+        assert_eq!(client.definition(&spec, 2, 27), Value::Null);
         assert_eq!(client.definition(&spec, 2, 1), Value::Null);
         client.stop();
         // A client without link support gets a plain location.
         let mut client = Client::start(false, false);
         client.open(&spec, SPEC);
         assert_eq!(
-            client.definition(&spec, 1, 23),
+            client.definition(&spec, 1, 31),
             json!({"uri": ontology, "range": range(0, 6, 10)})
         );
         client.stop();
@@ -1000,7 +1000,7 @@ mod tests {
         // And it still serves.
         client.open(
             &spec,
-            "import doors\nreq A { when Bang the Door shall open-up }\n",
+            "import doors\nrequirement A { when Bang the Door shall open-up }\n",
         );
         assert_eq!(client.diagnostics(&spec)[0].2, "`Bang` is not defined");
         client.stop();
@@ -1018,17 +1018,17 @@ mod tests {
         let mut client = Client::start(true, false);
         client.open(
             &spec,
-            "import doors\nreq A { when Bang the Door shall open-up }\n",
+            "import doors\nrequirement A { when Bang the Door shall open-up }\n",
         );
         assert_eq!(client.diagnostics(&spec)[0].2, "`Bang` is not defined");
         // A file the editor has not opened has only its real path.
         let target = |found: Value| found[0]["targetUri"].clone();
         assert_eq!(
-            target(client.definition(&spec, 1, 23)),
+            target(client.definition(&spec, 1, 31)),
             json!(real_ontology)
         );
         client.open(&ontology, ONTOLOGY);
-        assert_eq!(target(client.definition(&spec, 1, 23)), json!(ontology));
+        assert_eq!(target(client.definition(&spec, 1, 31)), json!(ontology));
         client.stop();
     }
 
@@ -1073,7 +1073,7 @@ mod tests {
         let dir = tree("lsp-moves", &[("lone.spec.entail", "")]);
         let lone = uri_of(&dir.join("lone.spec.entail")).unwrap();
         let mut client = Client::start(true, false);
-        client.open(&lone, "req A { the Ghost shall not go }\n");
+        client.open(&lone, "requirement A { the Ghost shall not go }\n");
         assert_eq!(client.diagnostics(&lone)[0].2, "`Ghost` is not defined");
         std::fs::write(dir.join("entail.toml"), TOML).unwrap();
         std::fs::create_dir(dir.join("specs")).unwrap();
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn a_module_two_projects_share_is_reported_by_its_own_home() {
         let toml = format!("{TOML}[paths]\nontology = [\"../shared\"]\n");
-        let spec = "import m\nreq A { the T shall not go }\n";
+        let spec = "import m\nrequirement A { the T shall not go }\n";
         let dir = tree(
             "lsp-shared",
             &[
@@ -1135,7 +1135,7 @@ mod tests {
         let (dir, _, _) = project("lsp-unsaved-new");
         let new = uri_of(&dir.join("specs/new.spec.entail")).unwrap();
         let mut client = Client::start(true, false);
-        client.open(&new, "req Z { the Ghost shall not go }\n");
+        client.open(&new, "requirement Z { the Ghost shall not go }\n");
         let unsaved = "entail checks only files on disk; save this file to check it";
         let notice = &client.published(&new).diagnostics;
         let zero = json!({"line": 0, "character": 0});
@@ -1192,7 +1192,7 @@ mod tests {
         client.change(
             &p,
             2,
-            "import doors\nreq B { when Knock the Door shall open-up }\n",
+            "import doors\nrequirement B { when Knock the Door shall open-up }\n",
         );
         assert_eq!(client.republished(&q), 0);
         client.stop();
@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn a_file_in_no_project_is_cleared_when_it_closes() {
         // On disk too, so a check after closing would find the problem.
-        let text = "req A { the Door shall not open-up }\n";
+        let text = "requirement A { the Door shall not open-up }\n";
         let dir = tree("lsp-alone", &[("a.spec.entail", text)]);
         let spec = uri_of(&dir.join("a.spec.entail")).unwrap();
         let mut client = Client::start(true, false);

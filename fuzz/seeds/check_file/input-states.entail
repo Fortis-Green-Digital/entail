@@ -3,8 +3,8 @@ class Probe : Device
 event SensorFault
 input state Health of Device = Healthy | Faulted
 state Mode of Probe = On | Off
-req IN-1 { while Probe is Faulted the Probe shall be Off }
-req IN-2 { when SensorFault the Probe shall be Faulted within 1 s }
-req IN-3 { the Device shall not be Healthy }
+invariant IN-1 { while Probe is Faulted the Probe shall be Off }
+requirement IN-2 { when SensorFault the Probe shall be Faulted within 1 s }
+invariant IN-3 { the Device shall not be Healthy }
 input event Stray
 input

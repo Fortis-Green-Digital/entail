@@ -1,7 +1,7 @@
-req A-1 { while Door is Open for 30 s and Light is On the T shall log R within 1 s "x" }
-req A-2 { the T shall x every }
-req A-3 { while Door is Open after
-req A-4 { the T shall x before 2 ms "y }
-req A-5 { the T shall log within 1 s Reading }
-req A-6 { the T shall x within 15 ms % }
-req A-7 { when E while Door is Open for 30 s if F the T shall x }
+requirement A-1 { while Door is Open for 30 s and Light is On the T shall log R within 1 s "x" }
+requirement A-2 { the T shall x every }
+requirement A-3 { while Door is Open after
+requirement A-4 { the T shall x before 2 ms "y }
+requirement A-5 { the T shall log within 1 s Reading }
+requirement A-6 { the T shall x within 15 ms % }
+requirement A-7 { when E while Door is Open for 30 s if F the T shall x }

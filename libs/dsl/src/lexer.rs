@@ -14,7 +14,6 @@ use logos::Logos;
 pub(crate) enum Token<'src> {
     /// Text the lexer does not recognise, such as `é` or `@`.
     Invalid(&'src str),
-    #[token("req", |_| Keyword::Req)]
     #[token("import", |_| Keyword::Import)]
     #[token("class", |_| Keyword::Class)]
     #[token("action", |_| Keyword::Action)]
@@ -112,7 +111,6 @@ pub(crate) enum Token<'src> {
 /// A reserved word. None of them can be a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keyword {
-    Req,
     Import,
     Class,
     Action,
@@ -155,9 +153,9 @@ pub(crate) enum Keyword {
     Enum,
     /// Reserved for a choice between objects.
     Union,
-    /// Reserved to replace `req`.
+    /// Starts a requirement, which answers a trigger or forbids an action.
     Requirement,
-    /// Reserved for rules that hold in every state.
+    /// Starts an invariant, a rule that holds in every state.
     Invariant,
     /// Reserved to mark a component or an owning list.
     Has,
@@ -194,8 +192,9 @@ pub(crate) enum Keyword {
 impl Keyword {
     /// Keywords that start a top-level item, where recovery stops. None
     /// appears inside an item, except `state` straight after `input`.
-    pub(crate) const ITEM_STARTS: [Keyword; 8] = [
-        Keyword::Req,
+    pub(crate) const ITEM_STARTS: [Keyword; 9] = [
+        Keyword::Requirement,
+        Keyword::Invariant,
         Keyword::Import,
         Keyword::Class,
         Keyword::Action,
@@ -207,7 +206,6 @@ impl Keyword {
 
     pub(crate) fn text(self) -> &'static str {
         match self {
-            Self::Req => "req",
             Self::Import => "import",
             Self::Class => "class",
             Self::Action => "action",
@@ -301,7 +299,7 @@ mod tests {
 
     #[test]
     fn every_keyword_lexes_as_itself_and_prints_its_text() {
-        let src = "req import class action state event feature the shall when while \
+        let src = "import class action state event feature the shall when while \
                    if then where and or not is of within every after before for \
                    until immediately eventually always be initially object subject \
                    enum union requirement invariant has on const each some one child \

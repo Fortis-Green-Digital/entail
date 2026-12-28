@@ -27,17 +27,17 @@ For each event, the author proves that it keeps the invariants true. Most work i
 Here is part of the example thermostat in entail:
 
 ```entail
-req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
 
-req THERM-003 {
+requirement THERM-003 {
   while Thermostat is On and Thermostat is Idle
   when ReadingArrives
   the Thermostat shall be Heating
 }
 
-req THERM-005 { when SensorFault the Thermostat shall be Off }
-req THERM-006 { when SensorFault the Thermostat shall be Idle }
-req THERM-007 { when SensorFault the Thermostat shall be Faulted }
+requirement THERM-005 { when SensorFault the Thermostat shall be Off }
+requirement THERM-006 { when SensorFault the Thermostat shall be Idle }
+requirement THERM-007 { when SensorFault the Thermostat shall be Faulted }
 ```
 
 And roughly the same model in Event-B. Each entail state group becomes a variable, and its values become constants in a context:

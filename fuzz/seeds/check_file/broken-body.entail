@@ -1,5 +1,5 @@
-req A-1 { oops }
-req A-2 { where F oops }
-req A-3 { while T is }
-req A-4 { where F and }
-req A-5 { the T shall log R "x" "y" }
+requirement A-1 { oops }
+requirement A-2 { where F oops }
+requirement A-3 { while T is }
+requirement A-4 { where F and }
+requirement A-5 { the T shall log R "x" "y" }

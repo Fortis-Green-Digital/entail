@@ -4,10 +4,9 @@
 //! starts it, the system's actions, and the post-state. A requirement with
 //! a trigger reads its `while` states in the pre-state and its response
 //! after the event: a state in the post-state, an action during the step.
-//! One without a trigger and with a state response is an invariant, which
-//! holds in every state, pre and post. One without a trigger and with an
-//! action must be a `shall not`, which reads its `while` states in the
-//! pre-state.
+//! An `invariant` has no trigger and a state response, and holds in every
+//! state, pre and post. A `requirement` without a trigger must be a
+//! `shall not` action, which reads its `while` states in the pre-state.
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -52,15 +51,17 @@ pub struct Formal {
 }
 
 impl Formal {
-    /// Whether it holds in every state: it has no trigger and a state
-    /// response.
+    /// Whether it holds in every state: it was written `invariant`, which
+    /// [`formalize`] keeps only with no trigger and a state response.
     pub fn invariant(&self) -> bool {
         self.trigger.is_none() && matches!(self.response, Fact::State { .. })
     }
 }
 
 /// `requirement` as the verifier reads it, or `None` when `entail check`
-/// would flag it: an action with no trigger that is not a `shall not`.
+/// would flag its shape: an invariant with a trigger or an action, or a
+/// requirement with no trigger whose response is a state or an action that
+/// is not a `shall not`.
 pub fn formalize(requirement: &Requirement) -> Option<Formal> {
     let scope = requirement.states.iter().map(|state| Fact::State {
         subject: state.subject.text.clone(),
@@ -69,18 +70,22 @@ pub fn formalize(requirement: &Requirement) -> Option<Formal> {
     let trigger = requirement.trigger.as_ref().map(|trigger| match trigger {
         Trigger::When(event) | Trigger::If(event) => event.text.clone(),
     });
+    let state = matches!(requirement.response, Response::State(_));
+    let fits = if requirement.invariant {
+        trigger.is_none() && state
+    } else {
+        trigger.is_some() || (!state && requirement.negated)
+    };
+    if !fits {
+        return None;
+    }
     let system = requirement.system.text.clone();
     let response = match &requirement.response {
-        Response::Action { action, object } => {
-            if trigger.is_none() && !requirement.negated {
-                return None;
-            }
-            Fact::Action {
-                system,
-                action: action.text.clone(),
-                object: object.as_ref().map(|o| o.text.clone()),
-            }
-        }
+        Response::Action { action, object } => Fact::Action {
+            system,
+            action: action.text.clone(),
+            object: object.as_ref().map(|o| o.text.clone()),
+        },
         Response::State(value) => Fact::State {
             subject: system,
             value: value.text.clone(),
@@ -132,7 +137,7 @@ mod tests {
     #[test]
     fn keeps_every_part() {
         let f = formal(
-            "req A { where Display and Remote while T is On and D is Shut \
+            "requirement A { where Display and Remote while T is On and D is Shut \
              when E the T shall log Reading }",
         );
         assert_eq!(
@@ -149,31 +154,53 @@ mod tests {
                 },
             })
         );
-        let f = formal("req A { if E then the T shall not be Off }").unwrap();
+        let f = formal("requirement A { if E then the T shall not be Off }").unwrap();
         assert_eq!(
             (f.trigger, f.negated, f.response),
             (Some(s("E")), true, state("T", "Off"))
         );
-        let f = formal("req A { the T shall not x }").unwrap();
+        let f = formal("requirement A { the T shall not x }").unwrap();
         assert_eq!((f.trigger, f.negated), (None, true));
         // `entail check` flags an action that nothing triggers.
-        assert_eq!(formal("req A { the T shall x }"), None);
+        assert_eq!(formal("requirement A { the T shall x }"), None);
     }
 
     #[test]
-    fn an_untriggered_state_is_an_invariant() {
-        let invariant = |src: &str| formal(src).unwrap().invariant();
-        assert!(invariant("req A { while T is On the T shall be Hot }"));
-        assert!(invariant("req A { the T shall not be Hot }"));
-        assert!(!invariant("req A { when E the T shall be Hot }"));
-        assert!(!invariant("req A { the T shall not x }"));
+    fn reads_the_keyword_and_skips_a_shape_check_flags() {
+        let invariant = |src: &str| formal(src).map(|f| f.invariant());
+        assert_eq!(
+            invariant("invariant A { while T is On the T shall be Hot }"),
+            Some(true)
+        );
+        assert_eq!(
+            invariant("invariant A { the T shall not be Hot }"),
+            Some(true)
+        );
+        assert_eq!(
+            invariant("requirement A { when E the T shall be Hot }"),
+            Some(false)
+        );
+        assert_eq!(
+            invariant("requirement A { the T shall not x }"),
+            Some(false)
+        );
+        // `entail check` flags each of these.
+        assert_eq!(invariant("requirement A { the T shall not be Hot }"), None);
+        assert_eq!(invariant("invariant A { when E the T shall be Hot }"), None);
+        assert_eq!(invariant("invariant A { the T shall not x }"), None);
+        assert_eq!(invariant("requirement A { the T shall x }"), None);
     }
 
     #[test]
     fn lists_each_trigger_once() {
         let mut formals: Vec<Formal> = ["when F", "when E", "if F then", ""]
             .iter()
-            .map(|when| formal(&alloc::format!("req A {{ {when} the T shall not x }}")).unwrap())
+            .map(|when| {
+                formal(&alloc::format!(
+                    "requirement A {{ {when} the T shall not x }}"
+                ))
+                .unwrap()
+            })
             .collect();
         assert_eq!(events(&formals), [s("E"), s("F")]);
         formals.clear();

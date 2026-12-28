@@ -11,5 +11,5 @@ state Mode of Thermostat = Idle, Heating |
 state Power of the = On
 event
 feature is
-req A-1 { the Heater shall "on" }
+requirement A-1 { the Heater shall "on" }
 import late

@@ -43,7 +43,8 @@ Fence entail code with `entail`. Both sites colour it with the editors' own gram
 
 ````text
 ```entail
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log" }
+#[note = "to the audit log"]
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
 ```
 ````
 

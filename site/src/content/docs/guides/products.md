@@ -18,7 +18,7 @@ feature Display
 A `where` condition makes a requirement apply only in products that have every feature it names:
 
 ```entail
-req THERM-008 { where Display when ReadingArrives the Thermostat shall show Reading }
+requirement THERM-008 { where Display when ReadingArrives the Thermostat shall show Reading }
 ```
 
 ## List the products

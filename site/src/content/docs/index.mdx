@@ -27,16 +27,16 @@ import devices
 import thermostat
 
 // An invariant: every state meets it.
-req THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
 
 // A state change: `while` reads the state before the event, `shall be` the state after.
-req THERM-003 {
+requirement THERM-003 {
   while Thermostat is On and Thermostat is Idle
   when ReadingArrives
   the Thermostat shall be Heating
 }
 
-req THERM-004 { if SensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if SensorFault then the Thermostat shall shut-down }
 ```
 
 ## Two commands: check and verify

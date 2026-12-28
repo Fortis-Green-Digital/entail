@@ -1,3 +1,3 @@
-req A-1 { if SensorFault the T shall shut-down }
-req A-2 { if SensorFault then then the T shall x }
-req A-3 { if the Sensor is Faulted then the T shall x }
+requirement A-1 { if SensorFault the T shall shut-down }
+requirement A-2 { if SensorFault then then the T shall x }
+requirement A-3 { if the Sensor is Faulted then the T shall x }

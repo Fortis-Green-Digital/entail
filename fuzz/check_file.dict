@@ -1,7 +1,6 @@
 # Tokens of the entail DSL, for `cargo fuzz run ... -- -dict=fuzz/check_file.dict`.
 # libFuzzer reads each value as a quoted string, so a newline or a non-ASCII
 # character must be written as \x escapes.
-"req"
 "the"
 "shall"
 "import"
@@ -89,3 +88,6 @@
 "within 1 s"
 "shall be"
 "shall not"
+"#[note = \"x\"]"
+"#[description = \"x\"]"
+"invariant I { the T shall be On }"

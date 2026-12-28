@@ -126,12 +126,14 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
   an importer and goes out through a printer. **Requirements are strict:**
   every clause names formal terms (system, action, object, states, events,
-  features), and a trailing quoted string is only an unchecked note, so
-  `shall "log every reading"` is an error that asks for an action. The
+  features), and free text lives only in attributes such as `#[note =
+  "…"]` above an item, so `shall "log every reading"` is an error that
+  asks for an action, and a quoted note after the response is an error
+  that offers the attribute. The
   importer never guesses meaning: it emits prose, and the checker tells the
   author which terms to formalise. Conditions go in the order `where`,
   `while`, then one `when` or `if … then`, before `the S shall not?
-  (action Object? | be State) "note"?`; the parser accepts any
+  (action Object? | be State)`; the parser accepts any
   order and reports what is wrong afterwards, so authors get a targeted
   message instead of a token list.
 - **Requirements read one step, with Event-B's frame rule.** A step is a
@@ -140,10 +142,11 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   two ticks, `PRE` (0) and `POST` (1, which also holds the event and the
   actions). A triggered requirement reads its `while` states in the
   pre-state and its response in the post-state, so `while S is X when E
-  the S shall be Y` is a state change. A requirement with no trigger and
-  a state response is an invariant, which both ticks must meet; an action
-  needs a trigger unless it is `shall not`, and an untriggered `shall
-  not` action reads its `while` states in the pre-state. A state keeps
+  the S shall be Y` is a state change. An `invariant` has no trigger and
+  a state response, and both ticks must meet it; a `requirement` needs a
+  trigger unless it is a `shall not` action, which reads its `while`
+  states in the pre-state. `entail check` reports an item whose keyword
+  does not fit its shape, and `formalize` skips it. A state keeps
   its value through a step unless a triggered requirement that applies
   in the step names its group, `shall not be` included, which leaves the
   system the group's other values (`moved`, `Encoding::frame`).
@@ -156,9 +159,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   one the requirements allow; and actions such as `shall log Reading`
   have no Event-B counterpart. **entail does not check timings.** The
   parser reports a timing before or among the conditions, after a
-  response or its note, or `for d` after a `while` state, with its span
-  and a label that suggests the trailing note, as in `shall log Reading
-  "within 1 s"`, or adding to the note the requirement has. A timing
+  response, or `for d` after a `while` state, with its span and a label
+  that suggests a note, as in `#[note = "within 1 s"]`, or adding to the
+  note the requirement has. A timing
   alone does not drop the requirement, so the checks after parsing still
   report its other problems in the same run. It reports an `input` state group the
   same way and suggests an event. Under the frame rule the environment
@@ -207,12 +210,15 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   in `constants()` order.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
-  A file is a flat list of items (`import`, `req`, and the ontology
-  definitions `class`, `action`, `state`, `event`, `feature`), each
-  starting with its own keyword. A malformed item yields
-  a diagnostic and parsing continues with the next one. Recovery skips flat
-  to the next `}` or item keyword (`req`, `import`, `class`, `action`,
-  `state`, `event`, `feature`), never by balancing braces, so a broken
+  A file is a flat list of items (`import`, `requirement`, `invariant`,
+  and the ontology definitions `class`, `action`, `state`, `event`,
+  `feature`), each starting with its own keyword, and attributes
+  (`#[key = "text", …]`), which the pass after parsing in `parse` attaches
+  to the requirement or invariant after them; it reports one before
+  anything else, an unknown key, and a key set twice. A malformed item
+  yields a diagnostic and parsing continues with the next one. Recovery
+  skips flat to the next `}`, item keyword, or `#`, and a broken
+  attribute also stops at its `]`, never by balancing braces, so a broken
   block cannot swallow later ones. Keep items flat and recovery iterative;
   recursive recovery made memory grow with each `{`. No lossless tree
   (rowan) until an LSP or formatter is a goal.
@@ -244,10 +250,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including `initially`,
   `be`, and `not` and `or`, and the object model's words (`object`,
-  `subject`, `enum`, `union`, `requirement`, `invariant`, `has`, `on`,
-  `const`, `each`, `some`, `one`, `child`, `descendant`, `parent`,
-  `ancestor`, `in`, `add`, `remove`, `to`, `from`) and its `?`, `#`, `[`,
-  and `]` tokens, so a later feature never turns a name some spec already
+  `subject`, `enum`, `union`, `has`, `on`, `const`, `each`, `some`, `one`,
+  `child`, `descendant`, `parent`, `ancestor`, `in`, `add`, `remove`,
+  `to`, `from`) and its `?` token, so a later feature never turns a name some spec already
   uses into a keyword. It keeps the time words (`within`,
   `every`, `after`, `between`, `before`, `for`, `until`, `immediately`,
   `eventually`, `always`) and `input`, so the parser can point at a
@@ -258,7 +263,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   their path under an ontology root (`ontology/hvac/sensors.onto.entail` is
   `hvac.sensors`); `.spec.entail` files hold requirements and are never
   imported. Any other name is an error asking for one of the two, as is a
-  `req` in an ontology file, a definition in a spec file, or an ontology
+  requirement or invariant in an ontology file, a definition in a spec file, or an ontology
   file no import could name (outside the ontology roots, or with a `.` in a
   folder or file name). `entail.toml` has `[project] base_iri` (absolute,
   ending in `#` or `/`, only IRI characters), `[paths] specs` and

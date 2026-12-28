@@ -3,10 +3,11 @@ title: Requirements
 description: The EARS patterns in entail, the order of their clauses, and what a response can be.
 ---
 
-A requirement is `req`, an ID, and a body in braces. The body has optional conditions, then `the System shall` and a response, and an optional note.
+A requirement is `requirement`, an ID, and a body in braces. The body has optional conditions, then `the System shall` and a response. A note for readers goes in a `#[note = "…"]` attribute above it.
 
 ```entail
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log" }
+#[note = "to the audit log"]
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
 ```
 
 IDs must be unique across the project. A requirement lives in a spec file, never in an ontology file.
@@ -17,7 +18,7 @@ Each pattern but the ubiquitous one adds one kind of condition. The example proj
 
 | Pattern | Condition | Example |
 | --- | --- | --- |
-| Ubiquitous | no trigger | `the Thermostat shall be On`, or with a state: `while Thermostat is Off the Thermostat shall be Idle` |
+| Ubiquitous | no trigger, written as an `invariant` | `the Thermostat shall be On`, or with a state: `while Thermostat is Off the Thermostat shall be Idle` |
 | Event-driven | `when Event` | `when ReadingArrives the Thermostat shall log Reading` |
 | State-driven | `while Subject is State` | `while Thermostat is On and Thermostat is Idle when ReadingArrives the Thermostat shall be Heating` |
 | Unwanted behaviour | `if Event then` | `if SensorFault then the Thermostat shall shut-down` |
@@ -32,7 +33,7 @@ Each pattern but the ubiquitous one adds one kind of condition. The example proj
 A complex requirement combines conditions in a fixed order: `where`, then `while`, then one `when` or `if … then`. Join several features or several states with `and`.
 
 ```entail
-req THERM-009 {
+requirement THERM-009 {
   where Display
   while Thermostat is Heating and Thermostat is Healthy
   when SensorFault
@@ -52,11 +53,11 @@ A response is either an action or a state.
 `shall not` forbids the response. An action under `shall not` needs no trigger: it is then forbidden in every step whose state before the event meets the `while` conditions.
 
 ```entail
-req THERM-010 { while Thermostat is Off the Thermostat shall not heat }
+requirement THERM-010 { while Thermostat is Off the Thermostat shall not heat }
 ```
 
 [Steps and state](/guides/steps/) explains when each part of a requirement is read.
 
 ## Notes
 
-A quoted string after the response is a note for readers. entail does not check it, so it cannot stand in for a term: `shall "log every reading"` is an error that asks for an action.
+A note for readers goes in `#[note = "…"]` above the requirement. entail does not check it, so it cannot stand in for a term: `shall "log every reading"` is an error that asks for an action, and a quoted note after the response is an error that offers the attribute.

@@ -1,4 +1,4 @@
-req A-1 { the Heater shall turn-on }
-req A-2 { the Heater shall turn-off }
-req A-1 { the Heater shall stay-on }
-req A-1 { the Heater shall stay-off }
+requirement A-1 { the Heater shall turn-on }
+requirement A-2 { the Heater shall turn-off }
+requirement A-1 { the Heater shall stay-on }
+requirement A-1 { the Heater shall stay-off }

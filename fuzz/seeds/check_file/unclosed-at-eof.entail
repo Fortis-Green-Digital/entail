@@ -1,1 +1,1 @@
-req A-1 { the Heater shall turn-on
+requirement A-1 { the Heater shall turn-on

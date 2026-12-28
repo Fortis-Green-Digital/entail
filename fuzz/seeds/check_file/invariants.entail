@@ -1,0 +1,11 @@
+class T
+event E
+state M of T = On | Off
+action log
+invariant I-1 { while T is On the T shall be Off }
+invariant I-2 { when E the T shall be Off }
+invariant I-3 { if E then the T shall not log }
+invariant I-4 { the T shall not log }
+requirement R-1 { while T is On the T shall not be Off }
+requirement R-2 { the T shall not log }
+invariant I-5 { the T shall be

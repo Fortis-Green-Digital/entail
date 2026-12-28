@@ -16,7 +16,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use entail_dsl::{Definition, Diagnostic, Related, Requirement, Response, Span, Spec};
+use entail_dsl::{Definition, Diagnostic, Related, Requirement, Response, Span, Spec, Trigger};
 
 mod ontology;
 
@@ -234,7 +234,7 @@ fn check_sources(sources: &[Source], roles: bool) -> Checked {
     }
     for (file, found) in files.iter().zip(&mut diagnostics) {
         for requirement in file.requirements {
-            untriggered(requirement, found);
+            kind(requirement, found);
         }
     }
     duplicate_ids(&specs, &mut diagnostics);
@@ -463,7 +463,8 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
     component
 }
 
-/// Flags each requirement in an ontology file, at its `req`, and each
+/// Flags each requirement or invariant in an ontology file, at its
+/// keyword, and each
 /// definition in a spec file, at its keyword.
 fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Diagnostic>]) {
     for (i, spec) in specs.iter().enumerate() {
@@ -487,34 +488,74 @@ fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Di
         }
         for req in &spec.requirements {
             let start = req.span.start;
+            let keyword = if req.invariant {
+                "invariant"
+            } else {
+                "requirement"
+            };
             diagnostics[i].push(Diagnostic {
-                message: "an ontology file cannot hold requirements".to_string(),
-                label: "move this requirement to a `.spec.entail` file".to_string(),
-                span: start..start + "req".len(),
+                message: "an ontology file cannot hold requirements or invariants".to_string(),
+                label: format!("move this {keyword} to a `.spec.entail` file"),
+                span: start..start + keyword.len(),
                 related: Vec::new(),
             });
         }
     }
 }
 
-/// Flags an action that nothing says when to do: it has no trigger and is
-/// not a `shall not`. A state with no trigger holds at every moment.
-fn untriggered(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
-    let Response::Action { action, .. } = &requirement.response else {
-        return;
+/// Flags an item whose keyword does not fit its shape. An invariant holds
+/// in every state, so it has no trigger and a state response. A
+/// requirement answers a trigger, or forbids an action in every step, so
+/// with no trigger its response is a `shall not` action.
+fn kind(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
+    let id = &requirement.id.text;
+    let mut flag = |span: &Span, message: String, label: String| {
+        found.push(Diagnostic {
+            message,
+            label,
+            span: span.clone(),
+            related: Vec::new(),
+        });
     };
-    if requirement.trigger.is_some() || requirement.negated {
+    if requirement.invariant {
+        if let Some(Trigger::When(event) | Trigger::If(event)) = &requirement.trigger {
+            flag(
+                &event.span,
+                "an invariant holds in every state, so nothing triggers it".to_string(),
+                format!("write `requirement {id}` to answer `{}`", event.text),
+            );
+        }
+        if let Response::Action { action, .. } = &requirement.response {
+            flag(
+                &action.span,
+                "an invariant is a rule about states, so it names no action".to_string(),
+                format!(
+                    "write `requirement {id}`, because `{}` happens in a step",
+                    action.text
+                ),
+            );
+        }
         return;
     }
-    found.push(Diagnostic {
-        message: format!(
-            "`{}` needs a trigger, because an action happens in response to an event",
-            action.text
+    if requirement.trigger.is_some() {
+        return;
+    }
+    match &requirement.response {
+        Response::State(_) => flag(
+            &requirement.id.span,
+            format!("`{id}` has no trigger, so it holds in every state and is an invariant"),
+            format!("write `invariant {id}`"),
         ),
-        label: "add a `when` or `if` clause, such as `when Login`".to_string(),
-        span: action.span.clone(),
-        related: Vec::new(),
-    });
+        Response::Action { action, .. } if !requirement.negated => flag(
+            &action.span,
+            format!(
+                "`{}` needs a trigger, because an action happens in response to an event",
+                action.text
+            ),
+            "add a `when` or `if` clause, such as `when Login`".to_string(),
+        ),
+        Response::Action { .. } => {}
+    }
 }
 
 /// Flags each requirement whose ID an earlier one, in any source, uses.
@@ -582,10 +623,10 @@ mod tests {
             action turn-off
             action stay-on
             action stay-off
-            req A-1 { the Heater shall not turn-on }
-            req A-2 { the Heater shall not turn-off }
-            req A-1 { the Heater shall not stay-on }
-            req A-1 { the Heater shall not stay-off }
+            requirement A-1 { the Heater shall not turn-on }
+            requirement A-2 { the Heater shall not turn-off }
+            requirement A-1 { the Heater shall not stay-on }
+            requirement A-1 { the Heater shall not stay-off }
         "#;
         let diagnostics = check_source(src);
         let flagged: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
@@ -604,38 +645,60 @@ mod tests {
     }
 
     #[test]
-    fn an_action_needs_a_trigger_unless_it_is_a_shall_not() {
+    fn each_keyword_fits_its_shape() {
         let src = "class T\nevent E\nstate M of T = On | Off\naction log\naction heat\n\
-                   req A { the T shall log }\n\
-                   req B { while T is On the T shall heat \"soon\" }\n\
-                   req C { when E the T shall log }\n\
-                   req D { if E then the T shall heat }\n\
-                   req F { the T shall not log }\n\
-                   req G { the T shall not heat }\n\
-                   req H { while T is On the T shall be Off }";
+                   requirement A { the T shall log }\n\
+                   requirement B { while T is On the T shall heat }\n\
+                   requirement C { when E the T shall log }\n\
+                   requirement D { if E then the T shall heat }\n\
+                   requirement F { the T shall not log }\n\
+                   requirement G { while T is On the T shall not be Off }\n\
+                   requirement H { when E the T shall be Off }\n\
+                   invariant I { while T is On the T shall be Off }\n\
+                   invariant J { when E the T shall be Off }\n\
+                   invariant K { if E then the T shall not log }\n\
+                   invariant L { the T shall not heat }";
         let diagnostics = check_source(src);
-        let flagged: Vec<(&str, &str)> = diagnostics
+        let flagged: Vec<(&str, &str, &str)> = diagnostics
             .iter()
-            .map(|d| (&src[d.span.clone()], d.message.as_str()))
+            .map(|d| (&src[d.span.clone()], d.message.as_str(), d.label.as_str()))
             .collect();
+        let untimely = "add a `when` or `if` clause, such as `when Login`";
+        let unstated = "an invariant holds in every state, so nothing triggers it";
+        let actionless = "an invariant is a rule about states, so it names no action";
         assert_eq!(
             flagged,
             [
                 (
                     "log",
-                    "`log` needs a trigger, because an action happens in response to an event"
+                    "`log` needs a trigger, because an action happens in response to an event",
+                    untimely
                 ),
                 (
                     "heat",
-                    "`heat` needs a trigger, because an action happens in response to an event"
+                    "`heat` needs a trigger, because an action happens in response to an event",
+                    untimely
+                ),
+                (
+                    "G",
+                    "`G` has no trigger, so it holds in every state and is an invariant",
+                    "write `invariant G`"
+                ),
+                ("E", unstated, "write `requirement J` to answer `E`"),
+                ("E", unstated, "write `requirement K` to answer `E`"),
+                (
+                    "log",
+                    actionless,
+                    "write `requirement K`, because `log` happens in a step"
+                ),
+                (
+                    "heat",
+                    actionless,
+                    "write `requirement L`, because `heat` happens in a step"
                 ),
             ]
         );
         assert_eq!(diagnostics[0].span.start, src.find("log }").unwrap());
-        assert_eq!(
-            diagnostics[0].label,
-            "add a `when` or `if` clause, such as `when Login`"
-        );
     }
 
     #[test]
@@ -686,9 +749,9 @@ mod tests {
             class Heater
             action turn-on
             action turn-off
-            req A-1 { the Heater shall not turn-on }
-            req A-1 { the Heater shall not turn-off }
-            req A-2 { the Heater "broken" }
+            requirement A-1 { the Heater shall not turn-on }
+            requirement A-1 { the Heater shall not turn-off }
+            requirement A-2 { the Heater "broken" }
         "#;
         let messages: Vec<String> = check_source(src).into_iter().map(|d| d.message).collect();
         assert_eq!(
@@ -701,7 +764,7 @@ mod tests {
     fn a_parse_diagnostics_related_label_points_into_its_own_file() {
         let sources = [
             ontology("m", "class T\nevent E\nevent F\naction x"),
-            spec("import m\nreq A { when E when F the T shall x }"),
+            spec("import m\nrequirement A { when E when F the T shall x }"),
         ];
         let found = check_project(&sources).diagnostics;
         let related = &found[1][0].related[0];
@@ -712,9 +775,11 @@ mod tests {
     #[test]
     fn requirement_ids_are_unique_across_the_project() {
         let sources = [
-            spec("import h\nreq A-1 { the H shall not x }"),
-            spec("import h\nreq B-1 { the H shall not x }\nreq A-1 { the H shall not y }"),
-            spec("import h\nreq B-1 { the H shall not z }"),
+            spec("import h\nrequirement A-1 { the H shall not x }"),
+            spec(
+                "import h\nrequirement B-1 { the H shall not x }\nrequirement A-1 { the H shall not y }",
+            ),
+            spec("import h\nrequirement B-1 { the H shall not z }"),
             ontology("h", "class H\naction x\naction y\naction z"),
         ];
         let found = check_project(&sources).diagnostics;
@@ -724,7 +789,7 @@ mod tests {
             .flatten()
             .flat_map(|d| d.related.iter().map(|r| (r.source, r.span.start)))
             .collect();
-        assert_eq!(related, [(0, 13), (1, 13)]);
+        assert_eq!(related, [(0, 21), (1, 21)]);
     }
 
     #[test]
@@ -732,7 +797,7 @@ mod tests {
         let sources = [
             ontology("devices", ""),
             spec(
-                "import devices\nimport hvac.sensors\nimport thermostat\nreq A { the H shall not x }",
+                "import devices\nimport hvac.sensors\nimport thermostat\nrequirement A { the H shall not x }",
             ),
             // A spec cannot be imported, whatever module it is given.
             Source {
@@ -1010,35 +1075,47 @@ mod tests {
     }
 
     #[test]
-    fn a_requirement_in_an_ontology_file_is_flagged_at_its_req() {
-        let text = "import b\nreq A { the H shall not x }";
+    fn a_requirement_in_an_ontology_file_is_flagged_at_its_keyword() {
+        let text = "import b\nrequirement A { the H shall not x }";
         let sources = [
             ontology("a", text),
             ontology("b", "class H\naction x"),
             spec(text),
             // Its terms and timing are not checked, so it gets one
             // diagnostic.
-            ontology("c", "req C { the Ghost shall x }"),
+            ontology(
+                "c",
+                "requirement C { the Ghost shall x }\ninvariant D { the H shall be Off }",
+            ),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
-            [(0, "req"), (2, "A"), (3, "req")]
+            [
+                (0, "requirement"),
+                (2, "A"),
+                (3, "requirement"),
+                (3, "invariant")
+            ]
         );
         assert_eq!(
             found[0][0].message,
-            "an ontology file cannot hold requirements"
+            "an ontology file cannot hold requirements or invariants"
         );
         assert_eq!(
             found[0][0].label,
             "move this requirement to a `.spec.entail` file"
+        );
+        assert_eq!(
+            found[3][1].label,
+            "move this invariant to a `.spec.entail` file"
         );
     }
 
     #[test]
     fn a_definition_in_a_spec_file_is_flagged_at_its_keyword_and_nothing_else() {
         let text = "class A : Missing\naction go(Missing)\nstate Mode of Missing = On\n\
-                    event E\nfeature F\nreq R { the A shall not go A }";
+                    event E\nfeature F\nrequirement R { the A shall not go A }";
         let sources = [spec(text)];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
@@ -1082,7 +1159,7 @@ mod tests {
                 "thermostat",
                 "import devices\nclass Thermostat : Device\nclass E\naction log(Device)",
             ),
-            spec("import thermostat\nreq R { the Thermostat shall not log Device }"),
+            spec("import thermostat\nrequirement R { the Thermostat shall not log Device }"),
         ];
         let found = check_project(&sources).diagnostics;
         // The cycle runs through both modules and is reported once, in the
@@ -1127,12 +1204,12 @@ mod tests {
             // Imports out of order, so a lookup must not assume they are.
             spec(
                 "import thermostat\nimport devices\nimport modes\n\
-                 req A { while Thermostat is Heating when Fault the Device shall log }",
+                 requirement A { while Thermostat is Heating when Fault the Device shall log }",
             ),
             spec(
                 "import thermostat\n\
-                 req C { while Thermostat is Idle when Fault the Device shall log }\n\
-                 req D { the Device shall not log }",
+                 requirement C { while Thermostat is Idle when Fault the Device shall log }\n\
+                 requirement D { the Device shall not log }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1173,8 +1250,8 @@ mod tests {
         let sources = [
             ontology("a", "class A\naction go"),
             ontology("b", "class B"),
-            spec("req X { the A shall not go }\nreq Y { the B shall not go }"),
-            spec("req X2 { the B shall not go }"),
+            spec("requirement X { the A shall not go }\nrequirement Y { the B shall not go }"),
+            spec("requirement X2 { the B shall not go }"),
             // Unnamed, as a file outside the ontology roots is.
             Source {
                 module: None,
@@ -1182,7 +1259,7 @@ mod tests {
                 role: Role::Ontology,
                 reported: true,
             },
-            spec("import a\nreq Z { the C shall not go }"),
+            spec("import a\nrequirement Z { the C shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
@@ -1231,7 +1308,7 @@ mod tests {
         let n = 2000;
         let module = "m".repeat(n);
         let text: String = (0..n)
-            .map(|i| format!("req R{i} {{ the X shall not go }}\n"))
+            .map(|i| format!("requirement R{i} {{ the X shall not go }}\n"))
             .collect();
         let sources = [ontology(&module, "class X\naction go"), spec(&text)];
         let found = check_project(&sources).diagnostics;
@@ -1243,7 +1320,7 @@ mod tests {
         let sources = [
             ontology("m", "class A\naction go"),
             ontology("m", "class B"),
-            spec("import m\nreq R { the B shall not go }"),
+            spec("import m\nrequirement R { the B shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, ""), (2, "B")]);
@@ -1260,11 +1337,11 @@ mod tests {
             ontology("m", "class T\nstate S of T = On\naction go"),
             spec(
                 "import m\nimport modes\n\
-                 req A { while T is Heating the T shall not go }\n\
-                 req B { while T is On and Ghost is On the T shall not go }",
+                 requirement A { while T is Heating the T shall not go }\n\
+                 requirement B { while T is On and Ghost is On the T shall not go }",
             ),
             // With every import found, the same value is flagged.
-            spec("import m\nreq C { while T is Heating the T shall not go }"),
+            spec("import m\nrequirement C { while T is Heating the T shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, "modes"), (2, "Heating")]);
@@ -1277,7 +1354,7 @@ mod tests {
             ontology("m", "class T\nstate S of T = Idle\naction go"),
             ontology("n", "import m\nclass X : T"),
             spec(
-                "import n\nreq A { while X is Idle the X shall not go }\nreq B { the X shall not go }",
+                "import n\nrequirement A { while X is Idle the X shall not go }\nrequirement B { the X shall not go }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1296,7 +1373,7 @@ mod tests {
             sources[0],
             sources[1],
             spec(
-                "import n\nreq B { the X shall not go }\nreq A { while X is Idle the X shall not go }",
+                "import n\nrequirement B { the X shall not go }\nrequirement A { while X is Idle the X shall not go }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1335,10 +1412,10 @@ mod tests {
         let gates = "import shapes\nclass Gate : Door";
         let extra = "event Thud";
         let reqs = "import shapes\nimport gates\n\
-                    req A { where Bell while Valve is Idle when Knock the Gate shall open-up Gate }\n\
-                    req B { when Bell the Door shall be Idle }\n\
-                    req C { if Open then the Door shall ring }\n\
-                    req D { when Thud the Door shall ring }";
+                    requirement A { where Bell while Valve is Idle when Knock the Gate shall open-up Gate }\n\
+                    requirement B { when Bell the Door shall be Idle }\n\
+                    requirement C { if Open then the Door shall ring }\n\
+                    requirement D { when Thud the Door shall ring }";
         let sources = [
             ontology("shapes", shapes),
             ontology("gates", gates),

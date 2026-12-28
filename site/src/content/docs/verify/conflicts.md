@@ -10,8 +10,8 @@ description: Contradictions, conflicts on an event, states that keep their value
 When no state meets every invariant, no run can start. entail drops each invariant in turn to find a smallest set that still contradicts:
 
 ```entail
-req THERM-031 { the Thermostat shall be Off }
-req THERM-032 { the Thermostat shall be On }
+invariant THERM-031 { the Thermostat shall be Off }
+invariant THERM-032 { the Thermostat shall be On }
 ```
 
 ```text
@@ -34,8 +34,8 @@ Error: `THERM-031` and `THERM-032` contradict
 A conflict is a state that meets the invariants and an event from it that the system cannot answer: every choice of actions and next state breaks some requirement. The state and the event are the environment's; the actions and the next state are the system's.
 
 ```entail
-req THERM-011 { when Reset the Thermostat shall be On }
-req THERM-030 { when Reset the Thermostat shall be Off }
+requirement THERM-011 { when Reset the Thermostat shall be On }
+requirement THERM-030 { when Reset the Thermostat shall be Off }
 ```
 
 ```text
@@ -93,7 +93,7 @@ The fix is usually a requirement that sets the state on that event, here `when S
 A requirement applies in a step when its event happens, its `while` states held before it, and the product has its `where` features. In each product, Z3 asks whether each requirement can apply in some step, from a state that meets the invariants, in which every requirement holds. If not, it holds only vacuously: its `while` states may never hold together, or the invariants rule them out.
 
 ```entail
-req THERM-033 { while Thermostat is Off and Thermostat is Heating when Reset the Thermostat shall log Reading }
+requirement THERM-033 { while Thermostat is Off and Thermostat is Heating when Reset the Thermostat shall log Reading }
 ```
 
 ```text

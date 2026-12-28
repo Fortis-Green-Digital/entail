@@ -35,7 +35,8 @@ const OBJECT_CLASS_NAME: &str = "object class name";
 const GROUP_NAME: &str = "state group name";
 const OWNER_NAME: &str = "owner class name";
 const VALUE_NAME: &str = "state value name";
-const NAMES: [&str; 15] = [
+const ATTRIBUTE_KEY: &str = "attribute key";
+const NAMES: [&str; 16] = [
     REQUIREMENT_ID,
     MODULE_NAME,
     FEATURE_NAME,
@@ -51,7 +52,10 @@ const NAMES: [&str; 15] = [
     GROUP_NAME,
     OWNER_NAME,
     VALUE_NAME,
+    ATTRIBUTE_KEY,
 ];
+/// The attribute keys entail knows, in the order a label lists them.
+const KEYS: [&str; 2] = ["description", "note"];
 /// Stands for the four clause keywords, so a broken body does not list each.
 const CONDITION: &str = "a `where`, `while`, `when`, or `if` clause";
 /// The label of tokens that parse only so a diagnostic can name a mistake,
@@ -85,8 +89,33 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
     // What the first item after the imports is, even a broken one, so a
     // later import is flagged.
     let mut first_item: Option<&str> = None;
+    // Attributes since the last item, which describe the next one.
+    let mut pending: Vec<Attribute> = Vec::new();
     for item in items.unwrap_or_default() {
         match item {
+            Item::Attribute(attribute) => {
+                pending.push(attribute);
+                continue;
+            }
+            // A broken requirement's attributes go with it, and its own
+            // diagnostic is enough.
+            Item::Broken("requirement" | "invariant") => pending.clear(),
+            Item::Requirement(_) => {}
+            Item::Junk => misplaced(
+                &mut pending,
+                &mut diagnostics,
+                "describes nothing",
+                "add a requirement or invariant after it, or remove it",
+            ),
+            _ => misplaced(
+                &mut pending,
+                &mut diagnostics,
+                "describes only a requirement or invariant",
+                "move it above a requirement or invariant",
+            ),
+        }
+        match item {
+            Item::Attribute(_) | Item::Junk => {}
             Item::Import(import) => {
                 // The module's parts must touch: `hvac . sensors` would
                 // otherwise read as `hvac.sensors`, away from its source.
@@ -110,9 +139,14 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                 spec.imports.push(import);
             }
             Item::Requirement(draft) => {
-                first_item.get_or_insert("requirement");
+                first_item.get_or_insert(if draft.invariant {
+                    "invariant"
+                } else {
+                    "requirement"
+                });
+                let [description, note] = keys(core::mem::take(&mut pending), &mut diagnostics);
                 spec.requirements
-                    .extend(requirement(*draft, &mut diagnostics));
+                    .extend(requirement(*draft, note, description, &mut diagnostics));
             }
             Item::Definition(definition, problems) => {
                 first_item.get_or_insert("definition");
@@ -124,6 +158,12 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
             }
         }
     }
+    misplaced(
+        &mut pending,
+        &mut diagnostics,
+        "describes nothing",
+        "add a requirement or invariant after it, or remove it",
+    );
     diagnostics.sort_by_key(|d| d.span.start);
     // Recovery can report one bad token from two parsers, such as a
     // keyword that ends a broken body and then starts no item. The sort is
@@ -132,10 +172,67 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
     (spec, diagnostics)
 }
 
+/// `#[key = "text", …]`: its keys and values, and its span.
+#[derive(Clone)]
+struct Attribute {
+    pairs: Vec<(Text, Text)>,
+    span: Span,
+}
+
+/// Reports each of `pending`, which describe no requirement, and clears
+/// it: an attribute that `describes` the wrong thing, with `label`.
+fn misplaced(
+    pending: &mut Vec<Attribute>,
+    diagnostics: &mut Vec<Diagnostic>,
+    describes: &str,
+    label: &str,
+) {
+    for attribute in pending.drain(..) {
+        diagnostics.push(problem(
+            attribute.span,
+            format!("this attribute {describes}"),
+            label.to_string(),
+        ));
+    }
+}
+
+/// The value of each of [`KEYS`] in `attributes`, which describe one
+/// item, reporting a key entail does not know and a key set twice.
+fn keys(attributes: Vec<Attribute>, diagnostics: &mut Vec<Diagnostic>) -> [Option<Text>; 2] {
+    let mut values: [Option<(Span, Text)>; 2] = [None, None];
+    for (key, value) in attributes.into_iter().flat_map(|a| a.pairs) {
+        let Some(slot) = KEYS.iter().position(|known| *known == key.text) else {
+            diagnostics.push(problem(
+                key.span,
+                format!("unknown attribute key `{}`", key.text),
+                "expected `description` or `note`".to_string(),
+            ));
+            continue;
+        };
+        if let Some((first, _)) = &values[slot] {
+            diagnostics.push(Diagnostic {
+                message: format!("`{}` is set twice", key.text),
+                label: "remove this, or join it with the first".to_string(),
+                span: key.span,
+                related: Vec::from([Related {
+                    source: 0,
+                    span: first.clone(),
+                    label: "first set here".to_string(),
+                }]),
+            });
+            continue;
+        }
+        values[slot] = Some((key.span, value));
+    }
+    values.map(|value| value.map(|(_, text)| text))
+}
+
 /// A top-level item.
 #[derive(Clone)]
 enum Item {
     Import(Import),
+    /// An attribute, which the item after it takes.
+    Attribute(Attribute),
     /// Boxed, because a draft is much larger than an import.
     Requirement(Box<Draft>),
     /// A definition, with problems that did not stop it parsing, such as a
@@ -144,12 +241,16 @@ enum Item {
     /// A requirement or definition that did not parse, named by what it
     /// is; its diagnostic is already reported.
     Broken(&'static str),
+    /// Text that starts no item, skipped with its diagnostic reported.
+    Junk,
 }
 
 /// A requirement as written, before [`requirement`] checks the order and
 /// shape of its conditions.
 #[derive(Clone)]
 struct Draft {
+    /// Whether it is written `invariant`.
+    invariant: bool,
     id: Text,
     conditions: Vec<Condition>,
     system: Text,
@@ -157,9 +258,10 @@ struct Draft {
     not: Option<Span>,
     response: Response,
     /// Each timing, which entail does not check: before the conditions or
-    /// among them, after the response, or after the note.
+    /// among them, after the response, or after a quoted note.
     times: Vec<RawTiming>,
-    note: Option<Text>,
+    /// A quoted note after the response, which belongs in an attribute.
+    stray: Option<Text>,
     span: Span,
 }
 
@@ -222,10 +324,24 @@ impl Clause {
     }
 }
 
-/// Checks the order and shape of `draft`'s conditions. Returns the
-/// requirement, or `None` after adding a diagnostic for each problem.
-fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requirement> {
+/// Checks the order and shape of `draft`'s conditions, given the note and
+/// description of its attributes. Returns the requirement, or `None` after
+/// adding a diagnostic for each problem.
+fn requirement(
+    draft: Draft,
+    note: Option<Text>,
+    description: Option<Text>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Requirement> {
     let reported = diagnostics.len();
+    let item = if draft.invariant {
+        "invariant"
+    } else {
+        "requirement"
+    };
+    // The note a timing's label offers to join: the attribute's, or else
+    // the quoted one in the body.
+    let joined = note.as_ref().or(draft.stray.as_ref());
     // What it says about timings, which does not drop it.
     let mut timings = Vec::new();
     let mut features = Vec::new();
@@ -276,7 +392,7 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
                 for (state, time) in timed {
                     if let Some(time) = time {
                         let message = "entail does not check how long a state has held";
-                        timings.push(untimed(&time, message, draft.note.as_ref()));
+                        timings.push(untimed(&time, message, joined, item));
                     }
                     states.push(state);
                 }
@@ -300,13 +416,30 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
     let broken = diagnostics.len() > reported;
     for time in &draft.times {
         let message = "entail does not check timings";
-        timings.push(untimed(time, message, draft.note.as_ref()));
+        timings.push(untimed(time, message, joined, item));
     }
     diagnostics.extend(timings);
+    // A quoted note is reported too, but does not drop the requirement.
+    if let Some(stray) = &draft.stray {
+        let label = if note.is_some() {
+            format!("add this to the `#[note]` above the {item}")
+        } else {
+            format!(
+                "move this into `#[note = \"{}\"]` above the {item}",
+                stray.text
+            )
+        };
+        diagnostics.push(problem(
+            stray.span.clone(),
+            "a note goes in an attribute".to_string(),
+            label,
+        ));
+    }
     if broken {
         return None;
     }
     Some(Requirement {
+        invariant: draft.invariant,
         id: draft.id,
         features,
         states,
@@ -314,7 +447,8 @@ fn requirement(draft: Draft, diagnostics: &mut Vec<Diagnostic>) -> Option<Requir
         system: draft.system,
         negated: draft.not.is_some(),
         response: draft.response,
-        note: draft.note,
+        note,
+        description,
         span: draft.span,
     })
 }
@@ -332,15 +466,17 @@ fn problem(span: Span, message: String, label: String) -> Diagnostic {
 /// The diagnostic for `time`, a timing entail does not check, with
 /// `message`, in a requirement whose note is `note`, if it has one. Its
 /// label offers the timing as a note, which entail keeps unchecked: the
-/// note it already has, or a new one after the response.
-fn untimed(time: &RawTiming, message: &str, note: Option<&Text>) -> Diagnostic {
+/// note it already has, or a new `#[note]` above the `item`, its keyword.
+fn untimed(time: &RawTiming, message: &str, note: Option<&Text>, item: &str) -> Diagnostic {
     let written = time.written();
     let label = match note {
         Some(note) => {
             let text = &note.text;
-            format!("remove this, or add it to the note: `\"{text}, {written}\"`")
+            format!("remove this, or add it to the note: `#[note = \"{text}, {written}\"]`")
         }
-        None => format!("remove this, or keep it as a note after the response: `\"{written}\"`"),
+        None => {
+            format!("remove this, or keep it as a note above the {item}: `#[note = \"{written}\"]`")
+        }
     };
     problem(time.span.clone(), message.to_string(), label)
 }
@@ -349,15 +485,23 @@ fn keyword<'src>(keyword: Keyword) -> Token<'src> {
     Token::Keyword(keyword)
 }
 
-/// Tokens that start an item, where recovery stops.
-fn item_starts<'src>() -> [Token<'src>; 8] {
-    Keyword::ITEM_STARTS.map(Token::Keyword)
+/// Tokens that start an item, where recovery stops: the item keywords and
+/// the `#` of an attribute.
+fn item_starts<'src>() -> [Token<'src>; 10] {
+    let [a, b, c, d, e, f, g, h, i] = Keyword::ITEM_STARTS.map(Token::Keyword);
+    [Token::Hash, a, b, c, d, e, f, g, h, i]
 }
 
 /// The tokens that start an item, plus `}`.
-fn item_starts_or_rbrace<'src>() -> [Token<'src>; 9] {
-    let [a, b, c, d, e, f, g, h] = item_starts();
-    [Token::RBrace, a, b, c, d, e, f, g, h]
+fn item_starts_or_rbrace<'src>() -> [Token<'src>; 11] {
+    let [a, b, c, d, e, f, g, h, i, j] = item_starts();
+    [Token::RBrace, a, b, c, d, e, f, g, h, i, j]
+}
+
+/// Where a broken attribute's recovery stops: its `]`, a `}`, or an item.
+fn attribute_stops<'src>() -> [Token<'src>; 12] {
+    let [a, b, c, d, e, f, g, h, i, j, k] = item_starts_or_rbrace();
+    [Token::RBracket, a, b, c, d, e, f, g, h, i, j, k]
 }
 
 fn spec_parser<'tok, 'src: 'tok, I>()
@@ -498,7 +642,7 @@ where
                 .map(|(action, object)| Response::Action { action, object }),
         )))
         .then(time.labelled(UNLISTED).or_not())
-        .then(note.labelled("quoted note").or_not())
+        .then(note.labelled(UNLISTED).or_not())
         .then(time.labelled(UNLISTED).or_not());
 
     let import = just(keyword(Keyword::Import))
@@ -528,33 +672,41 @@ where
                 .to(None),
         ));
 
-    let requirement = just(keyword(Keyword::Req))
-        .ignore_then(name.labelled(REQUIREMENT_ID))
-        .then(body)
-        .map_with(|(id, body), e| {
-            let Some((lead, (((((system, not), response), time), note), last))) = body else {
-                return Some(Item::Broken("requirement"));
-            };
-            let mut conditions = Vec::new();
-            let mut times = Vec::new();
-            for part in lead {
-                match part {
-                    Ok(condition) => conditions.push(condition),
-                    Err(time) => times.push(time),
-                }
+    let requirement = choice((
+        just(keyword(Keyword::Requirement)).to(false),
+        just(keyword(Keyword::Invariant)).to(true),
+    ))
+    .then(name.labelled(REQUIREMENT_ID))
+    .then(body)
+    .map_with(|((invariant, id), body), e| {
+        let Some((lead, (((((system, not), response), time), stray), last))) = body else {
+            return Some(Item::Broken(if invariant {
+                "invariant"
+            } else {
+                "requirement"
+            }));
+        };
+        let mut conditions = Vec::new();
+        let mut times = Vec::new();
+        for part in lead {
+            match part {
+                Ok(condition) => conditions.push(condition),
+                Err(time) => times.push(time),
             }
-            times.extend(time.into_iter().chain(last));
-            Some(Item::Requirement(Box::new(Draft {
-                id,
-                conditions,
-                system,
-                not,
-                response,
-                times,
-                note,
-                span: SimpleSpan::into_range(e.span()),
-            })))
-        });
+        }
+        times.extend(time.into_iter().chain(last));
+        Some(Item::Requirement(Box::new(Draft {
+            invariant,
+            id,
+            conditions,
+            system,
+            not,
+            response,
+            times,
+            stray,
+            span: SimpleSpan::into_range(e.span()),
+        })))
+    });
 
     // `, Name` or `: Name` after the one name a slot allows, such as a
     // second object. It parses so that the definition can name the mistake
@@ -687,8 +839,35 @@ where
     let event = term(Keyword::Event, EVENT_NAME, Definition::Event);
     let feature = term(Keyword::Feature, FEATURE_NAME, Definition::Feature);
 
+    // `#[key = "text", …]`. A broken one skips to its `]`, a `}`, or the
+    // next item, so an unclosed `#[` cannot swallow what follows.
+    let pair = name
+        .labelled(ATTRIBUTE_KEY)
+        .then_ignore(just(Token::Equals))
+        .then(note.labelled("quoted text"));
+    let attribute = just(Token::Hash)
+        .ignore_then(
+            pair.separated_by(just(Token::Comma))
+                .at_least(1)
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBracket), just(Token::RBracket)),
+        )
+        .map_with(|pairs, e| {
+            Some(Item::Attribute(Attribute {
+                pairs,
+                span: SimpleSpan::into_range(e.span()),
+            }))
+        })
+        .recover_with(via_parser(
+            just(Token::Hash)
+                .then(none_of(attribute_stops()).repeated())
+                .then(just(Token::RBracket).or_not())
+                .to(None),
+        ));
+
     choice((
         import,
+        attribute,
         requirement,
         class,
         action,
@@ -701,7 +880,8 @@ where
         any()
             .then(none_of(item_starts()).repeated())
             .map(|(first, ())| match first {
-                Token::Keyword(Keyword::Req) => Some(Item::Broken("requirement")),
+                Token::Keyword(Keyword::Requirement) => Some(Item::Broken("requirement")),
+                Token::Keyword(Keyword::Invariant) => Some(Item::Broken("invariant")),
                 Token::Keyword(
                     Keyword::Class
                     | Keyword::Action
@@ -710,7 +890,7 @@ where
                     | Keyword::Feature
                     | Keyword::Input,
                 ) => Some(Item::Broken("definition")),
-                _ => None,
+                _ => Some(Item::Junk),
             }),
     ))
     .repeated()
@@ -761,7 +941,9 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
         Some(Token::Str(_)) if wants(ACTION_NAME) => {
             return Diagnostic {
                 message: "a requirement must name its action".to_string(),
-                label: "expected action name; a quoted note may follow it".to_string(),
+                label:
+                    "expected action name; a note goes in `#[note = \"…\"]` above the requirement"
+                        .to_string(),
                 span,
                 related: Vec::new(),
             };
@@ -792,7 +974,7 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
         }
     }
     if item_start {
-        expected.push("an item keyword such as `req`".to_string());
+        expected.push("an item keyword such as `requirement`".to_string());
     }
     let label = if expected.is_empty() {
         "not expected here".to_string()
@@ -837,8 +1019,9 @@ mod tests {
     fn parses_a_ubiquitous_requirement() {
         let src = r#"
             // Comments are ignored.
-            req THERM-001 {
-              the Thermostat shall log Reading "every second"
+            #[note = "every second"]
+            requirement THERM-001 {
+              the Thermostat shall log Reading
             }
         "#;
         let req = one(src);
@@ -855,27 +1038,28 @@ mod tests {
             (req.features, req.states, req.trigger),
             (Vec::new(), Vec::new(), None)
         );
-        assert!(src[req.span.clone()].starts_with("req THERM-001 {"));
+        assert!(src[req.span.clone()].starts_with("requirement THERM-001 {"));
         assert!(src[req.span.clone()].ends_with('}'));
     }
 
     #[test]
     fn the_object_and_the_note_are_optional() {
-        let req = one("req A { the T shall shut-down }");
+        let req = one("requirement A { the T shall shut-down }");
         let (name, object) = action(&req);
         assert_eq!(
             (name.text.as_str(), object, &req.note),
             ("shut-down", None, &None)
         );
-        let src = "req A { the T shall shut-down \"now\" }";
+        let src = "#[note = \"now\"] requirement A { the T shall shut-down }";
         let req = one(src);
         assert_eq!(action(&req).1, None);
         assert_eq!(req.note.unwrap().text, "now");
+        assert!(!req.invariant);
     }
 
     #[test]
     fn parses_every_condition_in_the_canonical_order() {
-        let src = "req A { where Display and Remote \
+        let src = "requirement A { where Display and Remote \
                    while the T is Heating and Door is Open \
                    when ReadingArrives the T shall log Reading }";
         let req = one(src);
@@ -892,7 +1076,7 @@ mod tests {
         };
         assert_eq!(at(src, event), "ReadingArrives");
 
-        let src = "req A { while Door is Open if SensorFault then the T shall shut-down }";
+        let src = "requirement A { while Door is Open if SensorFault then the T shall shut-down }";
         let req = one(src);
         let Some(Trigger::If(event)) = &req.trigger else {
             panic!("{:?}", req.trigger);
@@ -913,19 +1097,19 @@ mod tests {
     fn conditions_out_of_order_point_at_the_clause_they_follow() {
         for (src, at, label, after) in [
             (
-                "req A { when E while T is H the T shall x }",
+                "requirement A { when E while T is H the T shall x }",
                 "while",
                 "move this `while` clause before `when`",
                 "when",
             ),
             (
-                "req A { while T is H where F the T shall x }",
+                "requirement A { while T is H where F the T shall x }",
                 "where",
                 "move this `where` clause before `while`",
                 "while",
             ),
             (
-                "req A { if E then where F the T shall x }",
+                "requirement A { if E then where F the T shall x }",
                 "where",
                 "move this `where` clause before `if`",
                 "if",
@@ -952,7 +1136,8 @@ mod tests {
 
     #[test]
     fn each_kind_of_condition_comes_once() {
-        let src = "req A { where F where G where H while S is X while S is Y the T shall x }";
+        let src =
+            "requirement A { where F where G where H while S is X while S is Y the T shall x }";
         let diagnostics = broken(src);
         let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
         let repeats: Vec<usize> = src
@@ -985,9 +1170,21 @@ mod tests {
         );
 
         for (src, first, second) in [
-            ("req A { when E when F the T shall x }", "when", "when"),
-            ("req A { when E if F then the T shall x }", "when", "if"),
-            ("req A { if E then when F the T shall x }", "if", "when"),
+            (
+                "requirement A { when E when F the T shall x }",
+                "when",
+                "when",
+            ),
+            (
+                "requirement A { when E if F then the T shall x }",
+                "when",
+                "if",
+            ),
+            (
+                "requirement A { if E then when F the T shall x }",
+                "if",
+                "when",
+            ),
         ] {
             let diagnostics = broken(src);
             let d = &diagnostics[0];
@@ -995,29 +1192,169 @@ mod tests {
             assert_eq!(d.span.start, src.rfind(second).unwrap(), "{src}");
             assert_eq!(d.message, "a requirement takes one `when` or `if` clause");
             assert_eq!(d.label, "write another requirement for this event");
-            assert_eq!(d.related[0].span, 8..8 + first.len(), "{src}");
+            assert_eq!(d.related[0].span, 16..16 + first.len(), "{src}");
         }
+    }
+
+    #[test]
+    fn attributes_describe_the_requirement_after_them() {
+        let src = "#[note = \"n\"]\n#[description = \"d\", ]";
+        // A trailing comma is not allowed, so that one is dropped.
+        let (_, diagnostics) = parse(&format!("{src}\ninvariant A {{ the T shall be On }}"));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let src = "#[note = \"n\"]\n#[description = \"d\"]\ninvariant A { the T shall be On }";
+        let req = one(src);
+        assert!(req.invariant);
+        assert_eq!(req.note.as_ref().unwrap().text, "n");
+        assert_eq!(&src[req.note.unwrap().span], "\"n\"");
+        assert_eq!(req.description.unwrap().text, "d");
+        // Attributes go with the next requirement only.
+        let src = "#[note = \"n\"] requirement A { the T shall x } requirement B { the T shall y }";
+        let (spec, _) = parse(src);
+        let notes: Vec<bool> = spec.requirements.iter().map(|r| r.note.is_some()).collect();
+        assert_eq!(notes, [true, false]);
+    }
+
+    #[test]
+    fn reports_unknown_keys_keys_set_twice_and_misplaced_attributes() {
+        let src = "#[descripton = \"x\", note = \"a\"]\n#[note = \"b\"]\n\
+                   requirement A { the T shall x }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["descripton", "note"]);
+        assert_eq!(diagnostics[0].message, "unknown attribute key `descripton`");
+        assert_eq!(diagnostics[0].label, "expected `description` or `note`");
+        assert_eq!(diagnostics[1].message, "`note` is set twice");
+        assert_eq!(
+            diagnostics[1].related[0].span.start,
+            src.find("note").unwrap()
+        );
+        // The first value wins, and the requirement stays.
+        assert_eq!(spec.requirements[0].note.as_ref().unwrap().text, "a");
+
+        for (src, message) in [
+            (
+                "#[note = \"x\"]\nimport a",
+                "this attribute describes only a requirement or invariant",
+            ),
+            (
+                "#[note = \"x\"]\nclass A",
+                "this attribute describes only a requirement or invariant",
+            ),
+            (
+                "requirement A { the T shall x }\n#[note = \"x\"]",
+                "this attribute describes nothing",
+            ),
+        ] {
+            let (_, diagnostics) = parse(src);
+            assert_eq!(flagged(src, &diagnostics), ["#[note = \"x\"]"], "{src}");
+            assert_eq!(diagnostics[0].message, message, "{src}");
+        }
+        // A broken requirement or invariant takes its attributes with it,
+        // even one whose ID is missing.
+        let src = "#[note = \"x\"]\nrequirement A { oops }";
+        assert_eq!(flagged(src, &parse(src).1), ["oops"]);
+        let src = "#[note = \"x\"]\ninvariant\nrequirement B { the T shall not x }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["requirement"]);
+        assert_eq!(spec.requirements[0].note, None);
+        // Stray text after an attribute leaves it describing nothing. In a
+        // body, the `#` that ends it is reported instead, at the same place.
+        for (src, message) in [
+            (
+                "#[note = \"x\"] foo\nrequirement B { the T shall not x }",
+                "this attribute describes nothing",
+            ),
+            (
+                "requirement A { when E the T shall x #[note = \"x\"] }\n\
+                 requirement B { the T shall not x }",
+                "unexpected `#`",
+            ),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(diagnostics[0].message, message, "{src}");
+            assert_eq!(spec.requirements.last().unwrap().note, None, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_broken_attribute_does_not_swallow_what_follows() {
+        for (src, at) in [
+            (
+                "#[note = \"x\"\nrequirement A { the T shall x }",
+                "requirement",
+            ),
+            (
+                "#[note \"x\", note = \"y\"]\nrequirement A { the T shall x }",
+                "\"x\"",
+            ),
+            ("#[when = \"x\"]\nrequirement A { the T shall x }", "when"),
+            ("#\ninvariant A { the T shall be On }", "invariant"),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            assert_eq!(ids(&spec), ["A"], "{src}");
+            assert_eq!(spec.requirements[0].note, None, "{src}");
+        }
+        let src = "#[when = \"x\"] requirement A { the T shall x }";
+        assert_eq!(
+            parse(src).1[0].message,
+            "expected a name, found the reserved word `when`"
+        );
+    }
+
+    #[test]
+    fn a_quoted_note_in_the_body_belongs_in_an_attribute() {
+        let src = "requirement A { when E the T shall log Reading \"soon\" }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["\"soon\""]);
+        assert_eq!(diagnostics[0].message, "a note goes in an attribute");
+        assert_eq!(
+            diagnostics[0].label,
+            "move this into `#[note = \"soon\"]` above the requirement"
+        );
+        // The requirement stays, and has no note.
+        assert_eq!(spec.requirements[0].note, None);
+        let src = "#[note = \"n\"] requirement A { the T shall x \"soon\" }";
+        assert_eq!(
+            parse(src).1[0].label,
+            "add this to the `#[note]` above the requirement"
+        );
+        // An invariant's labels name it.
+        let src = "invariant A { the T shall be On \"soon\" within 1 s }";
+        let labels: Vec<String> = parse(src).1.into_iter().map(|d| d.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "move this into `#[note = \"soon\"]` above the invariant",
+                "remove this, or add it to the note: `#[note = \"soon, within 1 s\"]`",
+            ]
+        );
+        let src = "invariant A { the T shall be On within 1 s }";
+        assert_eq!(
+            parse(src).1[0].label,
+            "remove this, or keep it as a note above the invariant: `#[note = \"within 1 s\"]`"
+        );
     }
 
     #[test]
     fn a_misplaced_clause_still_gets_its_own_checks() {
         // Moving the clause must not reveal errors it already had.
-        let src = "req A { when E while Door is Open within 30 s the T shall x }";
+        let src = "requirement A { when E while Door is Open within 30 s the T shall x }";
         assert_eq!(flagged(src, &broken(src)), ["while", "within 30 s"]);
-        let src = "req A { when E if F the T shall x }";
+        let src = "requirement A { when E if F the T shall x }";
         let diagnostics = broken(src);
         assert_eq!(flagged(src, &diagnostics), ["if", "F"]);
         assert_eq!(diagnostics[1].message, "`if` needs `then` after its event");
         // The misplaced clause does not become the one later clauses follow.
-        let src = "req A { when E where F if G then the T shall x }";
+        let src = "requirement A { when E where F if G then the T shall x }";
         let diagnostics = broken(src);
         assert_eq!(flagged(src, &diagnostics), ["where", "if"]);
-        assert_eq!(diagnostics[1].related[0].span, 8..12);
+        assert_eq!(diagnostics[1].related[0].span, 16..20);
     }
 
     #[test]
     fn if_needs_then() {
-        let src = "req A { if SensorFault the T shall shut-down }";
+        let src = "requirement A { if SensorFault the T shall shut-down }";
         let diagnostics = broken(src);
         assert_eq!(flagged(src, &diagnostics), ["SensorFault"]);
         assert_eq!(diagnostics[0].message, "`if` needs `then` after its event");
@@ -1026,17 +1363,17 @@ mod tests {
 
     #[test]
     fn a_response_may_be_a_state_and_either_may_be_negated() {
-        let src = "req A { when E the T shall be Off }";
+        let src = "requirement A { when E the T shall be Off }";
         let req = one(src);
         let Response::State(value) = &req.response else {
             panic!("{:?}", req.response);
         };
         assert_eq!((at(src, value), req.negated), ("Off", false));
-        let src = "req A { the T shall not be Open \"ever\" }";
+        let src = "invariant A { the T shall not be Open }";
         let req = one(src);
-        assert!(req.negated);
+        assert!(req.negated && req.invariant);
         assert!(matches!(&req.response, Response::State(v) if v.text == "Open"));
-        let src = "req A { while T is Off the T shall not heat }";
+        let src = "requirement A { while T is Off the T shall not heat }";
         let req = one(src);
         assert!(req.negated);
         assert_eq!(at(src, action(&req).0), "heat");
@@ -1045,32 +1382,49 @@ mod tests {
     #[test]
     fn a_timing_is_an_error_that_offers_a_note() {
         let note = |text: &str| {
-            format!("remove this, or keep it as a note after the response: `\"{text}\"`")
+            format!(
+                "remove this, or keep it as a note above the requirement: `#[note = \"{text}\"]`"
+            )
         };
         for (src, at) in [
             (
-                "req A { when E the T shall x between 2 s and 1 min }",
+                "requirement A { when E the T shall x between 2 s and 1 min }",
                 "between 2 s and 1 min",
             ),
             (
-                "req A { when E the T shall x between 2 s and 5 }",
+                "requirement A { when E the T shall x between 2 s and 5 }",
                 "between 2 s and 5",
             ),
-            ("req A { the T shall x before Reset }", "before Reset"),
             (
-                "req A { when E the T shall be Off until Reset }",
+                "requirement A { the T shall x before Reset }",
+                "before Reset",
+            ),
+            (
+                "requirement A { when E the T shall be Off until Reset }",
                 "until Reset",
             ),
-            ("req A { when E the T shall x immediately }", "immediately"),
-            ("req A { the T shall x every }", "every"),
-            ("req A { the T shall x within 1 sec }", "within 1 sec"),
             (
-                "req A { when E the T shall not x within 1 s }",
+                "requirement A { when E the T shall x immediately }",
+                "immediately",
+            ),
+            ("requirement A { the T shall x every }", "every"),
+            (
+                "requirement A { the T shall x within 1 sec }",
+                "within 1 sec",
+            ),
+            (
+                "requirement A { when E the T shall not x within 1 s }",
                 "within 1 s",
             ),
             // Before the conditions, or among them.
-            ("req A { within 1 s when E the T shall x }", "within 1 s"),
-            ("req A { where D always when E the T shall x }", "always"),
+            (
+                "requirement A { within 1 s when E the T shall x }",
+                "within 1 s",
+            ),
+            (
+                "requirement A { where D always when E the T shall x }",
+                "always",
+            ),
         ] {
             let (spec, diagnostics) = parse(src);
             assert_eq!(flagged(src, &diagnostics), [at], "{src}");
@@ -1082,21 +1436,33 @@ mod tests {
             // The requirement stays, so the checks after parsing see it.
             assert_eq!(ids(&spec), ["A"], "{src}");
         }
-        // With a note already, before or after it, the timing joins it.
+        // With a note already, the timing joins it.
+        let src =
+            "#[note = \"x\"]\nrequirement A { when E the T shall log Reading within 1500 ms }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(flagged(src, &diagnostics), ["within 1500 ms"]);
+        let joined = "remove this, or add it to the note: `#[note = \"x, within 1500 ms\"]`";
+        assert_eq!(diagnostics[0].label, joined);
+        assert_eq!(spec.requirements[0].note.as_ref().unwrap().text, "x");
+        // A quoted note in the body, before or after the timing, is
+        // reported too, and the timing joins it.
         for src in [
-            "req A { when E the T shall log Reading within 1500 ms \"x\" }",
-            "req A { when E the T shall log Reading \"x\" within 1500 ms }",
+            "requirement A { when E the T shall log Reading within 1500 ms \"x\" }",
+            "requirement A { when E the T shall log Reading \"x\" within 1500 ms }",
         ] {
             let (spec, diagnostics) = parse(src);
-            assert_eq!(flagged(src, &diagnostics), ["within 1500 ms"], "{src}");
-            assert_eq!(
-                diagnostics[0].label, "remove this, or add it to the note: `\"x, within 1500 ms\"`",
-                "{src}"
-            );
-            assert_eq!(spec.requirements[0].note.as_ref().unwrap().text, "x");
+            let timing = diagnostics
+                .iter()
+                .find(|d| d.message.contains("timing"))
+                .unwrap();
+            assert_eq!(timing.label, joined, "{src}");
+            let mut found = flagged(src, &diagnostics);
+            found.sort();
+            assert_eq!(found, ["\"x\"", "within 1500 ms"], "{src}");
+            assert_eq!(ids(&spec), ["A"], "{src}");
         }
         // After a `while` state too, with its own message.
-        let src = "req A { while Door is Open for 30 min and Light is On the T shall x \
+        let src = "requirement A { while Door is Open for 30 min and Light is On the T shall x \
                    within 1 s }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["for 30 min", "within 1 s"]);
@@ -1109,7 +1475,7 @@ mod tests {
         assert_eq!((states.len(), states[1].value.text.as_str()), (2, "On"));
         // Any other problem still drops it, and is reported beside the
         // timing.
-        let src = "req A { when E if F then the T shall x within 1 s }";
+        let src = "requirement A { when E if F then the T shall x within 1 s }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["if", "within 1 s"]);
         assert_eq!(ids(&spec), Vec::<&str>::new());
@@ -1117,42 +1483,42 @@ mod tests {
 
     #[test]
     fn no_list_of_what_comes_next_suggests_a_timing() {
-        let src = "req A { the T shall log Reading oops }";
-        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
-        let src = "req A { while D is O oops the T shall x }";
+        let src = "requirement A { the T shall log Reading oops }";
+        assert_eq!(broken(src)[0].label, "expected `}`");
+        let src = "requirement A { while D is O oops the T shall x }";
         assert_eq!(
             broken(src)[0].label,
             "expected `and` or a `where`, `while`, `when`, or `if` clause or `the`"
         );
-        let src = "req A { the T shall x within 1 s oops }";
-        assert_eq!(broken(src)[0].label, "expected quoted note or `}`");
+        let src = "requirement A { the T shall x within 1 s oops }";
+        assert_eq!(broken(src)[0].label, "expected `}`");
     }
 
     #[test]
     fn a_note_cannot_stand_in_for_the_action() {
-        let src = "req A { the T shall \"log every reading\" }";
+        let src = "requirement A { the T shall \"log every reading\" }";
         let diagnostics = broken(src);
         assert_eq!(flagged(src, &diagnostics), ["\"log every reading\""]);
         assert_eq!(diagnostics[0].message, "a requirement must name its action");
         assert_eq!(
             diagnostics[0].label,
-            "expected action name; a quoted note may follow it"
+            "expected action name; a note goes in `#[note = \"…\"]` above the requirement"
         );
         // A string anywhere else is only unexpected.
-        let src = "req A { the T \"x\" }";
+        let src = "requirement A { the T \"x\" }";
         assert_eq!(broken(src)[0].message, "unexpected \"x\"");
     }
 
     #[test]
     fn a_broken_body_names_the_clauses_once() {
-        let src = "req A { oops }";
+        let src = "requirement A { oops }";
         let diagnostics = broken(src);
         assert_eq!(diagnostics[0].message, "unexpected `oops`");
         assert_eq!(
             diagnostics[0].label,
             "expected a `where`, `while`, `when`, or `if` clause or `the`"
         );
-        let src = "req A { where F oops }";
+        let src = "requirement A { where F oops }";
         assert_eq!(
             broken(src)[0].label,
             "expected `and` or a `where`, `while`, `when`, or `if` clause or `the`"
@@ -1162,8 +1528,8 @@ mod tests {
     #[test]
     fn reports_a_missing_shall_and_keeps_parsing() {
         let src = r#"
-            req A-1 { the Heater "turn on" }
-            req A-2 { the Heater shall turn-off }
+            requirement A-1 { the Heater "turn on" }
+            requirement A-2 { the Heater shall turn-off }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2"]);
@@ -1178,22 +1544,22 @@ mod tests {
     #[test]
     fn recovers_from_text_between_requirements() {
         let src = r#"
-            req A-1 { the Heater shall turn-on }
+            requirement A-1 { the Heater shall turn-on }
             stray words here
-            req A-2 { the Heater shall turn-off }
+            requirement A-2 { the Heater shall turn-off }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-1", "A-2"]);
         assert_eq!(flagged(src, &diagnostics), ["stray"]);
         assert_eq!(
             diagnostics[0].label,
-            "expected an item keyword such as `req`"
+            "expected an item keyword such as `requirement`"
         );
     }
 
     #[test]
     fn reports_an_unclosed_requirement_at_end_of_file() {
-        let src = r#"req A-1 { the Heater shall turn-on"#;
+        let src = r#"requirement A-1 { the Heater shall turn-on"#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(spec.requirements, []);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -1222,12 +1588,15 @@ mod tests {
 
     #[test]
     fn keeps_valid_requirements_before_a_trailing_error() {
-        let valid = "req A-1 { the Heater shall go }\nreq A-2 { the Heater shall off }\n";
+        let valid =
+            "requirement A-1 { the Heater shall go }\nrequirement A-2 { the Heater shall off }\n";
         for (tail, at) in [
-            ("req A-3 { the Heater", ""),
+            ("requirement A-3 { the Heater", ""),
             ("stray", "stray"),
             ("@", "@"),
-            ("req", ""),
+            ("requirement", ""),
+            ("invariant", ""),
+            ("#[note", ""),
             ("import", ""),
         ] {
             let src = format!("{valid}{tail}");
@@ -1240,9 +1609,9 @@ mod tests {
     #[test]
     fn reports_each_of_two_consecutive_broken_requirements() {
         let src = r#"
-            req A-1 the Heater shall go }
-            req A-2 the Heater shall off }
-            req A-3 { the Heater shall ok }
+            requirement A-1 the Heater shall go }
+            requirement A-2 the Heater shall off }
+            requirement A-3 { the Heater shall ok }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-3"]);
@@ -1254,16 +1623,23 @@ mod tests {
     #[test]
     fn an_unclosed_brace_does_not_swallow_later_requirements() {
         let src = r#"
-            req A-1 { the Heater shall go
-            req A-2 { the Heater shall off }
-            req A-3 { the Heater shall x } }
-            req A-4 { the Heater shall y }
+            requirement A-1 { the Heater shall go
+            requirement A-2 { the Heater shall off }
+            requirement A-3 { the Heater shall x } }
+            requirement A-4 { the Heater shall y }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2", "A-3", "A-4"]);
         // The missing `}` after A-1, then A-3's extra `}`.
-        assert_eq!(flagged(src, &diagnostics), ["req", "}"], "{diagnostics:?}");
-        assert_eq!(diagnostics[0].span.start, src.find("req A-2").unwrap());
+        assert_eq!(
+            flagged(src, &diagnostics),
+            ["requirement", "}"],
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            diagnostics[0].span.start,
+            src.find("requirement A-2").unwrap()
+        );
     }
 
     #[test]
@@ -1280,7 +1656,9 @@ mod tests {
             "input state S of X = A",
         ] {
             let word = item.split(' ').next().unwrap();
-            let src = format!("req A-1 {{ the Heater shall\n{item}\nreq A-2 {{ the H shall y }}");
+            let src = format!(
+                "requirement A-1 {{ the Heater shall\n{item}\nrequirement A-2 {{ the H shall y }}"
+            );
             let (spec, diagnostics) = parse(&src);
             assert_eq!(ids(&spec), ["A-2"], "{word}");
             let at = src.find(&format!("\n{word}")).unwrap() + 1;
@@ -1302,13 +1680,13 @@ mod tests {
         assert_eq!(flagged(src, &diagnostics), ["the"]);
         assert_eq!(
             diagnostics[0].label,
-            "expected an item keyword such as `req`"
+            "expected an item keyword such as `requirement`"
         );
     }
 
     #[test]
     fn a_dotted_name_cannot_hide_a_keyword() {
-        let src = "req A { the H shall x }\nHeater.req B { the H shall y }";
+        let src = "requirement A { the H shall x }\nHeater.requirement B { the H shall y }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A", "B"]);
         assert_eq!(flagged(src, &diagnostics), ["Heater"]);
@@ -1316,7 +1694,7 @@ mod tests {
 
     #[test]
     fn explains_an_unclosed_string() {
-        let src = "req A-1 { the Heater shall \"turn on }\nreq A-2 { the Heater shall off }";
+        let src = "requirement A-1 { the Heater shall \"turn on }\nrequirement A-2 { the Heater shall off }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2"]);
         assert_eq!(flagged(src, &diagnostics), ["\"turn on }"]);
@@ -1325,7 +1703,7 @@ mod tests {
 
     #[test]
     fn names_an_invalid_character() {
-        let src = r#"req A-1 { the Héater shall go }"#;
+        let src = r#"requirement A-1 { the Héater shall go }"#;
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["é"]);
         assert_eq!(diagnostics[0].message, "unexpected character `é`");
@@ -1337,42 +1715,54 @@ mod tests {
         // Each name in the grammar, with a keyword where it goes.
         for (src, word, label) in [
             (
-                "req when { the T shall x }",
+                "requirement when { the T shall x }",
                 "when",
                 "expected requirement ID",
             ),
             (
-                "req A { where or the T shall x }",
+                "requirement A { where or the T shall x }",
                 "or",
                 "expected feature name",
             ),
             (
-                "req A { while is is X the T shall x }",
+                "requirement A { while is is X the T shall x }",
                 "is",
                 "expected `the` or class name",
             ),
             (
-                "req A { while T is not the T shall x }",
+                "requirement A { while T is not the T shall x }",
                 "not",
                 "expected state name",
             ),
             (
-                "req A { when if the T shall x }",
+                "requirement A { when if the T shall x }",
                 "if",
                 "expected event name",
             ),
             (
-                "req A { if not then the T shall x }",
+                "requirement A { if not then the T shall x }",
                 "not",
                 "expected event name",
             ),
-            ("req A { the when shall x }", "when", "expected system name"),
-            ("req A { the T shall or }", "or", "expected action name"),
-            ("req A { the T shall be or }", "or", "expected state name"),
             (
-                "req A { the T shall log the }",
+                "requirement A { the when shall x }",
+                "when",
+                "expected system name",
+            ),
+            (
+                "requirement A { the T shall or }",
+                "or",
+                "expected action name",
+            ),
+            (
+                "requirement A { the T shall be or }",
+                "or",
+                "expected state name",
+            ),
+            (
+                "requirement A { the T shall log the }",
                 "the",
-                "expected object name or quoted note or `}`",
+                "expected object name or `}`",
             ),
             ("import of", "of", "expected module name"),
         ] {
@@ -1384,26 +1774,26 @@ mod tests {
             assert_eq!(diagnostics[0].label, label, "{src}");
         }
         // A missing name gets the same message, which stays true.
-        let src = "req A { if then the T shall x }";
+        let src = "requirement A { if then the T shall x }";
         let d = &broken(src)[0];
         assert_eq!(&src[d.span.clone()], "then");
         assert_eq!(d.message, "expected a name, found the reserved word `then`");
         assert_eq!(d.label, "expected event name");
         // A keyword where no name may go is only unexpected.
-        let src = "req A { the T then }";
+        let src = "requirement A { the T then }";
         assert_eq!(broken(src)[0].message, "unexpected `then`");
     }
 
     #[test]
     fn a_comment_may_end_the_file_without_a_newline() {
-        let (spec, diagnostics) = parse("req A-1 { the Heater shall go } // done");
+        let (spec, diagnostics) = parse("requirement A-1 { the Heater shall go } // done");
         assert_eq!(diagnostics, []);
         assert_eq!(ids(&spec), ["A-1"]);
     }
 
     #[test]
     fn parses_imports_of_plain_and_dotted_modules() {
-        let src = "import devices\nimport hvac.sensors\nreq A-1 { the H shall go }";
+        let src = "import devices\nimport hvac.sensors\nrequirement A-1 { the H shall go }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(diagnostics, []);
         assert_eq!(modules(&spec), ["devices", "hvac.sensors"]);
@@ -1414,7 +1804,7 @@ mod tests {
 
     #[test]
     fn an_import_after_a_requirement_is_kept_but_flagged() {
-        let src = "import a\nreq A-1 { the H shall go }\nimport b\nimport c";
+        let src = "import a\nrequirement A-1 { the H shall go }\nimport b\nimport c";
         let (spec, diagnostics) = parse(src);
         assert_eq!(modules(&spec), ["a", "b", "c"]);
         assert_eq!(flagged(src, &diagnostics), ["import b", "import c"]);
@@ -1427,7 +1817,7 @@ mod tests {
 
     #[test]
     fn an_import_needs_a_module_name() {
-        let src = "import \"devices\"\nimport when\nreq A-1 { the H shall go }";
+        let src = "import \"devices\"\nimport when\nrequirement A-1 { the H shall go }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(spec.imports, []);
         assert_eq!(ids(&spec), ["A-1"]);
@@ -1469,8 +1859,8 @@ mod tests {
     #[test]
     fn an_import_after_a_broken_requirement_is_flagged() {
         for (src, first) in [
-            ("req A { oops }\nimport b", "oops"),
-            ("req A the H\nimport b", "the"),
+            ("requirement A { oops }\nimport b", "oops"),
+            ("requirement A the H\nimport b", "the"),
         ] {
             let (spec, diagnostics) = parse(src);
             assert_eq!(modules(&spec), ["b"], "{src:?}");
@@ -1485,7 +1875,7 @@ mod tests {
     fn diagnostics_come_in_source_order() {
         // The order check runs after parsing, so its diagnostic for the
         // import must be sorted in among the parser's own.
-        let src = "req A-1 { the H shall go }\nimport a\nreq A-2 { oops }";
+        let src = "requirement A-1 { the H shall go }\nimport a\nrequirement A-2 { oops }";
         let (_, diagnostics) = parse(src);
         assert_eq!(flagged(src, &diagnostics), ["import a", "oops"]);
     }
@@ -1500,7 +1890,7 @@ event ReadingArrives
 feature Display
 action log(Reading)
 action shut-down
-req T-1 { the Thermostat shall log Reading }
+requirement T-1 { the Thermostat shall log Reading }
 "#;
 
     fn names(spec: &Spec) -> Vec<(&'static str, &str)> {
@@ -1734,7 +2124,7 @@ req T-1 { the Thermostat shall log Reading }
 
     #[test]
     fn labels_list_what_could_come_next_without_every_item_keyword() {
-        let item = "an item keyword such as `req`";
+        let item = "an item keyword such as `requirement`";
         for (src, at, label) in [
             (
                 "class A B",
@@ -1769,7 +2159,7 @@ req T-1 { the Thermostat shall log Reading }
 
     #[test]
     fn a_broken_definition_does_not_swallow_the_next_item() {
-        let src = "state M of T =\nclass X\naction a(\nevent E\nreq A-1 { the H shall y }";
+        let src = "state M of T =\nclass X\naction a(\nevent E\nrequirement A-1 { the H shall y }";
         let (spec, diagnostics) = parse(src);
         assert_eq!(
             names(&spec),
@@ -1783,7 +2173,7 @@ req T-1 { the Thermostat shall log Reading }
     fn an_import_after_a_definition_is_flagged() {
         for (src, label) in [
             (
-                "class A\nreq R { the A shall x }\nimport b",
+                "class A\nrequirement R { the A shall x }\nimport b",
                 "move this above the first definition",
             ),
             (
@@ -1791,7 +2181,7 @@ req T-1 { the Thermostat shall log Reading }
                 "move this above the first definition",
             ),
             (
-                "req R { the A }\nclass A\nimport b",
+                "requirement R { the A }\nclass A\nimport b",
                 "move this above the first requirement",
             ),
         ] {

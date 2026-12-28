@@ -98,10 +98,13 @@ pub struct Term {
     pub span: Span,
 }
 
-/// A requirement: optional conditions, in the order `where`, `while`, then
-/// `when` or `if … then`, before `the System shall not? response "note"?`.
+/// A requirement or an invariant: optional conditions, in the order
+/// `where`, `while`, then `when` or `if … then`, before `the System shall
+/// not? response`, with attributes such as `#[note = "…"]` above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requirement {
+    /// Whether it is written `invariant` rather than `requirement`.
+    pub invariant: bool,
     pub id: Text,
     /// The features of its `where` clause, joined with `and`.
     pub features: Vec<Text>,
@@ -113,8 +116,11 @@ pub struct Requirement {
     /// Whether it says `shall not`: the response does not happen.
     pub negated: bool,
     pub response: Response,
-    /// The unchecked note after the response, without its quotes.
+    /// The unchecked note of its `#[note = "…"]` attribute, without its
+    /// quotes, at the span of the quoted text.
     pub note: Option<Text>,
+    /// Its `#[description = "…"]` attribute, like the note.
+    pub description: Option<Text>,
     pub span: Span,
 }
 

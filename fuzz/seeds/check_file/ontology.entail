@@ -10,4 +10,4 @@ feature Display
 action log(Reading)
 action show(Error)
 action shut-down
-req THERM-001 { the Thermostat shall log Reading "every reading" }
+requirement THERM-001 { the Thermostat shall log Reading "every reading" }

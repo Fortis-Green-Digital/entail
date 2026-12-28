@@ -11,14 +11,15 @@ action log(Reading)
 
 // examples/specs/thermostat.spec.entail
 import thermostat
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log, within 1 s" }
+#[note = "to the audit log, within 1 s"]
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
 ```
 
 A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern.
 
-A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. Requirements are read one step at a time, like one request to a web app: the state before an event, exactly one event, the system's actions, and the state after it. A requirement with a `when` or `if` trigger reads its `while` states before the event, and its response in that event's step, so `while Session is LoggedOut when Login the Session shall be LoggedIn` is a state change. A requirement with no trigger and a state response is an invariant, which every state meets; an action needs a trigger, unless it is `shall not`. A state keeps its value through a step unless a requirement that applies in the step, one the step's event triggers with its `while` states and `where` features met, sets it, so an order stays `Paid` until something ships it.
+A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. Requirements are read one step at a time, like one request to a web app: the state before an event, exactly one event, the system's actions, and the state after it. A requirement with a `when` or `if` trigger reads its `while` states before the event, and its response in that event's step, so `while Session is LoggedOut when Login the Session shall be LoggedIn` is a state change. An `invariant` has no trigger and a state response, and every state meets it; an action needs a trigger, unless it is `shall not`. A state keeps its value through a step unless a requirement that applies in the step, one the step's event triggers with its `while` states and `where` features met, sets it, so an order stays `Paid` until something ships it.
 
-entail does not check timings. Write one in the trailing note, as in `shall log Reading "within 1 s"`; `within`, `every`, and the other time words are reserved, and the checker points at a timing anywhere else in a requirement, while still checking the rest of it. A state group's values exclude each other, and the system sets them all: a state the environment changes, such as a device's health, is an event and a requirement that records it.
+entail does not check timings. Write one in a note above the requirement, as in `#[note = "within 1 s"]`; `within`, `every`, and the other time words are reserved, and the checker points at a timing anywhere else in a requirement, while still checking the rest of it. A state group's values exclude each other, and the system sets them all: a state the environment changes, such as a device's health, is an event and a requirement that records it.
 
 To see `.entail` files in colour, with `entail check`'s problems as you type and go-to-definition, in VS Code or a JetBrains IDE, install [editors/entail/](editors/entail). `entail lsp` is the language server behind it.
 

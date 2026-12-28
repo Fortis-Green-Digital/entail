@@ -10,7 +10,8 @@ entail specifies, validates, and records project requirements. You write them in
 A requirement written in prose, such as "the thermostat shall log every reading", leaves the reader to decide what "log" and "reading" mean. In entail, every clause names a formal term from an ontology: the system (`Thermostat`), an action (`log`), its object (`Reading`), and an event (`ReadingArrives`).
 
 ```entail
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading "to the audit log" }
+#[note = "to the audit log"]
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
 ```
 
 A quoted string at the end is a note for people. entail never reads it, so `shall "log every reading"` is an error that asks for an action.

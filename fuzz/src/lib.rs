@@ -11,7 +11,7 @@ pub mod memory;
 
 /// A valid requirement appended to every input. The leading newline ends a
 /// trailing comment or unclosed string, so recovery must always reach it.
-const SENTINEL: &str = "\nreq FUZZ-OK { the S shall x }";
+const SENTINEL: &str = "\nrequirement FUZZ-OK { the S shall x }";
 
 /// Checks every property on `data`, given `parse` and `check`, which the
 /// fuzz target sets to `entail_dsl::parse` and `entail_check::check_source`.
@@ -113,7 +113,7 @@ fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
 
 /// Each of a requirement's terms is the source text at its span, its note
 /// is the text at its span without the quotes, and each lies inside the
-/// requirement's span.
+/// requirement's span, except attribute values, which lie before it.
 fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for r in &spec.requirements {
         let mut terms: Vec<&Text> = vec![&r.id, &r.system];
@@ -128,12 +128,17 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             }
             Response::State(value) => terms.push(value),
         }
-        let mut texts: Vec<(&Span, String)> =
-            terms.iter().map(|t| (&t.span, t.text.clone())).collect();
-        texts.extend(r.note.iter().map(|n| (&n.span, format!("\"{}\"", n.text))));
-        for (span, text) in texts {
-            let inside = r.span.start <= span.start && span.end <= r.span.end;
-            if !inside || src.get(span.clone()) != Some(text.as_str()) {
+        let texts = terms.iter().map(|t| (&t.span, t.text.clone(), true));
+        // Attribute values sit above the requirement, in quotes.
+        let attributes = r.note.iter().chain(&r.description);
+        let quoted = attributes.map(|a| (&a.span, format!("\"{}\"", a.text), false));
+        for (span, text, within) in texts.chain(quoted) {
+            let placed = if within {
+                r.span.start <= span.start && span.end <= r.span.end
+            } else {
+                span.end <= r.span.start
+            };
+            if !placed || src.get(span.clone()) != Some(text.as_str()) {
                 return Err(format!("this requirement does not match its source: {r:?}"));
             }
         }
@@ -142,8 +147,8 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
 }
 
 /// After `src`, `src_len` bytes long, and the sentinel are parsed, the last
-/// requirement is the sentinel's, starting at its `req`. A diagnostic may
-/// start at that `req`, which a correct parser reports when `src` ends
+/// requirement is the sentinel's, starting at its `requirement`. A
+/// diagnostic may start at that keyword, which a correct parser reports when `src` ends
 /// partway through a requirement, but none may start later.
 fn recovery_reaches_the_sentinel(
     src_len: usize,
@@ -205,9 +210,13 @@ mod tests {
             let start = SRC.find(word).unwrap();
             text(word, start..start + word.len())
         };
-        let mut note = term("\"on\"");
-        note.text = "on".into();
+        let quoted = |word: &str| {
+            let mut value = term(&format!("\"{word}\""));
+            value.text = word.into();
+            value
+        };
         Requirement {
+            invariant: false,
             id: term("A-1"),
             features: vec![term("F")],
             states: vec![StateCondition {
@@ -221,12 +230,14 @@ mod tests {
                 action: term("log"),
                 object: Some(term("R")),
             },
-            note: Some(note),
-            span: 0..SRC.len(),
+            note: Some(quoted("on")),
+            description: Some(quoted("d")),
+            span: SRC.find("requirement").unwrap()..SRC.len(),
         }
     }
 
-    const SRC: &str = "req A-1 { where F while S is X when E the H shall log R \"on\" }";
+    const SRC: &str = "#[note = \"on\", description = \"d\"]\n\
+                       requirement A-1 { where F while S is X when E the H shall log R }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -432,7 +443,13 @@ mod tests {
         note.span = note.span.start + 1..note.span.end - 1;
         assert!(!matches(r), "note span without its quotes");
         let mut r = requirement();
-        r.span.start = 5;
+        r.description.as_mut().unwrap().text = "e".into();
+        assert!(!matches(r), "description text");
+        let mut r = requirement();
+        r.span.start = r.note.as_ref().unwrap().span.start;
+        assert!(!matches(r), "a note inside the requirement");
+        let mut r = requirement();
+        r.span.start = r.id.span.start + 1;
         assert!(!matches(r), "ID starts before the requirement");
         let mut r = requirement();
         r.response = Response::State(text(
@@ -442,7 +459,7 @@ mod tests {
         assert!(matches(r), "a state response at its value");
         let mut r = requirement();
         r.span.end -= 3;
-        assert!(!matches(r), "note ends after the requirement");
+        assert!(!matches(r), "object ends after the requirement");
     }
 
     /// A spec whose last requirement is `id` starting at `start`.
@@ -459,7 +476,7 @@ mod tests {
 
     #[test]
     fn recovery_must_reach_the_appended_requirement() {
-        // `src` is 2 bytes, so the sentinel's `req` is at byte 3.
+        // `src` is 2 bytes, so the sentinel's `requirement` is at byte 3.
         let reached = |spec: &Spec, starts: &[usize]| {
             let diagnostics: Vec<Diagnostic> = starts.iter().map(|&s| diagnostic(s..s)).collect();
             recovery_reaches_the_sentinel(2, spec, &diagnostics).is_ok()
@@ -467,7 +484,7 @@ mod tests {
         let ok = ending_with("FUZZ-OK", 3);
         assert!(
             reached(&ok, &[0, 3]),
-            "a diagnostic at the sentinel's `req`"
+            "a diagnostic at the sentinel's `requirement`"
         );
         assert!(!reached(&ok, &[4]), "a diagnostic inside the sentinel");
         assert!(!reached(&ending_with("FUZZ-OK", 2), &[]), "starts early");
@@ -511,7 +528,7 @@ mod tests {
                 entail_check::check_source,
             )
         };
-        for src in ["", "req", "req A-1 { the H \"é", "// x", SRC] {
+        for src in ["", "req", "requirement A-1 { the H \"é", "// x", SRC] {
             assert_eq!(real(src), Ok(()), "{src:?}");
         }
         let no_spec = |_: &str| {

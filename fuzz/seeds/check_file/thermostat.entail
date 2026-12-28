@@ -14,20 +14,20 @@ action show(Error)
 action shut-down
 
 // Ubiquitous
-req THERM-001 { the Thermostat shall log Reading every 10 s }
+requirement THERM-001 { the Thermostat shall log Reading every 10 s }
 
 // Event-driven, with an unchecked note
-req THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s "x" }
+requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s "x" }
 
 // State-driven, with a state of the superclass
-req THERM-003 { while the Thermostat is Heating for 5 min and Thermostat is Healthy the Thermostat shall log Reading every 1 s }
+requirement THERM-003 { while the Thermostat is Heating for 5 min and Thermostat is Healthy the Thermostat shall log Reading every 1 s }
 
 // Unwanted behaviour
-req THERM-004 { if SensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if SensorFault then the Thermostat shall shut-down }
 
 // Optional feature
-req THERM-005 { where Display when SensorFault the Thermostat shall show Error immediately }
+requirement THERM-005 { where Display when SensorFault the Thermostat shall show Error immediately }
 
 // State responses
-req THERM-006 { if SensorFault then the Thermostat shall be Idle until Reset }
-req THERM-007 { while Thermostat is Faulted the Thermostat shall not be Heating }
+requirement THERM-006 { if SensorFault then the Thermostat shall be Idle until Reset }
+invariant THERM-007 { while Thermostat is Faulted the Thermostat shall not be Heating }

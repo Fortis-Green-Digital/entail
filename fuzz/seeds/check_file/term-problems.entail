@@ -10,8 +10,8 @@ event E
 feature F
 action go(Top)
 action stop
-req A { where E while Mode is Idle when F the E shall Top F }
-req B { if Sub then the Ghost shall go }
-req C { the Sub shall stop Top }
-req D { the Sub shall go Other }
-req E { while Sub is Lit and Top is Lit and Other is Idle the Top shall go Sub }
+requirement A { where E while Mode is Idle when F the E shall Top F }
+requirement B { if Sub then the Ghost shall go }
+requirement C { the Sub shall stop Top }
+requirement D { the Sub shall go Other }
+requirement E { while Sub is Lit and Top is Lit and Other is Idle the Top shall go Sub }

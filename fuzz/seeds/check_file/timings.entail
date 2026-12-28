@@ -2,24 +2,24 @@ class T
 event E
 state M of T = On | Off
 action x
-req A-1 { when E the T shall x within 1500 ms }
-req A-2 { the T shall x after 2 min "y" }
-req A-3 { the T shall x every 10 ms }
-req A-4 { the T shall x before E }
-req A-5 { when E the T shall be Off for 1 h }
-req A-6 { when E the T shall be On until E }
-req A-7 { the T shall be On always }
-req A-8 { when E the T shall x immediately }
-req A-9 { when E the T shall x eventually }
-req A-10 { while T is On for 30 s the T shall not x }
-req B-1 { the T shall x within 0 s }
-req B-2 { the T shall x within 1 sec }
-req B-3 { the T shall x before 3 s }
-req B-4 { the T shall x always }
-req B-5 { the T shall be On every 1 s }
-req B-6 { the T shall not x within 1 s }
-req B-7 { while T is On until E the T shall x }
-req B-8 { the T shall x within 99999999999999999999 h }
-req B-9 { the T shall x }
-req B-10 { the T shall x within 1.5 s }
-req B-11 { the T shall x within -1 s }
+requirement A-1 { when E the T shall x within 1500 ms }
+requirement A-2 { the T shall x after 2 min "y" }
+requirement A-3 { the T shall x every 10 ms }
+requirement A-4 { the T shall x before E }
+requirement A-5 { when E the T shall be Off for 1 h }
+requirement A-6 { when E the T shall be On until E }
+invariant A-7 { the T shall be On always }
+requirement A-8 { when E the T shall x immediately }
+requirement A-9 { when E the T shall x eventually }
+requirement A-10 { while T is On for 30 s the T shall not x }
+requirement B-1 { the T shall x within 0 s }
+requirement B-2 { the T shall x within 1 sec }
+requirement B-3 { the T shall x before 3 s }
+requirement B-4 { the T shall x always }
+invariant B-5 { the T shall be On every 1 s }
+requirement B-6 { the T shall not x within 1 s }
+requirement B-7 { while T is On until E the T shall x }
+requirement B-8 { the T shall x within 99999999999999999999 h }
+requirement B-9 { the T shall x }
+requirement B-10 { the T shall x within 1.5 s }
+requirement B-11 { the T shall x within -1 s }

@@ -36,7 +36,7 @@ A class inherits its superclasses' groups. So a `Thermostat`, which is a `Device
 The system sets every state. To record a change the system doesn't make, such as a sensor failing, add an event and a requirement that sets the state when it occurs:
 
 ```entail
-req THERM-007 { when SensorFault the Thermostat shall be Faulted }
+requirement THERM-007 { when SensorFault the Thermostat shall be Faulted }
 ```
 
 ## Events
