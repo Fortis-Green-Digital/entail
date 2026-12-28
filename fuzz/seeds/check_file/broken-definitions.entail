@@ -1,15 +1,20 @@
-class
-class A B
-class A : B, C : D "note" "again"
-class when
-action log(A, B)
-action show()
-action stop(
-state Mode Thermostat = Idle
-state Mode of Thermostat
-state Mode of Thermostat = Idle, Heating |
-state Power of the = On
-event
-feature is
+object
+object A B
+object A { m = }
+object A { m: }
+object when { x() }
+object B { log(A, B) show( stop }
+object C { on e(X) has d: has e?: E }
+object D { input m = X | Y
+  mode Idle
+  ?: X
+  ok()
+}
+enum
+enum E = 
+enum F = X, Y |
+enum of = On
+subject
+subject is
 requirement A-1 { the Heater shall "on" }
 import late

@@ -1,0 +1,27 @@
+// The module `thermostat`, which builds on `devices`.
+import devices
+
+// What the thermostat logs and the display shows.
+enum Message = Reading | Error
+
+// Each property's shape says what it is: `health: Health` and `mode = …`
+// are state groups, `log(Message)` and `heat()` are actions, `on reading()`
+// is an event the thermostat receives, and `has display?: Display` is a
+// component that only some products ship.
+#[description = "Wall-mounted controller"]
+object Thermostat {
+  health: Health
+  mode = Idle | Heating
+  power = On | Off
+  on reading()
+  on sensorFault()
+  on reset()
+  log(Message)
+  heat()
+  shut-down()
+  has display?: Display
+}
+
+object Display {
+  show(Message)
+}

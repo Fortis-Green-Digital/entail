@@ -1,10 +1,12 @@
-class Device
-class Probe : Device
-event SensorFault
-input state Health of Device = Healthy | Faulted
-state Mode of Probe = On | Off
+enum Health = Healthy | Faulted
+object Probe {
+  input health: Health
+  mode = On | Off
+  on sensorFault()
+  input on stray()
+  input
+}
+subject Probe
 invariant IN-1 { while Probe is Faulted the Probe shall be Off }
-requirement IN-2 { when SensorFault the Probe shall be Faulted within 1 s }
-invariant IN-3 { the Device shall not be Healthy }
-input event Stray
-input
+requirement IN-2 { when sensorFault the Probe shall be Faulted within 1 s }
+invariant IN-3 { the Probe shall not be Healthy }

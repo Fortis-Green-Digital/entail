@@ -44,6 +44,6 @@ mod solve;
 pub use conflict::{Conflict, Contradiction, conflict, contradiction};
 pub use eval::{Trace, Verdict, applies, evaluate, moved};
 pub use formal::{Fact, Formal, events, formalize};
-pub use groups::{Group, groups};
+pub use groups::{Group, Optional, groups, optional};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Solver, Vacuity, vacuity};

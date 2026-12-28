@@ -3,21 +3,26 @@
 entail checks project requirements written in its DSL, which follows the EARS patterns (`when`, `while`, `if … then`, `where`, and ubiquitous). `entail check` parses a project's spec and ontology files and reports every problem it finds, and `entail verify` proves with Z3 that the requirements can all be met. Later stages will turn the DSL into an RDF/OWL ontology and generate types.
 
 ```text
-// examples/ontology/thermostat.onto.entail
+// examples/thermostat/ontology/thermostat.onto.entail
 import devices
-class Thermostat : Device "Wall-mounted controller"
-event ReadingArrives
-action log(Reading)
+#[description = "Wall-mounted controller"]
+object Thermostat {
+  health: Health
+  on reading()
+  log(Message)
+  has display?: Display
+}
 
-// examples/specs/thermostat.spec.entail
+// examples/thermostat/specs/thermostat.spec.entail
 import thermostat
+subject Thermostat
 #[note = "to the audit log, within 1 s"]
-requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading }
+requirement THERM-002 { when reading the Thermostat shall log Reading }
 ```
 
-A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/](examples) is a small one, with a requirement for each pattern.
+A project is a folder with an `entail.toml`, ontology files ending in `.onto.entail`, and spec files ending in `.spec.entail`. [examples/thermostat/](examples/thermostat) is a small one, with a requirement for each pattern. An ontology file defines objects, which list their states, actions, events, and components, and enums of values; a spec file names the one object its requirements are about, its `subject`.
 
-A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. Requirements are read one step at a time, like one request to a web app: the state before an event, exactly one event, the system's actions, and the state after it. A requirement with a `when` or `if` trigger reads its `while` states before the event, and its response in that event's step, so `while Session is LoggedOut when Login the Session shall be LoggedIn` is a state change. An `invariant` has no trigger and a state response, and every state meets it; an action needs a trigger, unless it is `shall not`. A state keeps its value through a step unless a requirement that applies in the step, one the step's event triggers with its `while` states and `where` features met, sets it, so an order stays `Paid` until something ships it.
+A response is an action, such as `shall log Reading`, or a state, such as `shall be Off`. Requirements are read one step at a time, like one request to a web app: the state before an event, exactly one event, the system's actions, and the state after it. A requirement with a `when` or `if` trigger reads its `while` states before the event, and its response in that event's step, so `while Session is LoggedOut when login the Session shall be LoggedIn` is a state change. An `invariant` has no trigger and a state response, and every state meets it; an action needs a trigger, unless it is `shall not`. A state keeps its value through a step unless a requirement that applies in the step, one the step's event triggers with its `while` states met and in a product with its optional components, sets it, so an order stays `Paid` until something ships it.
 
 entail does not check timings. Write one in a note above the requirement, as in `#[note = "within 1 s"]`; `within`, `every`, and the other time words are reserved, and the checker points at a timing anywhere else in a requirement, while still checking the rest of it. A state group's values exclude each other, and the system sets them all: a state the environment changes, such as a device's health, is an event and a requirement that records it.
 
@@ -37,8 +42,8 @@ You need Git, rustup, a C and C++ compiler, the cargo tools cargo-mutants, cargo
 git clone <repository-url> entail && cd entail
 git config core.hooksPath .githooks   # run the checks before every push
 cargo build --workspace
-(cd examples && cargo run -p entail -- check)
-(cd examples && cargo run --release -p entail -- verify)
+(cd examples/thermostat && cargo run -p entail -- check)
+(cd examples/thermostat && cargo run --release -p entail -- verify)
 ```
 
 `entail check` with no files checks every file in the project around the current folder; with files, it checks those and the modules they import. It prints nothing and exits 0 when everything is valid. Otherwise it prints each problem against the source and exits 1. Add `--format json` for machine-readable output.

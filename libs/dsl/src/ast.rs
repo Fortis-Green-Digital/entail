@@ -14,6 +14,11 @@ pub type Span = Range<usize>;
 pub struct Spec {
     /// The file's `import` lines, in source order.
     pub imports: Vec<Import>,
+    /// The file's `subject` lines, in source order. A spec file has one.
+    pub subjects: Vec<Text>,
+    /// The objects its `object Name` lines name, which have no block, in
+    /// source order. Only a spec file names objects this way.
+    pub named: Vec<Text>,
     /// The file's ontology definitions, in source order.
     pub definitions: Vec<Definition>,
     pub requirements: Vec<Requirement>,
@@ -27,75 +32,77 @@ pub struct Import {
     pub span: Span,
 }
 
-/// A top-level ontology definition. Classes, actions, events, and features
-/// share one namespace; state group names and values are scoped by owner.
+/// A top-level ontology definition. Objects and enums share one namespace
+/// across the project; properties are scoped by their object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Definition {
-    Class(Class),
-    Action(Action),
-    State(StateGroup),
-    Event(Term),
-    Feature(Term),
+    Object(Object),
+    Enum(Enum),
 }
 
 impl Definition {
     /// The name the definition adds to the namespace.
     pub fn name(&self) -> &Text {
         match self {
-            Self::Class(class) => &class.name,
-            Self::Action(action) => &action.name,
-            Self::State(group) => &group.name,
-            Self::Event(term) | Self::Feature(term) => &term.name,
+            Self::Object(object) => &object.name,
+            Self::Enum(e) => &e.name,
         }
     }
 
     /// What the definition defines, as an author would say it.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Class(_) => "class",
-            Self::Action(_) => "action",
-            Self::State(_) => "state group",
-            Self::Event(_) => "event",
-            Self::Feature(_) => "feature",
+            Self::Object(_) => "object",
+            Self::Enum(_) => "enum",
         }
     }
 }
 
-/// `class A`, or `class A : B "doc"` with an optional superclass and note.
+/// `object Name { properties }`: one thing a spec talks about.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Class {
+pub struct Object {
     pub name: Text,
-    pub superclass: Option<Text>,
-    /// The note, without its quotes.
-    pub doc: Option<Text>,
+    /// Its properties, in source order.
+    pub properties: Vec<Property>,
+    /// Its `#[description = "…"]` attribute, without the quotes.
+    pub description: Option<Text>,
     pub span: Span,
 }
 
-/// `action name`, or `action name(Object)` for an action that takes an
-/// object of a class.
+/// `enum Name = A | B`: a named set of values that excludes each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Action {
+pub struct Enum {
     pub name: Text,
-    pub object: Option<Text>,
-    pub span: Span,
-}
-
-/// `state Mode of Owner = A | B`: one dimension of the owner class, whose
-/// values exclude each other. The system sets it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateGroup {
-    pub name: Text,
-    pub owner: Text,
     /// At least one value, in source order.
     pub values: Vec<Text>,
+    pub description: Option<Text>,
     pub span: Span,
 }
 
-/// A definition that is only a name: `event E` or `feature F`.
+/// One property in an object's block.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Term {
+pub struct Property {
     pub name: Text,
+    pub kind: PropertyKind,
+    pub description: Option<Text>,
     pub span: Span,
+}
+
+/// What a property is, which its shape and mark say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropertyKind {
+    /// `name = A | B`: a state group with its own values.
+    Values(Vec<Text>),
+    /// `name: Enum`: a state group whose values are the enum's.
+    Typed(Text),
+    /// `has name: Object`, or `has name?: Object` when optional: a
+    /// component the object has.
+    Component { object: Text, optional: bool },
+    /// `name()` or `name(Enum)`: an action the object does, with a value
+    /// of the enum when it takes one.
+    Action(Option<Text>),
+    /// `on name()`: an event the object receives.
+    Event,
 }
 
 /// A requirement or an invariant: optional conditions, in the order
@@ -106,8 +113,8 @@ pub struct Requirement {
     /// Whether it is written `invariant` rather than `requirement`.
     pub invariant: bool,
     pub id: Text,
-    /// The features of its `where` clause, joined with `and`.
-    pub features: Vec<Text>,
+    /// The optional objects of its `where` clause, joined with `and`.
+    pub components: Vec<Text>,
     /// The states of its `while` clause, joined with `and`.
     pub states: Vec<StateCondition>,
     /// Its `when` or `if … then` clause.
@@ -144,9 +151,25 @@ pub struct StateCondition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trigger {
     /// `when Event`: an event-driven requirement.
-    When(Text),
+    When(EventName),
     /// `if Event then`: an unwanted-behaviour requirement.
-    If(Text),
+    If(EventName),
+}
+
+impl Trigger {
+    /// The event it names.
+    pub fn event(&self) -> &EventName {
+        match self {
+            Self::When(event) | Self::If(event) => event,
+        }
+    }
+}
+
+/// `event`, the subject's own, or `Owner.event`, another object's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventName {
+    pub owner: Option<Text>,
+    pub name: Text,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

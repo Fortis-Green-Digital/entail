@@ -1,13 +1,17 @@
 import devices
-class Thermostat : Device "Wall-mounted controller"
-class Reading
-class Error
-state Mode of Thermostat = Idle | Heating
-state Power of Thermostat = On | Off
-event ReadingArrives
-event SensorFault
-feature Display
-action log(Reading)
-action show(Error)
-action shut-down
-requirement THERM-001 { the Thermostat shall log Reading "every reading" }
+enum Message = Reading | Error
+#[description = "Wall-mounted controller"]
+object Thermostat {
+  health: Health
+  mode = Idle | Heating
+  power = On | Off
+  on reading()
+  on sensorFault()
+  log(Message)
+  show(Message)
+  shut-down()
+  has display?: Display
+}
+object Display { show(Message) }
+subject Thermostat
+requirement THERM-001 { when reading the Thermostat shall log Reading "every reading" }

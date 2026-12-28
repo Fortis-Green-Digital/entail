@@ -10,13 +10,15 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use entail_dsl::{Definition, Diagnostic, Related, Requirement, Response, Span, Spec, Trigger};
+use entail_dsl::{
+    Definition, Diagnostic, PropertyKind, Related, Requirement, Response, Span, Spec,
+};
 
 mod ontology;
 
@@ -72,64 +74,106 @@ pub fn imports(text: &str) -> Vec<String> {
     spec.imports.into_iter().map(|i| i.module.text).collect()
 }
 
-/// One feature a product in `entail.toml` lists, at `span` in that file.
+/// One component a product in `entail.toml` lists, at `span` in that file.
 #[derive(Debug, Clone)]
 pub struct Listed<'a> {
     pub product: &'a str,
-    pub feature: &'a str,
+    pub component: &'a str,
     pub span: Span,
 }
 
 /// A diagnostic, with spans into `entail.toml`, for each of `listed` that
-/// `sources`' ontology files do not define as a feature, in order of span.
-/// A product's features belong to no file, so they follow no imports: a
-/// feature anywhere in the ontology counts.
+/// is not an optional component in `sources`' ontology files, or that
+/// sits below an optional component its product does not list, in order
+/// of span. A product's components belong to no file, so they follow no
+/// imports: a component anywhere in the ontology counts.
 pub fn check_products(sources: &[Source], listed: &[Listed]) -> Vec<Diagnostic> {
-    // What each name is, preferring the shared namespace, where a feature
-    // lives, to state group names and values, which are scoped by owner.
-    let mut kinds: BTreeMap<&str, &'static str> = BTreeMap::new();
-    let mut scoped: BTreeMap<String, &'static str> = BTreeMap::new();
     let specs: Vec<Spec> = sources
         .iter()
         .filter(|s| s.role == Role::Ontology)
         .map(|s| entail_dsl::parse(s.text).0)
         .collect();
+    // What each name is, and each object's first owner, with whether it
+    // is optional there.
+    let mut kinds: BTreeMap<&str, &'static str> = BTreeMap::new();
+    let mut owner: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    let mut objects = Vec::new();
     for definition in specs.iter().flat_map(|s| &s.definitions) {
-        let Definition::State(group) = definition else {
-            kinds
-                .entry(&definition.name().text)
-                .or_insert(definition.kind());
+        let name = definition.name().text.as_str();
+        if kinds.contains_key(name) {
             continue;
-        };
-        scoped
-            .entry(group.name.text.clone())
-            .or_insert("state group");
-        for value in &group.values {
-            scoped.entry(value.text.clone()).or_insert("state value");
+        }
+        kinds.insert(name, definition.kind());
+        if let Definition::Object(object) = definition {
+            objects.push((name, object));
         }
     }
+    // Only a component whose type is an object has an owner; `entail
+    // check` flags any other.
+    for (name, object) in objects {
+        for property in &object.properties {
+            if let PropertyKind::Component {
+                object: component,
+                optional,
+            } = &property.kind
+                && kinds.get(component.text.as_str()) == Some(&"object")
+            {
+                owner.entry(&component.text).or_insert((name, *optional));
+            }
+        }
+    }
+    // The lowest optional component above `name`, if any. The walk stops
+    // at an object it has seen, `name` included, so a cycle `entail check`
+    // flags can neither loop nor put an object above itself.
+    let above = |name: &str| {
+        let mut seen = BTreeSet::from([name]);
+        let mut at = owner.get(name).map(|&(o, _)| o);
+        while let Some(object) = at.filter(|&o| seen.insert(o)) {
+            match owner.get(object) {
+                Some(&(_, true)) => return Some(object),
+                Some(&(next, false)) => at = Some(next),
+                None => return None,
+            }
+        }
+        None
+    };
     let mut found = Vec::new();
     for item in listed {
-        let kind = kinds.get(item.feature).or(scoped.get(item.feature));
-        let what = match kind.copied() {
-            Some("feature") => continue,
-            Some(kind) => {
-                let article = if kind.starts_with(['a', 'e']) {
-                    "an"
-                } else {
-                    "a"
-                };
-                format!("which is {article} {kind}, not a feature")
-            }
-            None => "which the ontology does not define".to_string(),
-        };
-        let (product, feature) = (item.product, item.feature);
-        found.push(Diagnostic {
-            message: format!("product `{product}` lists `{feature}`, {what}"),
-            label: "list a feature the ontology defines".to_string(),
+        let (product, component) = (item.product, item.component);
+        let flag = |message: String, label: String| Diagnostic {
+            message,
+            label,
             span: item.span.clone(),
             related: Vec::new(),
-        });
+        };
+        let what = match (kinds.get(component), owner.get(component)) {
+            (Some(_), Some(&(_, true))) => {
+                let Some(missing) = above(component).filter(|&o| {
+                    !listed
+                        .iter()
+                        .any(|l| l.product == product && l.component == o)
+                }) else {
+                    continue;
+                };
+                found.push(flag(
+                    format!(
+                        "`{component}` is a component of `{missing}`, which product `{product}` \
+                         does not list"
+                    ),
+                    format!("list `{missing}` too, or remove `{component}`"),
+                ));
+                continue;
+            }
+            (Some(&"object"), _) => {
+                "which is not an optional component, so every product has it".to_string()
+            }
+            (Some(kind), _) => format!("which is an {kind}, not an optional component"),
+            (None, _) => "which the ontology does not define".to_string(),
+        };
+        found.push(flag(
+            format!("product `{product}` lists `{component}`, {what}"),
+            "list an optional component, one marked `has name?:` in its owner".to_string(),
+        ));
     }
     found.sort_by_key(|d| d.span.start);
     found
@@ -205,6 +249,8 @@ fn check_sources(sources: &[Source], roles: bool) -> Checked {
                 module: source.module.filter(|m| modules.get(m) == Some(&i)),
                 definitions: if ontology { &spec.definitions } else { &[] },
                 requirements: if spec_file { &spec.requirements } else { &[] },
+                subjects: if spec_file { &spec.subjects } else { &[] },
+                named: if spec_file { &spec.named } else { &[] },
                 imports,
                 // Names it uses may be defined where these checks cannot
                 // see: in a module no source is, or in definitions it may
@@ -463,26 +509,31 @@ fn components(edges: &[Vec<usize>]) -> Vec<usize> {
     component
 }
 
-/// Flags each requirement or invariant in an ontology file, at its
-/// keyword, and each
-/// definition in a spec file, at its keyword.
+/// Flags each definition in a spec file, at its keyword, and each
+/// requirement, invariant, `subject` line, and `object` line in an
+/// ontology file.
 fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Diagnostic>]) {
+    let flag = |span: Span, message: &str, label: String| Diagnostic {
+        message: message.to_string(),
+        label,
+        span,
+        related: Vec::new(),
+    };
     for (i, spec) in specs.iter().enumerate() {
         if sources[i].role == Role::Spec {
             for definition in &spec.definitions {
                 let (start, keyword) = match definition {
-                    Definition::Class(class) => (class.span.start, "class"),
-                    Definition::Action(action) => (action.span.start, "action"),
-                    Definition::State(group) => (group.span.start, "state"),
-                    Definition::Event(term) => (term.span.start, "event"),
-                    Definition::Feature(term) => (term.span.start, "feature"),
+                    Definition::Object(object) => (object.span.start, "object"),
+                    Definition::Enum(e) => (e.span.start, "enum"),
                 };
-                diagnostics[i].push(Diagnostic {
-                    message: "a spec file cannot hold definitions".to_string(),
-                    label: format!("move this {} to a `.onto.entail` file", definition.kind()),
-                    span: start..start + keyword.len(),
-                    related: Vec::new(),
-                });
+                let label = match definition {
+                    Definition::Object(_) => "move this block to a `.onto.entail` file, and name \
+                                              the object here with `object Name` alone"
+                        .to_string(),
+                    Definition::Enum(_) => "move this enum to a `.onto.entail` file".to_string(),
+                };
+                let message = "a spec file cannot hold definitions";
+                diagnostics[i].push(flag(start..start + keyword.len(), message, label));
             }
             continue;
         }
@@ -493,12 +544,20 @@ fn misplaced_items(sources: &[Source], specs: &[Spec], diagnostics: &mut [Vec<Di
             } else {
                 "requirement"
             };
-            diagnostics[i].push(Diagnostic {
-                message: "an ontology file cannot hold requirements or invariants".to_string(),
-                label: format!("move this {keyword} to a `.spec.entail` file"),
-                span: start..start + keyword.len(),
-                related: Vec::new(),
-            });
+            let message = "an ontology file cannot hold requirements or invariants";
+            let label = format!("move this {keyword} to a `.spec.entail` file");
+            diagnostics[i].push(flag(start..start + keyword.len(), message, label));
+        }
+        for subject in &spec.subjects {
+            let message = "an ontology file has no subject";
+            let label = "move this line to the `.spec.entail` file whose subject it is".to_string();
+            diagnostics[i].push(flag(subject.span.clone(), message, label));
+        }
+        for named in &spec.named {
+            let message = "an object in an ontology file needs a block";
+            let label =
+                "add its properties in `{ }`; only a spec file names an object alone".to_string();
+            diagnostics[i].push(flag(named.span.clone(), message, label));
         }
     }
 }
@@ -518,11 +577,19 @@ fn kind(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
         });
     };
     if requirement.invariant {
-        if let Some(Trigger::When(event) | Trigger::If(event)) = &requirement.trigger {
+        if let Some(trigger) = &requirement.trigger {
+            let event = trigger.event();
+            let (span, written) = match &event.owner {
+                Some(owner) => (
+                    owner.span.start..event.name.span.end,
+                    format!("{}.{}", owner.text, event.name.text),
+                ),
+                None => (event.name.span.clone(), event.name.text.clone()),
+            };
             flag(
-                &event.span,
+                &span,
                 "an invariant holds in every state, so nothing triggers it".to_string(),
-                format!("write `requirement {id}` to answer `{}`", event.text),
+                format!("write `requirement {id}` to answer `{written}`"),
             );
         }
         if let Response::Action { action, .. } = &requirement.response {
@@ -552,7 +619,7 @@ fn kind(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
                 "`{}` needs a trigger, because an action happens in response to an event",
                 action.text
             ),
-            "add a `when` or `if` clause, such as `when Login`".to_string(),
+            "add a `when` or `if` clause, such as `when login`".to_string(),
         ),
         Response::Action { .. } => {}
     }
@@ -618,11 +685,13 @@ mod tests {
     #[test]
     fn flags_each_repeat_of_an_id_after_the_first() {
         let src = r#"
-            class Heater
-            action turn-on
-            action turn-off
-            action stay-on
-            action stay-off
+            object Heater {
+              turn-on()
+              turn-off()
+              stay-on()
+              stay-off()
+            }
+            subject Heater
             requirement A-1 { the Heater shall not turn-on }
             requirement A-2 { the Heater shall not turn-off }
             requirement A-1 { the Heater shall not stay-on }
@@ -646,7 +715,7 @@ mod tests {
 
     #[test]
     fn each_keyword_fits_its_shape() {
-        let src = "class T\nevent E\nstate M of T = On | Off\naction log\naction heat\n\
+        let src = "object T {\n  m = On | Off\n  on E()\n  log()\n  heat()\n}\nsubject T\n\
                    requirement A { the T shall log }\n\
                    requirement B { while T is On the T shall heat }\n\
                    requirement C { when E the T shall log }\n\
@@ -657,13 +726,14 @@ mod tests {
                    invariant I { while T is On the T shall be Off }\n\
                    invariant J { when E the T shall be Off }\n\
                    invariant K { if E then the T shall not log }\n\
-                   invariant L { the T shall not heat }";
+                   invariant L { the T shall not heat }\n\
+                   invariant M { when T.E the T shall be Off }";
         let diagnostics = check_source(src);
         let flagged: Vec<(&str, &str, &str)> = diagnostics
             .iter()
             .map(|d| (&src[d.span.clone()], d.message.as_str(), d.label.as_str()))
             .collect();
-        let untimely = "add a `when` or `if` clause, such as `when Login`";
+        let untimely = "add a `when` or `if` clause, such as `when login`";
         let unstated = "an invariant holds in every state, so nothing triggers it";
         let actionless = "an invariant is a rule about states, so it names no action";
         assert_eq!(
@@ -696,59 +766,107 @@ mod tests {
                     actionless,
                     "write `requirement L`, because `heat` happens in a step"
                 ),
+                // A dotted trigger is shown, and spanned, as written.
+                ("T.E", unstated, "write `requirement M` to answer `T.E`"),
             ]
         );
         assert_eq!(diagnostics[0].span.start, src.find("log }").unwrap());
     }
 
     #[test]
-    fn a_product_may_list_only_features() {
+    fn a_product_may_list_only_optional_components() {
         let sources = [
-            ontology("a", "class Display\nstate Remote of Display = On | Off"),
-            // `Display` clashes with the class above, which comes first.
-            ontology("b", "feature Remote\nfeature Display\nevent E\naction act"),
-            ontology("c", "state Mode of Display = Idle"),
+            ontology(
+                "a",
+                "object T { has d?: D\nhas p: P\nmode = On | Off }\nobject D { has l: L }\n\
+                 object L { has b?: B }\nobject B {}\nobject P {}",
+            ),
+            // `T` clashes with the object above, which comes first.
+            ontology("b", "enum T = X\nenum E = V\nobject Q { has d?: D }"),
             // A spec file's definitions are flagged elsewhere, not counted.
-            spec("feature Ghost"),
+            spec("object G { has h?: H }\nobject H {}"),
         ];
-        let listed: Vec<Listed> = ["Remote", "Off", "Display", "E", "Ghost", "act", "Mode"]
-            .iter()
-            .enumerate()
-            .map(|(i, feature)| Listed {
-                product: "full",
-                feature,
-                // Out of order, so the result must be sorted.
-                span: 20 - i..21 - i,
-            })
-            .collect();
-        let found = check_products(&sources, &listed);
+        let listed = |product, names: &[&'static str]| -> Vec<Listed<'static>> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, component)| Listed {
+                    product,
+                    component,
+                    // Out of order, so the result must be sorted.
+                    span: 20 - i..21 - i,
+                })
+                .collect()
+        };
+        let mut all = listed("full", &["D", "T", "E", "H", "On", "P", "L", "B"]);
+        let found = check_products(&sources, &all);
         let shown: Vec<(usize, &str)> = found
             .iter()
             .map(|d| (d.span.start, d.message.as_str()))
             .collect();
         let lists = |what: &str| alloc::format!("product `full` lists {what}");
+        let every = "which is not an optional component, so every product has it";
         assert_eq!(
             shown,
             [
-                (14, &*lists("`Mode`, which is a state group, not a feature")),
-                (15, &*lists("`act`, which is an action, not a feature")),
-                (16, &*lists("`Ghost`, which the ontology does not define")),
-                (17, &*lists("`E`, which is an event, not a feature")),
-                (18, &*lists("`Display`, which is a class, not a feature")),
-                (19, &*lists("`Off`, which is a state value, not a feature")),
+                (14, &*lists(&alloc::format!("`L`, {every}"))),
+                (15, &*lists(&alloc::format!("`P`, {every}"))),
+                (16, &*lists("`On`, which the ontology does not define")),
+                (17, &*lists("`H`, which the ontology does not define")),
+                (
+                    18,
+                    &*lists("`E`, which is an enum, not an optional component")
+                ),
+                (19, &*lists(&alloc::format!("`T`, {every}"))),
             ]
         );
-        assert_eq!(found[0].label, "list a feature the ontology defines");
-        // A feature named like a state group elsewhere is still a feature.
-        assert_eq!(check_products(&sources, &listed[..1]), []);
+        assert_eq!(
+            found[0].label,
+            "list an optional component, one marked `has name?:` in its owner"
+        );
+        // `B` sits below the optional `D`, which `full` lists, so passes;
+        // a product without `D` is told to list it.
+        all.extend(listed("bare", &["B"]));
+        let found = check_products(&sources, &all[all.len() - 1..]);
+        let shown: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (d.message.as_str(), d.label.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [(
+                "`B` is a component of `D`, which product `bare` does not list",
+                "list `D` too, or remove `B`"
+            )]
+        );
+        let both = [listed("p", &["D"]), listed("p", &["B"])].concat();
+        assert_eq!(check_products(&sources, &both), []);
+        // Another product's `D` does not count.
+        let apart = [listed("p", &["D"]), listed("q", &["B"])].concat();
+        assert_eq!(check_products(&sources, &apart).len(), 1);
+        // An enum marked as an optional component is still an enum.
+        let wrong = [ontology("e", "object T { has h?: H }\nenum H = X")];
+        let found = check_products(&wrong, &listed("p", &["H"]));
+        assert_eq!(
+            found[0].message,
+            "product `p` lists `H`, which is an enum, not an optional component"
+        );
+        // A cycle, which `entail check` flags, ends the walk up.
+        let cycle = [ontology(
+            "c",
+            "object A { has b?: B }\nobject B { has a: A }",
+        )];
+        assert_eq!(check_products(&cycle, &listed("p", &["B"])), []);
+        let cycle = [ontology("c", "object A { has a?: A }")];
+        assert_eq!(check_products(&cycle, &listed("p", &["A"])), []);
     }
 
     #[test]
     fn reports_parse_and_check_diagnostics_in_source_order() {
         let src = r#"
-            class Heater
-            action turn-on
-            action turn-off
+            object Heater { turn-on()
+              turn-off() }
+            subject Heater
             requirement A-1 { the Heater shall not turn-on }
             requirement A-1 { the Heater shall not turn-off }
             requirement A-2 { the Heater "broken" }
@@ -763,8 +881,8 @@ mod tests {
     #[test]
     fn a_parse_diagnostics_related_label_points_into_its_own_file() {
         let sources = [
-            ontology("m", "class T\nevent E\nevent F\naction x"),
-            spec("import m\nrequirement A { when E when F the T shall x }"),
+            ontology("m", "object T {\n  on E()\n  on F()\n  x()\n}"),
+            spec("import m\nsubject T\nrequirement A { when E when F the T shall x }"),
         ];
         let found = check_project(&sources).diagnostics;
         let related = &found[1][0].related[0];
@@ -775,12 +893,13 @@ mod tests {
     #[test]
     fn requirement_ids_are_unique_across_the_project() {
         let sources = [
-            spec("import h\nrequirement A-1 { the H shall not x }"),
+            spec("import h\nsubject H\nrequirement A-1 { the H shall not x }"),
             spec(
-                "import h\nrequirement B-1 { the H shall not x }\nrequirement A-1 { the H shall not y }",
+                "import h\nsubject H\nrequirement B-1 { the H shall not x }\n\
+                 requirement A-1 { the H shall not y }",
             ),
-            spec("import h\nrequirement B-1 { the H shall not z }"),
-            ontology("h", "class H\naction x\naction y\naction z"),
+            spec("import h\nsubject H\nrequirement B-1 { the H shall not z }"),
+            ontology("h", "object H {\n  x()\n  y()\n  z()\n}"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, "A-1"), (2, "B-1")]);
@@ -789,7 +908,7 @@ mod tests {
             .flatten()
             .flat_map(|d| d.related.iter().map(|r| (r.source, r.span.start)))
             .collect();
-        assert_eq!(related, [(0, 21), (1, 21)]);
+        assert_eq!(related, [(0, 31), (1, 31)]);
     }
 
     #[test]
@@ -797,7 +916,8 @@ mod tests {
         let sources = [
             ontology("devices", ""),
             spec(
-                "import devices\nimport hvac.sensors\nimport thermostat\nrequirement A { the H shall not x }",
+                "import devices\nimport hvac.sensors\nimport thermostat\nsubject H\n\
+                 requirement A { the H shall not x }",
             ),
             // A spec cannot be imported, whatever module it is given.
             Source {
@@ -1076,61 +1196,84 @@ mod tests {
 
     #[test]
     fn a_requirement_in_an_ontology_file_is_flagged_at_its_keyword() {
-        let text = "import b\nrequirement A { the H shall not x }";
+        let text = "import b\nsubject H\nrequirement A { the H shall not x }";
         let sources = [
             ontology("a", text),
-            ontology("b", "class H\naction x"),
+            ontology("b", "object H { x() }"),
             spec(text),
-            // Its terms and timing are not checked, so it gets one
-            // diagnostic.
+            // Its terms are not checked, so each item gets one diagnostic,
+            // and an `object` line without a block is flagged as well.
             ontology(
                 "c",
-                "requirement C { the Ghost shall x }\ninvariant D { the H shall be Off }",
+                "requirement C { the Ghost shall x }\ninvariant D { the H shall be Off }\n\
+                 object Ghost",
             ),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
             [
+                (0, "H"),
                 (0, "requirement"),
                 (2, "A"),
                 (3, "requirement"),
-                (3, "invariant")
+                (3, "invariant"),
+                (3, "Ghost")
             ]
         );
+        assert_eq!(found[0][0].message, "an ontology file has no subject");
         assert_eq!(
-            found[0][0].message,
+            found[0][0].label,
+            "move this line to the `.spec.entail` file whose subject it is"
+        );
+        assert_eq!(
+            found[0][1].message,
             "an ontology file cannot hold requirements or invariants"
         );
         assert_eq!(
-            found[0][0].label,
+            found[0][1].label,
             "move this requirement to a `.spec.entail` file"
         );
+        assert_eq!(found[2][0].message, "duplicate requirement ID `A`");
         assert_eq!(
             found[3][1].label,
             "move this invariant to a `.spec.entail` file"
+        );
+        assert_eq!(
+            found[3][2].message,
+            "an object in an ontology file needs a block"
+        );
+        assert_eq!(
+            found[3][2].label,
+            "add its properties in `{ }`; only a spec file names an object alone"
+        );
+        // The `object` line is flagged at its name, not the requirement's.
+        assert_eq!(
+            found[3][2].span.start,
+            sources[3].text.rfind("Ghost").unwrap()
         );
     }
 
     #[test]
     fn a_definition_in_a_spec_file_is_flagged_at_its_keyword_and_nothing_else() {
-        let text = "class A : Missing\naction go(Missing)\nstate Mode of Missing = On\n\
-                    event E\nfeature F\nrequirement R { the A shall not go A }";
+        let text = "object A {\n  has m: Missing\n  go(Missing)\n}\nenum E = On\n\
+                    #[description = \"a box\"]\nobject B { mode: Missing }\n\
+                    subject A\nrequirement R { the A shall not go On }";
         let sources = [spec(text)];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
-            [
-                (0, "class"),
-                (0, "action"),
-                (0, "state"),
-                (0, "event"),
-                (0, "feature")
-            ]
+            [(0, "object"), (0, "enum"), (0, "object")]
         );
+        // The second object's keyword, after its attribute.
+        assert_eq!(found[0][2].span.start, text.rfind("object B").unwrap());
         let labels: Vec<&str> = found[0].iter().map(|d| d.label.as_str()).collect();
-        assert_eq!(labels[2], "move this state group to a `.onto.entail` file");
-        assert_eq!(labels[0], "move this class to a `.onto.entail` file");
+        assert_eq!(labels[1], "move this enum to a `.onto.entail` file");
+        assert_eq!(
+            labels[0],
+            "move this block to a `.onto.entail` file, and name the object here with \
+             `object Name` alone"
+        );
         assert!(
             found[0]
                 .iter()
@@ -1153,33 +1296,57 @@ mod tests {
         let sources = [
             ontology(
                 "devices",
-                "class Device : Gadget\nclass Gadget : Thermostat\nevent E",
+                "object Device { has g: Gadget }\nobject Gadget { has t: Thermostat }\n\
+                 enum E = V",
             ),
             ontology(
                 "thermostat",
-                "import devices\nclass Thermostat : Device\nclass E\naction log(Device)",
+                "import devices\nobject Thermostat {\n  has d: Device\n  log(E)\n}\nobject E {}",
             ),
-            spec("import thermostat\nrequirement R { the Thermostat shall not log Device }"),
+            spec(
+                "import thermostat\nsubject Thermostat\nobject Device\n\
+                 requirement R { the Thermostat shall not log V }",
+            ),
         ];
         let found = check_project(&sources).diagnostics;
-        // The cycle runs through both modules and is reported once, in the
-        // file of the class that comes first. `devices` names `Thermostat`,
-        // and the spec `Device`, without importing the module that defines
-        // it.
+        // The cycle of components runs through both modules and is
+        // reported once, at the component of the object that comes first,
+        // `Device`. `devices` names `Thermostat`, and the spec `Device`,
+        // without importing the module that defines it; the spec's `V`
+        // comes through `Thermostat`'s action, so needs no import.
         assert_eq!(
             flagged(&sources, &found),
-            [(0, "Gadget"), (0, "Thermostat"), (1, "E"), (2, "Device")]
+            [(0, "Thermostat"), (1, "Device"), (1, "E"), (2, "Device")]
         );
-        let cycle = &found[0][0];
-        assert_eq!(cycle.message, "`Device` is a subclass of itself");
-        let related: Vec<(usize, &str)> = cycle
+        let cycle = &found[1][0];
+        assert_eq!(cycle.message, "`Device` is a component of itself");
+        assert_eq!(cycle.label, "this component leads back to `Device`");
+        let related: Vec<(usize, &str, &str)> = cycle
             .related
             .iter()
-            .map(|r| (r.source, &sources[r.source].text[r.span.clone()]))
+            .map(|r| {
+                let at = &sources[r.source].text[r.span.clone()];
+                (r.source, at, r.label.as_str())
+            })
             .collect();
-        assert_eq!(related, [(0, "Thermostat"), (1, "Device")]);
-        let duplicate = &found[1][0];
-        assert_eq!(duplicate.message, "`E` is already defined as an event");
+        assert_eq!(
+            related,
+            [
+                (0, "Thermostat", "`Gadget` has `Thermostat`"),
+                (0, "Gadget", "`Device` has `Gadget`")
+            ]
+        );
+        assert_eq!(
+            found[0][0].message,
+            "`Thermostat` is defined in `thermostat`; add `import thermostat`"
+        );
+        assert_eq!(
+            found[2][0].message,
+            "`Device` is defined in `devices`; add `import devices`"
+        );
+        let duplicate = &found[1][1];
+        assert_eq!(duplicate.span.start, sources[1].text.rfind('E').unwrap());
+        assert_eq!(duplicate.message, "`E` is already defined as an enum");
         let [first] = duplicate.related.as_slice() else {
             panic!("{duplicate:?}");
         };
@@ -1192,31 +1359,47 @@ mod tests {
     #[test]
     fn a_file_names_only_terms_from_itself_and_its_direct_imports() {
         let sources = [
-            ontology("devices", "class Device\nevent Fault"),
+            ontology(
+                "devices",
+                "enum Health = Healthy | Faulted\nobject Device {\n  power = On | Off\n  \
+                 on fault()\n}\nobject Fan { spin = On | Off }",
+            ),
             ontology(
                 "thermostat",
-                "import devices\nclass Thermostat : Device\naction log",
+                "import devices\nobject Thermostat {\n  health: Health\n  log()\n}",
             ),
             ontology(
                 "modes",
-                "import thermostat\nstate Mode of Thermostat = Idle | Heating",
+                "import thermostat\nobject Panel {\n  mode = Idle | Heating\n  \
+                 has t: Thermostat\n}",
             ),
             // Imports out of order, so a lookup must not assume they are.
             spec(
-                "import thermostat\nimport devices\nimport modes\n\
-                 requirement A { while Thermostat is Heating when Fault the Device shall log }",
+                "import thermostat\nimport devices\nimport modes\nsubject Thermostat\n\
+                 object Device\nobject Panel\n\
+                 requirement A { while Panel is Heating and Thermostat is Faulted \
+                 when Device.fault the Thermostat shall log }",
             ),
+            // `Faulted` comes through `Thermostat`, so needs no import.
             spec(
-                "import thermostat\n\
-                 requirement C { while Thermostat is Idle when Fault the Device shall log }\n\
-                 requirement D { the Device shall not log }",
+                "import thermostat\nsubject Thermostat\nobject Panel\nobject Device\n\
+                 requirement C { while Panel is Idle and Thermostat is Faulted \
+                 when Device.fault the Thermostat shall log }\n\
+                 requirement D { while Device is On the Thermostat shall not log }\n\
+                 requirement E { while Fan is On the Thermostat shall not log }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
-        // `devices` is told once, at its first term, though the file names
-        // two of its terms, three times; `modes` is told at its value.
-        assert_eq!(flagged(&sources, &found), [(4, "Idle"), (4, "Fault")]);
-        let shown: Vec<(&str, &str, usize, &str)> = found[4]
+        // `devices` is told once, at its first object, though the file
+        // names two of its objects, four times; `modes` is told at its
+        // object line. `Fan` is not named in the file, which is flagged
+        // apart from its import.
+        assert_eq!(
+            flagged(&sources, &found),
+            [(4, "Panel"), (4, "Device"), (4, "Fan")]
+        );
+        assert_eq!(found[4][2].message, "`Fan` is not named in this file");
+        let shown: Vec<(&str, &str, usize, &str)> = found[4][..2]
             .iter()
             .map(|d| {
                 let r = &d.related[0];
@@ -1229,16 +1412,16 @@ mod tests {
             shown,
             [
                 (
-                    "`Idle` is defined in `modes`; add `import modes`",
+                    "`Panel` is defined in `modes`; add `import modes`",
                     label,
                     2,
-                    "Idle"
+                    "Panel"
                 ),
                 (
-                    "`Fault` is defined in `devices`; add `import devices`",
+                    "`Device` is defined in `devices`; add `import devices`",
                     label,
                     0,
-                    "Fault"
+                    "Device"
                 ),
             ]
         );
@@ -1248,32 +1431,37 @@ mod tests {
     #[test]
     fn each_file_is_told_of_each_module_it_misses() {
         let sources = [
-            ontology("a", "class A\naction go"),
-            ontology("b", "class B"),
-            spec("requirement X { the A shall not go }\nrequirement Y { the B shall not go }"),
-            spec("requirement X2 { the B shall not go }"),
+            ontology("a", "object A { go() }\nenum Level = Low | High"),
+            // An ontology file is told too, here of the enum its state
+            // group names.
+            ontology("b", "object B {\n  level: Level\n  go()\n}"),
+            spec(
+                "subject A\nobject B\n\
+                 requirement X { while B is Low the A shall not go }",
+            ),
+            spec("subject B\nrequirement X2 { the B shall not go }"),
             // Unnamed, as a file outside the ontology roots is.
             Source {
                 module: None,
-                text: "class C",
+                text: "object C { go() }",
                 role: Role::Ontology,
                 reported: true,
             },
-            spec("import a\nrequirement Z { the C shall not go }"),
+            spec("import a\nsubject C\nrequirement Z { the C shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
-            [(2, "A"), (2, "B"), (3, "B"), (3, "go"), (5, "C")]
+            [(1, "Level"), (2, "A"), (2, "B"), (3, "B"), (5, "C")]
         );
         let messages: Vec<&str> = found.iter().flatten().map(|d| d.message.as_str()).collect();
         assert_eq!(
             messages,
             [
+                "`Level` is defined in `a`; add `import a`",
                 "`A` is defined in `a`; add `import a`",
                 "`B` is defined in `b`; add `import b`",
                 "`B` is defined in `b`; add `import b`",
-                "`go` is defined in `a`; add `import a`",
                 "`C` is defined in a file no import can name",
             ]
         );
@@ -1282,24 +1470,26 @@ mod tests {
     }
 
     #[test]
-    fn an_ontology_file_names_only_classes_it_can_see() {
+    fn an_ontology_file_names_only_definitions_it_can_see() {
         let sources = [
-            ontology("base", "class Base"),
-            ontology("mid", "import base\nclass Mid : Base"),
+            ontology("base", "object Base {}\nenum Mode = On | Off"),
+            ontology("mid", "import base\nobject Mid { has b: Base }"),
+            // `Mode` is named twice, as a type and an argument, and `Mid`
+            // comes from a module `top` imports.
             ontology(
                 "top",
-                "import mid\nclass Top : Base\nstate S of Base = On\naction a(Mid)",
+                "import mid\nobject Top {\n  mode: Mode\n  has m: Mid\n  set(Mode)\n}",
             ),
         ];
         let found = check_project(&sources).diagnostics;
-        assert_eq!(flagged(&sources, &found), [(2, "Base")]);
+        assert_eq!(flagged(&sources, &found), [(2, "Mode")]);
         assert_eq!(
             found[2][0].message,
-            "`Base` is defined in `base`; add `import base`"
+            "`Mode` is defined in `base`; add `import base`"
         );
         assert_eq!(
             found[2][0].span.start,
-            sources[2].text.find("Base").unwrap()
+            sources[2].text.find("Mode").unwrap()
         );
     }
 
@@ -1307,10 +1497,11 @@ mod tests {
     fn a_long_module_name_is_named_once_per_file() {
         let n = 2000;
         let module = "m".repeat(n);
-        let text: String = (0..n)
+        let requirements: String = (0..n)
             .map(|i| format!("requirement R{i} {{ the X shall not go }}\n"))
             .collect();
-        let sources = [ontology(&module, "class X\naction go"), spec(&text)];
+        let text = format!("subject X\n{requirements}");
+        let sources = [ontology(&module, "object X { go() }"), spec(&text)];
         let found = check_project(&sources).diagnostics;
         assert_eq!(found[1].len(), 1);
     }
@@ -1318,9 +1509,9 @@ mod tests {
     #[test]
     fn a_file_that_loses_a_module_clash_is_never_named_as_an_import() {
         let sources = [
-            ontology("m", "class A\naction go"),
-            ontology("m", "class B"),
-            spec("import m\nrequirement R { the B shall not go }"),
+            ontology("m", "object A { go() }"),
+            ontology("m", "object B { go() }"),
+            spec("import m\nsubject B\nrequirement R { the B shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, ""), (2, "B")]);
@@ -1334,14 +1525,14 @@ mod tests {
     #[test]
     fn a_missing_import_silences_a_state_it_may_define() {
         let sources = [
-            ontology("m", "class T\nstate S of T = On\naction go"),
+            ontology("m", "object T {\n  s = On\n  go()\n}"),
             spec(
-                "import m\nimport modes\n\
+                "import m\nimport modes\nsubject T\nobject Ghost\n\
                  requirement A { while T is Heating the T shall not go }\n\
                  requirement B { while T is On and Ghost is On the T shall not go }",
             ),
             // With every import found, the same value is flagged.
-            spec("import m\nrequirement C { while T is Heating the T shall not go }"),
+            spec("import m\nsubject T\nrequirement C { while T is Heating the T shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(flagged(&sources, &found), [(1, "modes"), (2, "Heating")]);
@@ -1349,35 +1540,39 @@ mod tests {
 
     #[test]
     fn the_import_hint_sits_at_the_files_first_reference_to_the_module() {
-        // The state value is checked last but written first.
+        // The `object` line is checked after the subject but written first.
+        // `n` imports `m`, which does not let the spec name `m`'s objects.
         let sources = [
-            ontology("m", "class T\nstate S of T = Idle\naction go"),
-            ontology("n", "import m\nclass X : T"),
+            ontology("m", "object T { go() }\nobject U { s = Idle }"),
+            ontology("n", "import m\nobject X { has t: T }"),
             spec(
-                "import n\nrequirement A { while X is Idle the X shall not go }\nrequirement B { the X shall not go }",
+                "import n\nobject U\nsubject T\n\
+                 requirement A { while U is Idle the T shall not go }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
-        assert_eq!(flagged(&sources, &found), [(2, "Idle")]);
+        assert_eq!(flagged(&sources, &found), [(2, "U")]);
         let d = &found[2][0];
-        assert_eq!(d.message, "`Idle` is defined in `m`; add `import m`");
+        assert_eq!(d.span.start, sources[2].text.find('U').unwrap());
+        assert_eq!(d.message, "`U` is defined in `m`; add `import m`");
         let [related] = d.related.as_slice() else {
             panic!("{d:?}");
         };
         assert_eq!(
             (related.source, &sources[0].text[related.span.clone()]),
-            (0, "Idle")
+            (0, "U")
         );
-        // Written in the other order, the action comes first.
+        // Written in the other order, the subject comes first.
         let sources = [
             sources[0],
             sources[1],
             spec(
-                "import n\nrequirement B { the X shall not go }\nrequirement A { while X is Idle the X shall not go }",
+                "import n\nsubject T\nobject U\n\
+                 requirement A { while U is Idle the T shall not go }",
             ),
         ];
         let found = check_project(&sources).diagnostics;
-        assert_eq!(flagged(&sources, &found), [(2, "go")]);
+        assert_eq!(flagged(&sources, &found), [(2, "T")]);
     }
 
     /// Each link in `file` as the text it is at, then the source it leads
@@ -1405,17 +1600,21 @@ mod tests {
     #[test]
     fn each_name_links_to_the_definition_it_names() {
         // Door and Valve both have an `Idle`, so a value links to the one
-        // of its subject, and a link from the wrong place shows.
-        let shapes = "class Door\nclass Valve\nstate Mode of Door = Idle | Open\n\
-                      state Mode of Valve = Shut | Idle\nevent Knock\nfeature Bell\n\
-                      action open-up(Door)\naction ring";
-        let gates = "import shapes\nclass Gate : Door";
-        let extra = "event Thud";
-        let reqs = "import shapes\nimport gates\n\
-                    requirement A { where Bell while Valve is Idle when Knock the Gate shall open-up Gate }\n\
-                    requirement B { when Bell the Door shall be Idle }\n\
-                    requirement C { if Open then the Door shall ring }\n\
-                    requirement D { when Thud the Door shall ring }";
+        // of its object, and a link from the wrong place shows.
+        let shapes = "enum Level = Low | High\n\
+                      object Door {\n  mode = Idle | Open\n  on knock()\n  open-up(Level)\n  \
+                      ring()\n  has bell?: Bell\n}\n\
+                      object Valve {\n  mode = Shut | Idle\n  level: Level\n}\n\
+                      object Bell { on chime() }";
+        let gates = "import shapes\nobject Gate { has valve: Valve }";
+        let extra = "object Shed { on thud() }";
+        let reqs = "import shapes\nimport gates\nsubject Door\nobject Valve\nobject Bell\n\
+                    object Shed\n\
+                    requirement A { where Bell while Valve is Idle when Bell.chime \
+                    the Door shall open-up High }\n\
+                    requirement B { when bell the Door shall be Idle }\n\
+                    requirement C { if mode then the Door shall ring }\n\
+                    requirement D { when Shed.thud the Door shall ring }";
         let sources = [
             ontology("shapes", shapes),
             ontology("gates", gates),
@@ -1423,44 +1622,49 @@ mod tests {
             spec(reqs),
         ];
         let at = |word, n| nth(shapes, word, n);
-        let gate = nth(gates, "Gate", 0);
+        let door = at("Door", 0);
+        let valve = at("Valve", 0);
+        let bell = shapes.find("object Bell").unwrap() + "object ".len();
+        let shed = nth(extra, "Shed", 0);
         assert_eq!(
             links(&sources, 3),
             [
                 ("shapes", 0, 0),
                 ("gates", 1, 0),
-                ("Bell", 0, at("Bell", 0)),
-                ("Valve", 0, at("Valve", 0)),
+                ("Door", 0, door),
+                ("Valve", 0, valve),
+                ("Bell", 0, bell),
+                ("Shed", 2, shed),
+                ("Bell", 0, bell),
+                ("Valve", 0, valve),
                 ("Idle", 0, at("Idle", 1)),
-                ("Knock", 0, at("Knock", 0)),
-                ("Gate", 1, gate),
+                ("Bell", 0, bell),
+                ("chime", 0, at("chime", 0)),
+                ("Door", 0, door),
                 ("open-up", 0, at("open-up", 0)),
-                ("Gate", 1, gate),
-                // A feature where an event belongs still leads to it.
-                ("Bell", 0, at("Bell", 0)),
-                ("Door", 0, at("Door", 0)),
+                ("High", 0, at("High", 0)),
+                // A component where an event belongs still leads to it.
+                ("bell", 0, at("bell", 0)),
+                ("Door", 0, door),
                 ("Idle", 0, at("Idle", 0)),
-                // So does a state value where an event belongs.
-                ("Open", 0, at("Open", 0)),
-                ("Door", 0, at("Door", 0)),
+                // So does a state group where an event belongs.
+                ("mode", 0, at("mode", 0)),
+                ("Door", 0, door),
                 ("ring", 0, at("ring", 0)),
-                // A module the file does not import is flagged, and still
-                // leads to the definition.
-                ("Thud", 2, nth(extra, "Thud", 0)),
-                ("Door", 0, at("Door", 0)),
+                // A module the file does not import is flagged, at the
+                // `object` line, and still leads to the definitions.
+                ("Shed", 2, shed),
+                ("thud", 2, nth(extra, "thud", 0)),
+                ("Door", 0, door),
                 ("ring", 0, at("ring", 0)),
             ]
         );
-        assert_eq!(
-            links(&sources, 1),
-            [("shapes", 0, 0), ("Door", 0, at("Door", 0))]
-        );
-        // The owners of the state groups, and the class an action takes.
-        let door = at("Door", 0);
-        let valve = at("Valve", 0);
+        assert_eq!(links(&sources, 1), [("shapes", 0, 0), ("Valve", 0, valve)]);
+        // The types of the properties: enums and a component.
+        let level = at("Level", 0);
         assert_eq!(
             links(&sources, 0),
-            [("Door", 0, door), ("Valve", 0, valve), ("Door", 0, door)]
+            [("Level", 0, level), ("Bell", 0, bell), ("Level", 0, level)]
         );
     }
 }

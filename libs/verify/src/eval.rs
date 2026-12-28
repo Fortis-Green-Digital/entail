@@ -14,8 +14,8 @@ use crate::groups::Group;
 /// are ignored, and a tick it lacks has no facts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trace {
-    /// The product's features.
-    pub features: BTreeSet<String>,
+    /// The product's components.
+    pub components: BTreeSet<String>,
     /// The facts true at each tick, from tick 0.
     pub ticks: Vec<BTreeSet<Fact>>,
 }
@@ -45,9 +45,12 @@ fn at(trace: &Trace, fact: &Fact, t: usize) -> bool {
     trace.ticks.get(t).is_some_and(|facts| facts.contains(fact))
 }
 
-/// Whether `trace`'s product has every feature `formal` needs.
-fn featured(formal: &Formal, trace: &Trace) -> bool {
-    formal.features.iter().all(|f| trace.features.contains(f))
+/// Whether `trace`'s product has every component `formal` needs.
+fn present(formal: &Formal, trace: &Trace) -> bool {
+    formal
+        .components
+        .iter()
+        .all(|f| trace.components.contains(f))
 }
 
 /// Whether every state of `formal`'s `while` clause holds at tick `t`.
@@ -119,7 +122,7 @@ pub(crate) fn mixed<'a>(groups: &'a [Group], trace: &Trace, t: usize) -> Option<
 
 /// Whether `trace` satisfies `formal`, read as [`evaluate`] reads it.
 fn holds(formal: &Formal, trace: &Trace) -> bool {
-    if !featured(formal, trace) {
+    if !present(formal, trace) {
         return true;
     }
     if formal.trigger.is_some() {
@@ -137,19 +140,19 @@ fn holds(formal: &Formal, trace: &Trace) -> bool {
 /// true for any other requirement.
 pub(crate) fn holds_before(formal: &Formal, trace: &Trace) -> bool {
     !formal.invariant()
-        || !featured(formal, trace)
+        || !present(formal, trace)
         || !scoped(formal, trace, PRE)
         || met(formal, trace, PRE)
 }
 
-/// Whether `formal` applies on `trace`: its product has its features, and
+/// Whether `formal` applies on `trace`: its product has its components, and
 /// its trigger starts the step in scope; with no trigger, an invariant's
 /// `while` states hold in the pre-state or the post-state, and a `shall
 /// not` action's in the pre-state. The step then tests it rather than
 /// meeting it vacuously. It reads a step as [`evaluate`] does, so it means
 /// what it says only on a step that `evaluate` judges.
 pub fn applies(formal: &Formal, trace: &Trace) -> bool {
-    if !featured(formal, trace) {
+    if !present(formal, trace) {
         return false;
     }
     if formal.trigger.is_some() {
@@ -174,7 +177,7 @@ pub(crate) fn sets(formal: &Formal, group: &Group) -> bool {
 pub(crate) fn released(formals: &[Formal], group: &Group, trace: &Trace) -> bool {
     formals
         .iter()
-        .any(|f| sets(f, group) && featured(f, trace) && triggered(f, trace))
+        .any(|f| sets(f, group) && present(f, trace) && triggered(f, trace))
 }
 
 /// The first of `groups` whose value changes in `trace` although no
@@ -234,7 +237,7 @@ mod tests {
     /// A step with `pre` before and `post` after, in a product with `D`.
     fn step(pre: &[Fact], post: &[Fact]) -> Trace {
         Trace {
-            features: BTreeSet::from([s("D")]),
+            components: BTreeSet::from([s("D")]),
             ticks: vec![
                 pre.iter().cloned().collect(),
                 post.iter().cloned().collect(),
@@ -244,7 +247,7 @@ mod tests {
 
     fn formal(trigger: Option<&str>, scope: &[Fact], negated: bool, response: Fact) -> Formal {
         Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: scope.to_vec(),
             trigger: trigger.map(s),
             negated,
@@ -324,13 +327,13 @@ mod tests {
     }
 
     #[test]
-    fn needs_its_features_and_judges_only_steps() {
+    fn needs_its_components_and_judges_only_steps() {
         let mut f = formal(Some("E"), &[], false, x());
-        f.features = vec![s("D"), s("R")];
+        f.components = vec![s("D"), s("R")];
         let missed = step(&[state("T", "On")], &[event("E"), state("T", "On")]);
         assert_eq!(evaluate(&f, &[mode()], &missed), Verdict::Holds);
         assert!(!applies(&f, &missed));
-        f.features.pop();
+        f.components.pop();
         assert_eq!(evaluate(&f, &[mode()], &missed), Verdict::Fails);
         assert!(applies(&f, &missed));
         // Two events, then one value per group, are checked first.
@@ -359,7 +362,7 @@ mod tests {
         assert_eq!(evaluate(&f, &[mode()], &both), value(1));
         // A missing tick has no facts.
         let short = Trace {
-            features: BTreeSet::new(),
+            components: BTreeSet::new(),
             ticks: vec![BTreeSet::from([state("T", "On")])],
         };
         assert_eq!(evaluate(&f, &[mode()], &short), value(1));
@@ -425,9 +428,9 @@ mod tests {
         assert_eq!(moved(&[other], &groups, &flip), Some(&groups[0]));
         let scoped = formal(Some("E"), &[state("T", "On")], false, on.clone());
         assert_eq!(moved(&[scoped], &groups, &flip), Some(&groups[0]));
-        let mut featured = set.clone();
-        featured.features = vec![s("R")];
-        assert_eq!(moved(&[featured], &groups, &flip), Some(&groups[0]));
+        let mut present = set.clone();
+        present.components = vec![s("R")];
+        assert_eq!(moved(&[present], &groups, &flip), Some(&groups[0]));
         // An invariant, an action, or another subject's state frees nothing.
         let invariant = formal(None, &[], false, on.clone());
         assert_eq!(moved(&[invariant], &groups, &flip), Some(&groups[0]));

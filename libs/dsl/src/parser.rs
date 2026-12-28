@@ -11,8 +11,8 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Action, Class, Definition, Diagnostic, Import, Related, Requirement, Response, Span, Spec,
-    StateCondition, StateGroup, Term, Text, Trigger,
+    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Related,
+    Requirement, Response, Span, Spec, StateCondition, Text, Trigger,
 };
 use crate::lexer::{Keyword, Token};
 
@@ -20,50 +20,40 @@ use crate::lexer::{Keyword, Token};
 // is expected gets its own message, because a reserved word is a likely name.
 const REQUIREMENT_ID: &str = "requirement ID";
 const MODULE_NAME: &str = "module name";
-const FEATURE_NAME: &str = "feature name";
-const CLASS_NAME: &str = "class name";
-const STATE_NAME: &str = "state name";
-const EVENT_NAME: &str = "event name";
-const SYSTEM_NAME: &str = "system name";
-const ACTION_NAME: &str = "action name";
 const OBJECT_NAME: &str = "object name";
-// Names in definitions. An action's own label differs from the one in a
-// requirement, so a note there is not taken for a missing action.
-const NEW_ACTION_NAME: &str = "new action name";
-const SUPERCLASS_NAME: &str = "superclass name";
-const OBJECT_CLASS_NAME: &str = "object class name";
-const GROUP_NAME: &str = "state group name";
-const OWNER_NAME: &str = "owner class name";
-const VALUE_NAME: &str = "state value name";
+const SUBJECT_NAME: &str = "subject name";
+const EVENT_NAME: &str = "event name";
+const ACTION_NAME: &str = "action name";
+const ARGUMENT_NAME: &str = "argument";
+const VALUE_NAME: &str = "value name";
+const ENUM_NAME: &str = "enum name";
+const PROPERTY_NAME: &str = "property name";
+const TYPE_NAME: &str = "type name";
 const ATTRIBUTE_KEY: &str = "attribute key";
-const NAMES: [&str; 16] = [
+const NAMES: [&str; 12] = [
     REQUIREMENT_ID,
     MODULE_NAME,
-    FEATURE_NAME,
-    CLASS_NAME,
-    STATE_NAME,
-    EVENT_NAME,
-    SYSTEM_NAME,
-    ACTION_NAME,
     OBJECT_NAME,
-    NEW_ACTION_NAME,
-    SUPERCLASS_NAME,
-    OBJECT_CLASS_NAME,
-    GROUP_NAME,
-    OWNER_NAME,
+    SUBJECT_NAME,
+    EVENT_NAME,
+    ACTION_NAME,
+    ARGUMENT_NAME,
     VALUE_NAME,
+    ENUM_NAME,
+    PROPERTY_NAME,
+    TYPE_NAME,
     ATTRIBUTE_KEY,
 ];
-/// The attribute keys entail knows, in the order a label lists them.
-const KEYS: [&str; 2] = ["description", "note"];
+/// The attribute keys a requirement or invariant takes, in the order a
+/// label lists them.
+const REQUIREMENT_KEYS: [&str; 2] = ["description", "note"];
+/// The attribute keys a definition or property takes.
+const DEFINITION_KEYS: [&str; 1] = ["description"];
 /// Stands for the four clause keywords, so a broken body does not list each.
 const CONDITION: &str = "a `where`, `while`, `when`, or `if` clause";
 /// The label of tokens that parse only so a diagnostic can name a mistake,
 /// which a label must not suggest.
 const UNLISTED: &str = "unlisted";
-/// The `state` after `input`, whose diagnostic says what `input` is for.
-const INPUT_STATE: &str = "`state` after `input`";
-
 /// Parses a spec. Parsing continues after a malformed item, so the returned
 /// spec holds every item that parsed, alongside a diagnostic for each one
 /// that did not. Diagnostics come in order of where they start.
@@ -83,6 +73,8 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
     let mut diagnostics: Vec<Diagnostic> = errors.into_iter().map(to_diagnostic).collect();
     let mut spec = Spec {
         imports: Vec::new(),
+        subjects: Vec::new(),
+        named: Vec::new(),
         definitions: Vec::new(),
         requirements: Vec::new(),
     };
@@ -99,19 +91,19 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
             }
             // A broken requirement's attributes go with it, and its own
             // diagnostic is enough.
-            Item::Broken("requirement" | "invariant") => pending.clear(),
-            Item::Requirement(_) => {}
+            Item::Broken(_) => pending.clear(),
+            Item::Requirement(_) | Item::Definition(..) => {}
             Item::Junk => misplaced(
                 &mut pending,
                 &mut diagnostics,
                 "describes nothing",
-                "add a requirement or invariant after it, or remove it",
+                "add an item after it, or remove it",
             ),
             _ => misplaced(
                 &mut pending,
                 &mut diagnostics,
-                "describes only a requirement or invariant",
-                "move it above a requirement or invariant",
+                "describes only a definition, requirement, or invariant",
+                "move it above one, or remove it",
             ),
         }
         match item {
@@ -144,14 +136,29 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
                 } else {
                     "requirement"
                 });
-                let [description, note] = keys(core::mem::take(&mut pending), &mut diagnostics);
+                let attributes = core::mem::take(&mut pending);
+                let [description, note] = keys(attributes, REQUIREMENT_KEYS, &mut diagnostics);
                 spec.requirements
                     .extend(requirement(*draft, note, description, &mut diagnostics));
             }
-            Item::Definition(definition, problems) => {
+            Item::Definition(mut definition, problems) => {
                 first_item.get_or_insert("definition");
                 diagnostics.extend(problems);
+                let attributes = core::mem::take(&mut pending);
+                let [description] = keys(attributes, DEFINITION_KEYS, &mut diagnostics);
+                match &mut definition {
+                    Definition::Object(object) => object.description = description,
+                    Definition::Enum(e) => e.description = description,
+                }
                 spec.definitions.push(definition);
+            }
+            Item::Subject(name) => {
+                first_item.get_or_insert("subject");
+                spec.subjects.push(name);
+            }
+            Item::Named(name) => {
+                first_item.get_or_insert("object");
+                spec.named.push(name);
             }
             Item::Broken(kind) => {
                 first_item.get_or_insert(kind);
@@ -162,7 +169,7 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
         &mut pending,
         &mut diagnostics,
         "describes nothing",
-        "add a requirement or invariant after it, or remove it",
+        "add an item after it, or remove it",
     );
     diagnostics.sort_by_key(|d| d.span.start);
     // Recovery can report one bad token from two parsers, such as a
@@ -196,16 +203,21 @@ fn misplaced(
     }
 }
 
-/// The value of each of [`KEYS`] in `attributes`, which describe one
-/// item, reporting a key entail does not know and a key set twice.
-fn keys(attributes: Vec<Attribute>, diagnostics: &mut Vec<Diagnostic>) -> [Option<Text>; 2] {
-    let mut values: [Option<(Span, Text)>; 2] = [None, None];
+/// The value of each of `known` keys in `attributes`, which describe one
+/// item, reporting a key it does not take and a key set twice.
+fn keys<const N: usize>(
+    attributes: Vec<Attribute>,
+    known: [&str; N],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> [Option<Text>; N] {
+    let mut values: [Option<(Span, Text)>; N] = [const { None }; N];
     for (key, value) in attributes.into_iter().flat_map(|a| a.pairs) {
-        let Some(slot) = KEYS.iter().position(|known| *known == key.text) else {
+        let Some(slot) = known.iter().position(|k| *k == key.text) else {
+            let listed: Vec<String> = known.iter().map(|k| format!("`{k}`")).collect();
             diagnostics.push(problem(
                 key.span,
                 format!("unknown attribute key `{}`", key.text),
-                "expected `description` or `note`".to_string(),
+                format!("expected {}", listed.join(" or ")),
             ));
             continue;
         };
@@ -238,6 +250,10 @@ enum Item {
     /// A definition, with problems that did not stop it parsing, such as a
     /// second object for an action.
     Definition(Definition, Vec<Diagnostic>),
+    /// A `subject Name` line.
+    Subject(Text),
+    /// An `object Name` line with no block, which names an object.
+    Named(Text),
     /// A requirement or definition that did not parse, named by what it
     /// is; its diagnostic is already reported.
     Broken(&'static str),
@@ -306,9 +322,9 @@ enum Clause {
     Where(Vec<Text>),
     /// Each state, with any timing after it.
     While(Vec<(StateCondition, Option<RawTiming>)>),
-    When(Text),
+    When(EventName),
     /// The event, and whether `then` follows it.
-    If(Text, bool),
+    If(EventName, bool),
 }
 
 impl Clause {
@@ -344,7 +360,7 @@ fn requirement(
     let joined = note.as_ref().or(draft.stray.as_ref());
     // What it says about timings, which does not drop it.
     let mut timings = Vec::new();
-    let mut features = Vec::new();
+    let mut components = Vec::new();
     let mut states = Vec::new();
     let mut trigger = None;
     // The clause furthest along the order so far: its keyword, place, and span.
@@ -387,7 +403,7 @@ fn requirement(
         // not reveal new errors. Any diagnostic but a timing's drops the
         // requirement, so what it stores here does not matter then.
         match clause {
-            Clause::Where(names) => features = names,
+            Clause::Where(names) => components = names,
             Clause::While(timed) => {
                 for (state, time) in timed {
                     if let Some(time) = time {
@@ -403,7 +419,7 @@ fn requirement(
                     diagnostics.push(Diagnostic {
                         message: "`if` needs `then` after its event".to_string(),
                         label: "add `then` after this".to_string(),
-                        span: event.span.clone(),
+                        span: event.name.span.clone(),
                         related: Vec::new(),
                     });
                 }
@@ -441,7 +457,7 @@ fn requirement(
     Some(Requirement {
         invariant: draft.invariant,
         id: draft.id,
-        features,
+        components,
         states,
         trigger,
         system: draft.system,
@@ -487,21 +503,28 @@ fn keyword<'src>(keyword: Keyword) -> Token<'src> {
 
 /// Tokens that start an item, where recovery stops: the item keywords and
 /// the `#` of an attribute.
-fn item_starts<'src>() -> [Token<'src>; 10] {
-    let [a, b, c, d, e, f, g, h, i] = Keyword::ITEM_STARTS.map(Token::Keyword);
-    [Token::Hash, a, b, c, d, e, f, g, h, i]
+fn item_starts<'src>() -> [Token<'src>; 7] {
+    let [a, b, c, d, e, f] = Keyword::ITEM_STARTS.map(Token::Keyword);
+    [Token::Hash, a, b, c, d, e, f]
 }
 
 /// The tokens that start an item, plus `}`.
-fn item_starts_or_rbrace<'src>() -> [Token<'src>; 11] {
-    let [a, b, c, d, e, f, g, h, i, j] = item_starts();
-    [Token::RBrace, a, b, c, d, e, f, g, h, i, j]
+fn item_starts_or_rbrace<'src>() -> [Token<'src>; 8] {
+    let [a, b, c, d, e, f, g] = item_starts();
+    [Token::RBrace, a, b, c, d, e, f, g]
+}
+
+/// The keywords that start an item, plus `}`: where a broken block's
+/// recovery stops, since `#` starts a property's attribute inside it.
+fn keyword_starts_or_rbrace<'src>() -> [Token<'src>; 7] {
+    let [a, b, c, d, e, f] = Keyword::ITEM_STARTS.map(Token::Keyword);
+    [Token::RBrace, a, b, c, d, e, f]
 }
 
 /// Where a broken attribute's recovery stops: its `]`, a `}`, or an item.
-fn attribute_stops<'src>() -> [Token<'src>; 12] {
-    let [a, b, c, d, e, f, g, h, i, j, k] = item_starts_or_rbrace();
-    [Token::RBracket, a, b, c, d, e, f, g, h, i, j, k]
+fn attribute_stops<'src>() -> [Token<'src>; 9] {
+    let [a, b, c, d, e, f, g, h] = item_starts_or_rbrace();
+    [Token::RBracket, a, b, c, d, e, f, g, h]
 }
 
 fn spec_parser<'tok, 'src: 'tok, I>()
@@ -584,25 +607,43 @@ where
     // after it, so that `untimed` can report it.
     let state = just(keyword(Keyword::The))
         .or_not()
-        .ignore_then(name.labelled(CLASS_NAME))
+        .ignore_then(name.labelled(OBJECT_NAME))
         .then_ignore(just(keyword(Keyword::Is)))
-        .then(name.labelled(STATE_NAME))
+        .then(name.labelled(VALUE_NAME))
         .then(time.labelled(UNLISTED).or_not())
         .map(|((subject, value), time)| (StateCondition { subject, value }, time));
     let and = just(keyword(Keyword::And));
+    // `event`, or `Owner.event` for another object's.
+    let event_name = name
+        .labelled(EVENT_NAME)
+        .then(
+            just(Token::Dot)
+                .ignore_then(name.labelled(EVENT_NAME))
+                .or_not(),
+        )
+        .map(|(first, second)| match second {
+            Some(name) => EventName {
+                owner: Some(first),
+                name,
+            },
+            None => EventName {
+                owner: None,
+                name: first,
+            },
+        });
     // Clauses parse in any order and number, so `requirement` can say what
     // is wrong with them rather than what token was expected.
     let condition = choice((
         at(Keyword::Where)
             .then(
-                name.labelled(FEATURE_NAME)
+                name.labelled(OBJECT_NAME)
                     .separated_by(and)
                     .at_least(1)
                     .collect(),
             )
-            .map(|(keyword, features)| Condition {
+            .map(|(keyword, components)| Condition {
                 keyword,
-                clause: Clause::Where(features),
+                clause: Clause::Where(components),
             }),
         at(Keyword::While)
             .then(state.separated_by(and).at_least(1).collect())
@@ -611,13 +652,13 @@ where
                 clause: Clause::While(states),
             }),
         at(Keyword::When)
-            .then(name.labelled(EVENT_NAME))
+            .then(event_name)
             .map(|(keyword, event)| Condition {
                 keyword,
                 clause: Clause::When(event),
             }),
         at(Keyword::If)
-            .then(name.labelled(EVENT_NAME))
+            .then(event_name)
             .then(just(keyword(Keyword::Then)).or_not())
             .map(|((keyword, event), then)| Condition {
                 keyword,
@@ -629,16 +670,16 @@ where
     // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
     // after `shall`, the form most requirements take.
     let response = just(keyword(Keyword::The))
-        .ignore_then(name.labelled(SYSTEM_NAME))
+        .ignore_then(name.labelled(SUBJECT_NAME))
         .then_ignore(just(keyword(Keyword::Shall)))
         .then(at(Keyword::Not).labelled(UNLISTED).or_not())
         .then(choice((
             just(keyword(Keyword::Be))
                 .labelled(UNLISTED)
-                .ignore_then(name.labelled(STATE_NAME))
+                .ignore_then(name.labelled(VALUE_NAME))
                 .map(Response::State),
             name.labelled(ACTION_NAME)
-                .then(name.labelled(OBJECT_NAME).or_not())
+                .then(name.labelled(ARGUMENT_NAME).or_not())
                 .map(|(action, object)| Response::Action { action, object }),
         )))
         .then(time.labelled(UNLISTED).or_not())
@@ -708,139 +749,38 @@ where
         })))
     });
 
-    // `, Name` or `: Name` after the one name a slot allows, such as a
-    // second object. It parses so that the definition can name the mistake
-    // and still count.
-    let extra_names = |what| {
-        one_of([Token::Comma, Token::Colon])
-            .labelled(UNLISTED)
-            .then(name.labelled(what))
-            .map_with(|_, e| SimpleSpan::into_range(e.span()))
-            .repeated()
-            .collect::<Vec<Span>>()
-    };
-
-    let class = just(keyword(Keyword::Class))
-        .ignore_then(name.labelled(CLASS_NAME))
-        .then(
-            just(Token::Colon)
-                .ignore_then(name.labelled(SUPERCLASS_NAME))
-                .then(extra_names(SUPERCLASS_NAME))
-                .or_not(),
-        )
-        .then(note.labelled("quoted note").or_not())
-        .map_with(|((name, superclass), doc), e| {
-            let (superclass, extra) = superclass.unzip();
-            let problems = extra_problem(
-                extra.unwrap_or_default(),
-                "a class has at most one superclass",
-            );
-            Some(Item::Definition(
-                Definition::Class(Class {
-                    name,
-                    superclass,
-                    doc,
-                    span: SimpleSpan::into_range(e.span()),
-                }),
-                problems,
-            ))
-        });
-
-    let action = just(keyword(Keyword::Action))
-        .ignore_then(name.labelled(NEW_ACTION_NAME))
-        .then(
-            name.labelled(OBJECT_CLASS_NAME)
-                .then(extra_names(OBJECT_CLASS_NAME))
-                .delimited_by(just(Token::LParen), just(Token::RParen))
-                .or_not(),
-        )
-        .map_with(|(name, object), e| {
-            let (object, extra) = object.unzip();
-            let problems = extra_problem(
-                extra.unwrap_or_default(),
-                "an action takes at most one object",
-            );
-            Some(Item::Definition(
-                Definition::Action(Action {
-                    name,
-                    object,
-                    span: SimpleSpan::into_range(e.span()),
-                }),
-                problems,
-            ))
-        });
-
     // `|` separates values; `,` parses too, so its diagnostic can say so.
     let separator = just(Token::Bar)
         .to(None)
         .or(just(Token::Comma).map_with(|_, e| Some(SimpleSpan::into_range(e.span()))))
         .labelled("`|`");
-    // After `input`, `state` is labelled apart from the item keywords, so
-    // the diagnostic names it rather than "an item keyword". entail has no
-    // input states, so `input state` parses only for its diagnostic.
-    let input = at(Keyword::Input)
-        .then_ignore(just(keyword(Keyword::State)).labelled(INPUT_STATE))
-        .map(Some);
-    let state_group = input
-        .or(just(keyword(Keyword::State)).to(None))
-        .then(name.labelled(GROUP_NAME))
-        .then_ignore(just(keyword(Keyword::Of)))
-        .then(name.labelled(OWNER_NAME))
-        .then_ignore(just(Token::Equals))
-        .then(name.labelled(VALUE_NAME))
+    // `A | B | …`, with a diagnostic for each `,` written instead of `|`.
+    let values = name
+        .labelled(VALUE_NAME)
         .then(
             separator
                 .then(name.labelled(VALUE_NAME))
                 .repeated()
                 .collect::<Vec<_>>(),
         )
-        .map_with(|((((input, name), owner), first), rest), e| {
+        .map(|(first, rest)| {
             let mut values = Vec::from([first]);
             let mut problems = Vec::new();
-            if let Some(span) = input {
-                problems.push(problem(
-                    span,
-                    "entail has no input states".to_string(),
-                    "remove `input`; to record a change the system does not make, \
-                     add an event and a requirement that sets the state when it occurs"
-                        .to_string(),
-                ));
-            }
             for (comma, value) in rest {
                 if let Some(span) = comma {
-                    problems.push(Diagnostic {
-                        message: "state values are separated by `|`".to_string(),
-                        label: "write `|`".to_string(),
+                    problems.push(problem(
                         span,
-                        related: Vec::new(),
-                    });
+                        "values are separated by `|`".to_string(),
+                        "write `|`".to_string(),
+                    ));
                 }
                 values.push(value);
             }
-            Some(Item::Definition(
-                Definition::State(StateGroup {
-                    name,
-                    owner,
-                    values,
-                    span: SimpleSpan::into_range(e.span()),
-                }),
-                problems,
-            ))
+            (values, problems)
         });
+    let span_of = |token| just(token).map_with(|_, e| SimpleSpan::into_range(e.span()));
 
-    let term = |word, what, wrap: fn(Term) -> Definition| {
-        just(keyword(word))
-            .ignore_then(name.labelled(what))
-            .map_with(move |name, e| {
-                let span = SimpleSpan::into_range(e.span());
-                Some(Item::Definition(wrap(Term { name, span }), Vec::new()))
-            })
-    };
-    let event = term(Keyword::Event, EVENT_NAME, Definition::Event);
-    let feature = term(Keyword::Feature, FEATURE_NAME, Definition::Feature);
-
-    // `#[key = "text", …]`. A broken one skips to its `]`, a `}`, or the
-    // next item, so an unclosed `#[` cannot swallow what follows.
+    // `#[key = "text", …]`.
     let pair = name
         .labelled(ATTRIBUTE_KEY)
         .then_ignore(just(Token::Equals))
@@ -852,12 +792,229 @@ where
                 .collect::<Vec<_>>()
                 .delimited_by(just(Token::LBracket), just(Token::RBracket)),
         )
-        .map_with(|pairs, e| {
-            Some(Item::Attribute(Attribute {
-                pairs,
+        .map_with(|pairs, e| Attribute {
+            pairs,
+            span: SimpleSpan::into_range(e.span()),
+        });
+
+    // A property's name, then what follows it, which says what it is:
+    // `(Enum?)` for an action, `?: Type` or `: Type` for a state group, and
+    // `= A | B` for a state group with its own values.
+    let shaped = choice((
+        name.labelled(ENUM_NAME)
+            .or_not()
+            .then(extra_names(name, ENUM_NAME))
+            .delimited_by(just(Token::LParen), just(Token::RParen))
+            .map(|(argument, extra)| {
+                let problems = extra_problem(extra, "an action takes at most one argument");
+                (PropertyKind::Action(argument), problems)
+            }),
+        span_of(Token::Question)
+            .or_not()
+            .then_ignore(just(Token::Colon))
+            .then(name.labelled(TYPE_NAME))
+            .map(|(optional, enumeration)| {
+                let problems = optional
+                    .map(|span| {
+                        problem(
+                            span,
+                            "only a component can be optional".to_string(),
+                            "remove `?`, or write `has` for a component".to_string(),
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                (PropertyKind::Typed(enumeration), problems)
+            }),
+        just(Token::Equals)
+            .ignore_then(values.clone())
+            .map(|(values, problems)| (PropertyKind::Values(values), problems)),
+    ));
+    let event = just(keyword(Keyword::On))
+        .ignore_then(name.labelled(PROPERTY_NAME))
+        .then(
+            name.labelled(UNLISTED)
+                .or_not()
+                .delimited_by(just(Token::LParen), just(Token::RParen)),
+        )
+        .map(|(name, argument)| {
+            let problems = argument
+                .map(|argument| {
+                    problem(
+                        argument.span,
+                        "an event takes no argument".to_string(),
+                        "remove this".to_string(),
+                    )
+                })
+                .into_iter()
+                .collect();
+            (name, (PropertyKind::Event, problems))
+        });
+    let component = just(keyword(Keyword::Has))
+        .ignore_then(name.labelled(PROPERTY_NAME))
+        .then(just(Token::Question).or_not())
+        .then_ignore(just(Token::Colon))
+        .then(name.labelled(OBJECT_NAME))
+        .map(|((name, optional), object)| {
+            let optional = optional.is_some();
+            (
+                name,
+                (PropertyKind::Component { object, optional }, Vec::new()),
+            )
+        });
+    // `input` before a property parses only for its diagnostic.
+    let property = attribute
+        .repeated()
+        .collect::<Vec<_>>()
+        .then(span_of(keyword(Keyword::Input)).or_not())
+        .then(choice((
+            event,
+            component,
+            name.labelled(PROPERTY_NAME).then(shaped),
+        )))
+        .map_with(|((attributes, input), (name, (kind, mut problems))), e| {
+            if let Some(span) = input {
+                problems.push(problem(
+                    span,
+                    "entail has no input states".to_string(),
+                    "remove `input`; to record a change the system does not make, add an \
+                     `on` event and a requirement that sets the state when it occurs"
+                        .to_string(),
+                ));
+            }
+            let [description] = keys(attributes, DEFINITION_KEYS, &mut problems);
+            let property = Property {
+                name,
+                kind,
+                description,
                 span: SimpleSpan::into_range(e.span()),
-            }))
-        })
+            };
+            (Some(property), problems)
+        });
+    // Attributes with no property after them, at the block's end or before
+    // an item keyword, are reported where they stand.
+    let dangling = attribute
+        .repeated()
+        .at_least(1)
+        .collect::<Vec<_>>()
+        .then_ignore(
+            one_of(keyword_starts_or_rbrace())
+                .ignored()
+                .or(end())
+                .rewind(),
+        )
+        .map(|attributes| {
+            let problems = attributes
+                .into_iter()
+                .map(|attribute| {
+                    problem(
+                        attribute.span,
+                        "this attribute describes nothing".to_string(),
+                        "add a property after it, or remove it".to_string(),
+                    )
+                })
+                .collect();
+            (None, problems)
+        });
+    let property = choice((property, dangling));
+    // Where a broken property's recovery stops: the start of the next
+    // property, which a mark or a name and the token after it shows, the
+    // block's `}`, or an item keyword.
+    let property_start = choice((
+        one_of([
+            Token::Hash,
+            keyword(Keyword::On),
+            keyword(Keyword::Has),
+            keyword(Keyword::Input),
+            keyword(Keyword::Const),
+        ])
+        .ignored(),
+        name.then(one_of([Token::Colon, Token::Question, Token::LParen]))
+            .ignored(),
+        // Inside an attribute, `=` is followed by quoted text instead.
+        name.then(just(Token::Equals))
+            .then(select! { Token::Str(_) => () }.not())
+            .ignored(),
+    ))
+    .rewind();
+    let property = property.recover_with(via_parser(
+        none_of(keyword_starts_or_rbrace())
+            .then(
+                none_of(keyword_starts_or_rbrace())
+                    .and_is(property_start.not())
+                    .repeated(),
+            )
+            .to((None, Vec::new())),
+    ));
+    // A block of properties. Properties stop at `}` or an item keyword, so
+    // a block without its `}` keeps what it parsed and says so.
+    let block = span_of(Token::LBrace)
+        .then(
+            property
+                .repeated()
+                .collect::<Vec<(Option<Property>, Vec<Diagnostic>)>>(),
+        )
+        .then(just(Token::RBrace).or_not())
+        .map(|((open, mut parsed), close)| {
+            if close.is_none() {
+                let problems = Vec::from([problem(
+                    open,
+                    "this block is not closed".to_string(),
+                    "add `}` after its last property".to_string(),
+                )]);
+                parsed.push((None, problems));
+            }
+            parsed
+        });
+
+    let object = just(keyword(Keyword::Object))
+        .ignore_then(name.labelled(OBJECT_NAME))
+        .then(block.or_not())
+        .map_with(|(name, block), e| match block {
+            None => Some(Item::Named(name)),
+            Some(parsed) => {
+                let mut properties = Vec::new();
+                let mut problems = Vec::new();
+                for (property, found) in parsed {
+                    properties.extend(property);
+                    problems.extend(found);
+                }
+                Some(Item::Definition(
+                    Definition::Object(Object {
+                        name,
+                        properties,
+                        description: None,
+                        span: SimpleSpan::into_range(e.span()),
+                    }),
+                    problems,
+                ))
+            }
+        });
+
+    let enumeration = just(keyword(Keyword::Enum))
+        .ignore_then(name.labelled(ENUM_NAME))
+        .then_ignore(just(Token::Equals))
+        .then(values)
+        .map_with(|(name, (values, problems)), e| {
+            Some(Item::Definition(
+                Definition::Enum(Enum {
+                    name,
+                    values,
+                    description: None,
+                    span: SimpleSpan::into_range(e.span()),
+                }),
+                problems,
+            ))
+        });
+
+    let subject = just(keyword(Keyword::Subject))
+        .ignore_then(name.labelled(SUBJECT_NAME))
+        .map(|name| Some(Item::Subject(name)));
+
+    // An attribute above an item. A broken one skips to its `]`, a `}`, or
+    // the next item, so an unclosed `#[` cannot swallow what follows.
+    let attribute = attribute
+        .map(|attribute| Some(Item::Attribute(attribute)))
         .recover_with(via_parser(
             just(Token::Hash)
                 .then(none_of(attribute_stops()).repeated())
@@ -865,37 +1022,42 @@ where
                 .to(None),
         ));
 
-    choice((
-        import,
-        attribute,
-        requirement,
-        class,
-        action,
-        state_group,
-        event,
-        feature,
-    ))
-    // Anything else skips ahead to the next item.
-    .recover_with(via_parser(
-        any()
-            .then(none_of(item_starts()).repeated())
-            .map(|(first, ())| match first {
-                Token::Keyword(Keyword::Requirement) => Some(Item::Broken("requirement")),
-                Token::Keyword(Keyword::Invariant) => Some(Item::Broken("invariant")),
-                Token::Keyword(
-                    Keyword::Class
-                    | Keyword::Action
-                    | Keyword::State
-                    | Keyword::Event
-                    | Keyword::Feature
-                    | Keyword::Input,
-                ) => Some(Item::Broken("definition")),
-                _ => Some(Item::Junk),
-            }),
-    ))
-    .repeated()
-    .collect::<Vec<_>>()
-    .map(|items| items.into_iter().flatten().collect())
+    choice((import, attribute, requirement, object, enumeration, subject))
+        // Anything else skips ahead to the next item.
+        .recover_with(via_parser(
+            any()
+                .then(none_of(item_starts()).repeated())
+                .map(|(first, ())| match first {
+                    Token::Keyword(Keyword::Requirement) => Some(Item::Broken("requirement")),
+                    Token::Keyword(Keyword::Invariant) => Some(Item::Broken("invariant")),
+                    Token::Keyword(Keyword::Object | Keyword::Enum) => {
+                        Some(Item::Broken("definition"))
+                    }
+                    Token::Keyword(Keyword::Subject) => Some(Item::Broken("subject")),
+                    _ => Some(Item::Junk),
+                }),
+        ))
+        .repeated()
+        .collect::<Vec<_>>()
+        .map(|items| items.into_iter().flatten().collect())
+}
+
+/// `, Name` after the one name a slot allows, such as a second argument.
+/// It parses so that the item can name the mistake and still count.
+fn extra_names<'tok, 'src: 'tok, I, P>(
+    name: P,
+    what: &'static str,
+) -> impl Parser<'tok, I, Vec<Span>, extra::Err<Rich<'tok, Token<'src>>>> + Clone
+where
+    I: ValueInput<'tok, Token = Token<'src>, Span = SimpleSpan>,
+    P: Parser<'tok, I, Text, extra::Err<Rich<'tok, Token<'src>>>> + Clone,
+{
+    just(Token::Comma)
+        .labelled(UNLISTED)
+        .then(name.labelled(what))
+        .map_with(|_, e| SimpleSpan::into_range(e.span()))
+        .repeated()
+        .collect::<Vec<Span>>()
 }
 
 /// The diagnostic for names after the one a slot allows, given the spans of
@@ -927,14 +1089,6 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
             .expected()
             .any(|pattern| *pattern == RichPattern::Label(label.into()))
     };
-    if wants(INPUT_STATE) {
-        return Diagnostic {
-            message: "`input` marks only a state group".to_string(),
-            label: "remove `input`".to_string(),
-            span,
-            related: Vec::new(),
-        };
-    }
     let wants_name = NAMES.into_iter().any(wants);
     let message = match error.found() {
         // The strict rule: a note qualifies an action and cannot replace it.
@@ -1035,7 +1189,7 @@ mod tests {
         assert_eq!(note.text, "every second");
         assert_eq!(&src[note.span], "\"every second\"");
         assert_eq!(
-            (req.features, req.states, req.trigger),
+            (req.components, req.states, req.trigger),
             (Vec::new(), Vec::new(), None)
         );
         assert!(src[req.span.clone()].starts_with("requirement THERM-001 {"));
@@ -1063,8 +1217,8 @@ mod tests {
                    while the T is Heating and Door is Open \
                    when ReadingArrives the T shall log Reading }";
         let req = one(src);
-        let features: Vec<&str> = req.features.iter().map(|f| at(src, f)).collect();
-        assert_eq!(features, ["Display", "Remote"]);
+        let components: Vec<&str> = req.components.iter().map(|f| at(src, f)).collect();
+        assert_eq!(components, ["Display", "Remote"]);
         let states: Vec<(&str, &str)> = req
             .states
             .iter()
@@ -1074,14 +1228,14 @@ mod tests {
         let Some(Trigger::When(event)) = &req.trigger else {
             panic!("{:?}", req.trigger);
         };
-        assert_eq!(at(src, event), "ReadingArrives");
+        assert_eq!(at(src, &event.name), "ReadingArrives");
 
         let src = "requirement A { while Door is Open if SensorFault then the T shall shut-down }";
         let req = one(src);
         let Some(Trigger::If(event)) = &req.trigger else {
             panic!("{:?}", req.trigger);
         };
-        assert_eq!(at(src, event), "SensorFault");
+        assert_eq!(at(src, &event.name), "SensorFault");
         assert_eq!(req.states.len(), 1);
     }
 
@@ -1234,11 +1388,11 @@ mod tests {
         for (src, message) in [
             (
                 "#[note = \"x\"]\nimport a",
-                "this attribute describes only a requirement or invariant",
+                "this attribute describes only a definition, requirement, or invariant",
             ),
             (
-                "#[note = \"x\"]\nclass A",
-                "this attribute describes only a requirement or invariant",
+                "#[note = \"x\"]\nsubject A",
+                "this attribute describes only a definition, requirement, or invariant",
             ),
             (
                 "requirement A { the T shall x }\n#[note = \"x\"]",
@@ -1648,12 +1802,10 @@ mod tests {
         // stops at its keyword, which then parses.
         for item in [
             "import m",
-            "class X",
-            "action x",
-            "state S of X = A",
-            "event X",
-            "feature X",
-            "input state S of X = A",
+            "object X {}",
+            "object X",
+            "enum E = A",
+            "subject X",
         ] {
             let word = item.split(' ').next().unwrap();
             let src = format!(
@@ -1667,7 +1819,8 @@ mod tests {
             // the same token, but the author sees one diagnostic.
             assert_eq!(starts, [at], "{word}: {diagnostics:?}");
             assert_eq!(diagnostics[0].label, "expected action name", "{word}");
-            assert_eq!(spec.imports.len() + spec.definitions.len(), 1, "{word}");
+            let items = spec.imports.len() + spec.definitions.len() + spec.named.len();
+            assert_eq!(items + spec.subjects.len(), 1, "{word}");
         }
     }
 
@@ -1722,17 +1875,17 @@ mod tests {
             (
                 "requirement A { where or the T shall x }",
                 "or",
-                "expected feature name",
+                "expected object name",
             ),
             (
                 "requirement A { while is is X the T shall x }",
                 "is",
-                "expected `the` or class name",
+                "expected `the` or object name",
             ),
             (
                 "requirement A { while T is not the T shall x }",
                 "not",
-                "expected state name",
+                "expected value name",
             ),
             (
                 "requirement A { when if the T shall x }",
@@ -1747,7 +1900,7 @@ mod tests {
             (
                 "requirement A { the when shall x }",
                 "when",
-                "expected system name",
+                "expected subject name",
             ),
             (
                 "requirement A { the T shall or }",
@@ -1757,12 +1910,12 @@ mod tests {
             (
                 "requirement A { the T shall be or }",
                 "or",
-                "expected state name",
+                "expected value name",
             ),
             (
                 "requirement A { the T shall log the }",
                 "the",
-                "expected object name or `}`",
+                "expected argument or `}`",
             ),
             ("import of", "of", "expected module name"),
         ] {
@@ -1882,15 +2035,19 @@ mod tests {
 
     /// The plan's ontology example, which uses every definition kind.
     const ONTOLOGY: &str = r#"import devices
-class Thermostat : Device "Wall-mounted controller"
-class Reading
-state Mode of Thermostat = Idle | Heating
-state Power of Thermostat = On | Off
-event ReadingArrives
-feature Display
-action log(Reading)
-action shut-down
-requirement T-1 { the Thermostat shall log Reading }
+enum Message = Reading | Error
+#[description = "Wall-mounted controller"]
+object Thermostat {
+  health: Health
+  mode = Idle | Heating
+  #[description = "the power switch"]
+  heat()
+  log(Message)
+  on reading()
+  has display?: Display
+  has panel: Panel
+}
+object Display {}
 "#;
 
     fn names(spec: &Spec) -> Vec<(&'static str, &str)> {
@@ -1900,186 +2057,287 @@ requirement T-1 { the Thermostat shall log Reading }
             .collect()
     }
 
+    /// Each property of `object` as its name and what it is.
+    fn properties(object: &Object) -> Vec<(&str, String)> {
+        object
+            .properties
+            .iter()
+            .map(|p| {
+                let kind = match &p.kind {
+                    PropertyKind::Values(values) => {
+                        let values: Vec<&str> = values.iter().map(|v| v.text.as_str()).collect();
+                        format!("= {}", values.join(" | "))
+                    }
+                    PropertyKind::Typed(t) => format!(": {}", t.text),
+                    PropertyKind::Component { object, optional } => {
+                        format!("has{}: {}", if *optional { "?" } else { "" }, object.text)
+                    }
+                    PropertyKind::Action(argument) => {
+                        format!("({})", argument.as_ref().map_or("", |a| a.text.as_str()))
+                    }
+                    PropertyKind::Event => "on".to_string(),
+                };
+                (p.name.text.as_str(), kind)
+            })
+            .collect()
+    }
+
+    fn object(spec: &Spec, i: usize) -> &Object {
+        match &spec.definitions[i] {
+            Definition::Object(object) => object,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn parses_every_definition_kind() {
+    fn parses_objects_and_enums() {
         let src = ONTOLOGY;
         let (spec, diagnostics) = parse(src);
         assert_eq!(diagnostics, []);
         assert_eq!(
             names(&spec),
             [
-                ("class", "Thermostat"),
-                ("class", "Reading"),
-                ("state group", "Mode"),
-                ("state group", "Power"),
-                ("event", "ReadingArrives"),
-                ("feature", "Display"),
-                ("action", "log"),
-                ("action", "shut-down"),
+                ("enum", "Message"),
+                ("object", "Thermostat"),
+                ("object", "Display")
             ]
         );
         assert_eq!(modules(&spec), ["devices"]);
-        assert_eq!(ids(&spec), ["T-1"]);
-        let at = |span: &Span| &src[span.clone()];
-        let Definition::Class(thermostat) = &spec.definitions[0] else {
-            panic!("{:?}", spec.definitions[0]);
-        };
-        assert_eq!(at(&thermostat.name.span), "Thermostat");
-        let superclass = thermostat.superclass.as_ref().unwrap();
+        let thermostat = object(&spec, 1);
         assert_eq!(
-            (superclass.text.as_str(), at(&superclass.span)),
-            ("Device", "Device")
-        );
-        let doc = thermostat.doc.as_ref().unwrap();
-        assert_eq!(doc.text, "Wall-mounted controller");
-        assert_eq!(at(&doc.span), "\"Wall-mounted controller\"");
-        assert_eq!(
-            at(&thermostat.span),
-            "class Thermostat : Device \"Wall-mounted controller\""
-        );
-        let Definition::Class(reading) = &spec.definitions[1] else {
-            panic!("{:?}", spec.definitions[1]);
-        };
-        assert_eq!((&reading.superclass, &reading.doc), (&None, &None));
-        assert_eq!(at(&reading.span), "class Reading");
-        let Definition::State(mode) = &spec.definitions[2] else {
-            panic!("{:?}", spec.definitions[2]);
-        };
-        assert_eq!(
-            (mode.owner.text.as_str(), at(&mode.owner.span)),
-            ("Thermostat", "Thermostat")
-        );
-        let values: Vec<_> = mode
-            .values
-            .iter()
-            .map(|v| (v.text.as_str(), at(&v.span)))
-            .collect();
-        assert_eq!(values, [("Idle", "Idle"), ("Heating", "Heating")]);
-        assert_eq!(at(&mode.span), "state Mode of Thermostat = Idle | Heating");
-        let Definition::Event(event) = &spec.definitions[4] else {
-            panic!("{:?}", spec.definitions[4]);
-        };
-        assert_eq!(at(&event.span), "event ReadingArrives");
-        assert_eq!(at(&event.name.span), "ReadingArrives");
-        let Definition::Feature(feature) = &spec.definitions[5] else {
-            panic!("{:?}", spec.definitions[5]);
-        };
-        assert_eq!(at(&feature.span), "feature Display");
-        let Definition::Action(log) = &spec.definitions[6] else {
-            panic!("{:?}", spec.definitions[6]);
-        };
-        let object = log.object.as_ref().unwrap();
-        assert_eq!(
-            (object.text.as_str(), at(&object.span)),
-            ("Reading", "Reading")
-        );
-        assert_eq!(at(&log.span), "action log(Reading)");
-        let Definition::Action(shut_down) = &spec.definitions[7] else {
-            panic!("{:?}", spec.definitions[7]);
-        };
-        assert_eq!(
-            (at(&shut_down.span), &shut_down.object),
-            ("action shut-down", &None)
-        );
-    }
-
-    #[test]
-    fn a_class_has_at_most_one_superclass_and_an_action_one_object() {
-        // The definition is kept with its first name, so later checks
-        // still see it.
-        let class = "a class has at most one superclass";
-        let action = "an action takes at most one object";
-        for (src, kept, extra, message) in [
-            ("class A : B, C : D", "B", ", C : D", class),
-            ("class A : B: C \"n\"", "B", ": C", class),
-            ("action log(A, B)", "A", ", B", action),
-        ] {
-            let (spec, diagnostics) = parse(src);
-            let [definition] = spec.definitions.as_slice() else {
-                panic!("{src:?}: {:?}", spec.definitions);
-            };
-            let first = match definition {
-                Definition::Class(class) => class.superclass.as_ref(),
-                Definition::Action(action) => action.object.as_ref(),
-                other => panic!("{other:?}"),
-            };
-            assert_eq!(first.map(|t| t.text.as_str()), Some(kept), "{src:?}");
-            assert_eq!(flagged(src, &diagnostics), [extra], "{src:?}");
-            assert_eq!(diagnostics[0].message, message, "{src:?}");
-            assert_eq!(diagnostics[0].label, "remove this", "{src:?}");
-        }
-    }
-
-    #[test]
-    fn state_values_separated_by_commas_are_kept_and_flagged() {
-        let src = "state M of T = A, B | C, D";
-        let (spec, diagnostics) = parse(src);
-        let Some(Definition::State(group)) = spec.definitions.first() else {
-            panic!("{:?}", spec.definitions);
-        };
-        let values: Vec<_> = group.values.iter().map(|v| v.text.as_str()).collect();
-        assert_eq!(values, ["A", "B", "C", "D"]);
-        assert_eq!(flagged(src, &diagnostics), [",", ","]);
-        let commas: Vec<usize> = src.match_indices(',').map(|(i, _)| i).collect();
-        let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
-        assert_eq!(starts, commas);
-        assert_eq!(diagnostics[0].message, "state values are separated by `|`");
-        assert_eq!(diagnostics[0].label, "write `|`");
-    }
-
-    #[test]
-    fn an_input_state_is_an_error_that_keeps_its_group() {
-        let src = "state M of T = A\ninput state H of T = Ok | Bad\nstate N of T = B";
-        let (spec, diagnostics) = parse(src);
-        assert_eq!(flagged(src, &diagnostics), ["input"]);
-        assert_eq!(diagnostics[0].message, "entail has no input states");
-        assert_eq!(
-            diagnostics[0].label,
-            "remove `input`; to record a change the system does not make, add an event and a \
-             requirement that sets the state when it occurs"
-        );
-        let groups: Vec<_> = spec
-            .definitions
-            .iter()
-            .map(|d| match d {
-                Definition::State(g) => (g.name.text.as_str(), &src[g.span.clone()]),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            groups,
+            properties(thermostat),
             [
-                ("M", "state M of T = A"),
-                ("H", "input state H of T = Ok | Bad"),
-                ("N", "state N of T = B"),
+                ("health", ": Health".to_string()),
+                ("mode", "= Idle | Heating".to_string()),
+                ("heat", "()".to_string()),
+                ("log", "(Message)".to_string()),
+                ("reading", "on".to_string()),
+                ("display", "has?: Display".to_string()),
+                ("panel", "has: Panel".to_string()),
             ]
         );
-        // `input` marks only a state group. Recovery skips only the
-        // `input`, so the event after it is still defined.
-        // The `input` before a state group gets its own error.
-        let src = "input event E\nevent F\ninput\nstate S of T = A";
-        let (spec, diagnostics) = parse(src);
-        assert_eq!(flagged(src, &diagnostics), ["event", "input"]);
-        assert_eq!(diagnostics[0].message, "`input` marks only a state group");
-        assert_eq!(diagnostics[0].label, "remove `input`");
-        // At the end of the file too.
-        let (_, diagnostics) = parse("event F\ninput");
-        assert_eq!(diagnostics[0].message, "`input` marks only a state group");
+        let at = |span: &Span| &src[span.clone()];
         assert_eq!(
-            names(&spec),
-            [("event", "E"), ("event", "F"), ("state group", "S")]
+            thermostat.description.as_ref().unwrap().text,
+            "Wall-mounted controller"
         );
+        assert!(at(&thermostat.span).starts_with("object Thermostat {"));
+        assert!(at(&thermostat.span).ends_with('}'));
+        let heat = &thermostat.properties[2];
+        assert_eq!(heat.description.as_ref().unwrap().text, "the power switch");
+        assert_eq!(
+            at(&heat.span),
+            "#[description = \"the power switch\"]\n  heat()"
+        );
+        assert_eq!(at(&thermostat.properties[1].span), "mode = Idle | Heating");
+        let Definition::Enum(message) = &spec.definitions[0] else {
+            panic!();
+        };
+        let values: Vec<_> = message.values.iter().map(|v| at(&v.span)).collect();
+        assert_eq!(values, ["Reading", "Error"]);
+        assert_eq!(at(&message.span), "enum Message = Reading | Error");
+        assert_eq!(object(&spec, 2).properties, []);
+    }
+
+    #[test]
+    fn a_spec_file_names_its_subject_and_objects() {
+        let src = "import t\nsubject Display\nobject Thermostat\n\
+                   requirement A { when Thermostat.reading the Display shall show Reading }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(diagnostics, []);
+        let texts = |names: &[Text]| names.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&spec.subjects), ["Display"]);
+        assert_eq!(texts(&spec.named), ["Thermostat"]);
+        let event = spec.requirements[0]
+            .trigger
+            .as_ref()
+            .unwrap()
+            .event()
+            .clone();
+        assert_eq!(&src[event.owner.unwrap().span], "Thermostat");
+        assert_eq!(&src[event.name.span], "reading");
+        let event = one("requirement A { when reading the D shall x }")
+            .trigger
+            .unwrap();
+        assert_eq!(
+            (
+                event.event().owner.clone(),
+                event.event().name.text.as_str()
+            ),
+            (None, "reading")
+        );
+    }
+
+    #[test]
+    fn flags_shape_mistakes_and_keeps_the_property() {
+        for (src, at, message) in [
+            (
+                "object A { h?: Health }",
+                "?",
+                "only a component can be optional",
+            ),
+            (
+                "object A { on tick(Reading) }",
+                "Reading",
+                "an event takes no argument",
+            ),
+            (
+                "object A { log(M, N) }",
+                ", N",
+                "an action takes at most one argument",
+            ),
+            ("object A { m = X, Y }", ",", "values are separated by `|`"),
+            ("enum E = X, Y", ",", "values are separated by `|`"),
+            (
+                "object A { input m = X | Y }",
+                "input",
+                "entail has no input states",
+            ),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            assert_eq!(diagnostics[0].message, message, "{src}");
+            assert_eq!(spec.definitions.len(), 1, "{src}");
+        }
+        let (_, diagnostics) = parse("object A { input m = X }");
+        assert_eq!(
+            diagnostics[0].label,
+            "remove `input`; to record a change the system does not make, add an `on` event \
+             and a requirement that sets the state when it occurs"
+        );
+        let (_, diagnostics) = parse("object A { #[note = \"x\"] m = X }");
+        assert_eq!(diagnostics[0].label, "expected `description`");
+    }
+
+    #[test]
+    fn a_broken_property_costs_one_diagnostic() {
+        for (src, at) in [
+            ("object A { m = | X\n  n = Y\n  heat()\n}", "|"),
+            ("object A { mode Idle\n  n: Health\n}", "Idle"),
+            ("object A { has : B\n  on tick()\n}", ":"),
+            (
+                "object A { m = X 5 7\n  #[description = \"d\"] n = Y\n}",
+                "5",
+            ),
+            ("object A { log(\n  heat()\n}", "("),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            assert_eq!(flagged(src, &diagnostics), [at], "{src}");
+            let props = properties(object(&spec, 0));
+            assert!(!props.is_empty(), "{src}");
+        }
+        let src = "object A { m = | X\n  n = Y\n  heat()\n}";
+        let spec = parse(src).0;
+        let kept: Vec<&str> = properties(object(&spec, 0))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(kept, ["n", "heat"]);
+    }
+
+    #[test]
+    fn an_unclosed_block_does_not_swallow_the_next_item() {
+        let unclosed = ("this block is not closed", "{");
+        let dangling = ("this attribute describes nothing", "#[note = \"n\"]");
+        for (src, expected) in [
+            (
+                "object A { m = X\nrequirement R { the A shall x }",
+                alloc::vec![unclosed],
+            ),
+            // The block reads the attribute as one of its own, which then
+            // describes nothing, so it is reported where it stands.
+            (
+                "object A { m = X\n#[note = \"n\"] requirement R { the A shall x }",
+                alloc::vec![unclosed, dangling],
+            ),
+            (
+                "object A { m = X\nenum E = X\nrequirement R { the A shall x }",
+                alloc::vec![unclosed],
+            ),
+            ("object A { m = X", alloc::vec![unclosed]),
+        ] {
+            let (spec, diagnostics) = parse(src);
+            if src.contains("requirement") {
+                assert_eq!(ids(&spec), ["R"], "{src}");
+            }
+            let shown: Vec<(&str, &str)> = diagnostics
+                .iter()
+                .map(|d| (d.message.as_str(), &src[d.span.clone()]))
+                .collect();
+            assert_eq!(shown, expected, "{src}");
+            // The object keeps the properties it parsed.
+            assert_eq!(
+                properties(object(&spec, 0)),
+                [("m", "= X".to_string())],
+                "{src}"
+            );
+        }
+        let (_, diagnostics) = parse("object A {");
+        assert_eq!(diagnostics[0].label, "add `}` after its last property");
+    }
+
+    #[test]
+    fn an_attribute_with_nothing_after_it_in_a_block_is_reported_there() {
+        for src in [
+            "object C { has b?: B\n#[description = \"dangling\"] }",
+            "object C { has b?: B\n#[description = \"dangling\"]",
+        ] {
+            let (spec, diagnostics) = parse(src);
+            let shown: Vec<(&str, &str, &str)> = diagnostics
+                .iter()
+                .map(|d| (d.message.as_str(), &src[d.span.clone()], d.label.as_str()))
+                .collect();
+            let dangling = (
+                "this attribute describes nothing",
+                "#[description = \"dangling\"]",
+                "add a property after it, or remove it",
+            );
+            assert!(shown.contains(&dangling), "{src}: {shown:?}");
+            assert_eq!(object(&spec, 0).properties.len(), 1, "{src}");
+        }
+        // A broken attribute key is attribute content, not a property.
+        let src = "object C { #[descripton \"x\", note = \"y\"] m = A }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(object(&spec, 0).properties.len(), 1);
+    }
+
+    #[test]
+    fn a_broken_item_takes_its_attributes_and_counts_as_the_first_item() {
+        for (src, first) in [
+            ("#[description = \"d\"]\nobject ?\nimport m", "definition"),
+            ("#[description = \"d\"]\nenum E ?\nimport m", "definition"),
+            ("#[description = \"d\"]\nsubject ?\nimport m", "subject"),
+        ] {
+            let (_, diagnostics) = parse(src);
+            let messages: Vec<(&str, &str)> = diagnostics
+                .iter()
+                .map(|d| (d.message.as_str(), d.label.as_str()))
+                .collect();
+            let late = (
+                "imports must come first in a file",
+                &*format!("move this above the first {first}"),
+            );
+            assert!(messages.contains(&late), "{src}: {messages:?}");
+            assert!(
+                !messages
+                    .iter()
+                    .any(|(m, _)| m.starts_with("this attribute")),
+                "{src}: {messages:?}"
+            );
+        }
     }
 
     #[test]
     fn a_reserved_word_cannot_name_a_definition() {
         for (src, at, label) in [
-            ("event when", "when", "expected event name"),
-            ("feature is", "is", "expected feature name"),
-            ("state M of the = A", "the", "expected owner class name"),
+            ("object when {}", "when", "expected object name"),
+            ("enum is = A", "is", "expected enum name"),
+            ("enum E = the", "the", "expected value name"),
+            ("subject of", "of", "expected subject name"),
+            ("object A { has to: B }", "to", "expected property name"),
         ] {
-            let (spec, diagnostics) = parse(src);
-            assert_eq!(spec.definitions, [], "{src:?}");
+            let (_, diagnostics) = parse(src);
             assert_eq!(flagged(src, &diagnostics), [at], "{src:?}");
             let message = format!("expected a name, found the reserved word `{at}`");
             assert_eq!(diagnostics[0].message, message, "{src:?}");
@@ -2088,100 +2346,26 @@ requirement T-1 { the Thermostat shall log Reading }
     }
 
     #[test]
-    fn a_broken_optional_part_keeps_the_definition_before_it() {
-        // The name defines the term even when what follows it is wrong.
-        for (src, at, label) in [
-            ("class A : of", "of", "expected superclass name"),
-            ("action A(for)", "for", "expected object class name"),
-            ("action A(", "", "expected object class name"),
-            (
-                "state A of T = V | then",
-                "then",
-                "expected state value name",
-            ),
-        ] {
-            let (spec, diagnostics) = parse(src);
-            assert_eq!(spec.definitions.len(), 1, "{src:?}");
-            assert_eq!(spec.definitions[0].name().text, "A", "{src:?}");
-            assert_eq!(flagged(src, &diagnostics), [at], "{src:?}");
-            assert_eq!(diagnostics[0].label, label, "{src:?}");
-        }
-    }
-
-    #[test]
-    fn an_item_keyword_after_a_definition_keyword_means_a_missing_name() {
-        // The author left out the name, so the next item still parses.
-        let src = "event\nclass X";
-        let (spec, diagnostics) = parse(src);
-        assert_eq!(names(&spec), [("class", "X")]);
-        assert_eq!(flagged(src, &diagnostics), ["class"]);
-        assert_eq!(
-            diagnostics[0].message,
-            "expected a name, found the reserved word `class`"
-        );
-        assert_eq!(diagnostics[0].label, "expected event name");
-    }
-
-    #[test]
-    fn labels_list_what_could_come_next_without_every_item_keyword() {
-        let item = "an item keyword such as `requirement`";
-        for (src, at, label) in [
-            (
-                "class A B",
-                "B",
-                format!("expected `:` or quoted note or {item}"),
-            ),
-            (
-                "class A : B X",
-                "X",
-                format!("expected quoted note or {item}"),
-            ),
-            ("state M of T = A B", "B", format!("expected `|` or {item}")),
-            ("action log(A B)", "B", "expected `)`".to_string()),
-            ("state M T = A", "T", "expected `of`".to_string()),
-            ("state M of T A", "A", "expected `=`".to_string()),
-            (
-                "action log()",
-                ")",
-                "expected object class name".to_string(),
-            ),
-        ] {
-            let (_, diagnostics) = parse(src);
-            assert_eq!(flagged(src, &diagnostics), [at], "{src:?}");
-            assert_eq!(
-                diagnostics[0].message,
-                format!("unexpected `{at}`"),
-                "{src:?}"
-            );
-            assert_eq!(diagnostics[0].label, label, "{src:?}");
-        }
-    }
-
-    #[test]
     fn a_broken_definition_does_not_swallow_the_next_item() {
-        let src = "state M of T =\nclass X\naction a(\nevent E\nrequirement A-1 { the H shall y }";
+        let src = "enum E =\nobject X {}\nsubject\nobject Y\nrequirement A-1 { the H shall y }";
         let (spec, diagnostics) = parse(src);
-        assert_eq!(
-            names(&spec),
-            [("class", "X"), ("action", "a"), ("event", "E")]
-        );
+        assert_eq!(names(&spec), [("object", "X")]);
+        assert_eq!(spec.named.len(), 1);
         assert_eq!(ids(&spec), ["A-1"]);
-        assert_eq!(flagged(src, &diagnostics), ["class", "event"]);
+        assert_eq!(flagged(src, &diagnostics), ["object", "object"]);
     }
 
     #[test]
-    fn an_import_after_a_definition_is_flagged() {
+    fn an_import_after_another_item_is_flagged() {
         for (src, label) in [
             (
-                "class A\nrequirement R { the A shall x }\nimport b",
+                "object A {}\nrequirement R { the A shall x }\nimport b",
                 "move this above the first definition",
             ),
+            ("subject A\nimport b", "move this above the first subject"),
+            ("object A\nimport b", "move this above the first object"),
             (
-                "event when\nimport b",
-                "move this above the first definition",
-            ),
-            (
-                "requirement R { the A }\nclass A\nimport b",
+                "requirement R { the A }\nobject A {}\nimport b",
                 "move this above the first requirement",
             ),
         ] {

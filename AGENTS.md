@@ -40,7 +40,8 @@ xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
                 file, a counting allocator, committed seeds, a dictionary
-examples/       a small project: entail.toml, ontology/, specs/
+examples/       example projects, each with entail.toml, ontology/, specs/:
+                thermostat/ shows singletons and an optional component
 editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
                 VS Code extension that JetBrains IDEs load as a TextMate
                 bundle; keep its keywords in step with the lexer. The
@@ -125,8 +126,8 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
   an importer and goes out through a printer. **Requirements are strict:**
-  every clause names formal terms (system, action, object, states, events,
-  features), and free text lives only in attributes such as `#[note =
+  every clause names formal terms (subject, action, value, states, events,
+  optional components), and free text lives only in attributes such as `#[note =
   "…"]` above an item, so `shall "log every reading"` is an error that
   asks for an action, and a quoted note after the response is an error
   that offers the attribute. The
@@ -192,7 +193,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   finding names those whose frame blocks the step. `vacuity` asks
   whether a requirement can apply in a step from a state that meets the
   invariants, where every requirement holds; if not, it holds only
-  vacuously, or the product lacks its features. The CLI asks it in every
+  vacuously, or the product lacks its components. The CLI asks it in every
   product, except for requirements in a conflict and in a product whose
   invariants no state meets; a requirement whose own event conflicts in
   a product, and that the solver finds can never apply there, is
@@ -200,7 +201,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   solver cannot decide, no conflict was found but none was proven, which
   is a warning. The SMT encoding (`Encoding`) is tested against
   `evaluate`, never ported from another formula: its tests enumerate
-  every step over two groups, two events, an action, and a feature, and
+  every step over two groups, two events, an action, and a component, and
   compare each requirement of a pool, and `conflict`'s tests compare it
   with a brute-force search over the same steps. Equal nodes are built
   once, `and`, `or`, and `not` fold constants as they are built, and
@@ -211,42 +212,55 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Parser:** logos lexes, chumsky parses, ariadne renders. Every
   requirement and name carries a span: byte offsets into the UTF-8 source.
   A file is a flat list of items (`import`, `requirement`, `invariant`,
-  and the ontology definitions `class`, `action`, `state`, `event`,
-  `feature`), each starting with its own keyword, and attributes
-  (`#[key = "text", …]`), which the pass after parsing in `parse` attaches
-  to the requirement or invariant after them; it reports one before
+  the ontology definitions `object Name { … }` and `enum Name = A | B`,
+  and a spec's `subject Name` and `object Name` lines), each starting
+  with its own keyword, and attributes (`#[key = "text", …]`), which the
+  pass after parsing in `parse` attaches to the item after them; it reports one before
   anything else, an unknown key, and a key set twice. A malformed item
   yields a diagnostic and parsing continues with the next one. Recovery
   skips flat to the next `}`, item keyword, or `#`, and a broken
   attribute also stops at its `]`, never by balancing braces, so a broken
-  block cannot swallow later ones. Keep items flat and recovery iterative;
+  block cannot swallow later ones. An object's block is one item, and its
+  properties sit one level down and never open a block of their own: a
+  broken property skips to the next property start (`#`, `on`, `has`,
+  `input`, `const`, or a name followed by `:`, `?`, `(`, or `=`), the
+  block's `}`, or an item keyword. Keep items flat and recovery iterative;
   recursive recovery made memory grow with each `{`. No lossless tree
   (rowan) until an LSP or formatter is a goal.
-- **The ontology is a forest of single superclasses.** `class A : B` takes
-  one superclass and `action a(B)` one object; a second parses so the
-  diagnostic can say so. Classes, actions, events, and features share one
-  namespace. State group names are scoped by owner, like their values, so
-  `Door` and `Valve` may both have a `Mode`, matching the `Owner.Group`
-  IRIs; a state value must be unique among its owner's groups. A class
-  inherits its superclasses' groups, so a subclass may not reuse a group
-  name or value of a class above it. `while S is X` needs X to be a value
-  of a group of S or of a class above S; an action's object is given
-  exactly when the action takes one, and is that class or a subclass.
-  The system sets every state group. In the verifier each group holds
-  exactly one value at both ticks of a step: `groups` collects a
-  subject's groups and those above it, `Encoding::exclusive` asserts it,
-  and `evaluate` reports a step that breaks it as `NotOneValue` instead
-  of judging it, as it does for two events.
-  `libs/check/src/ontology.rs` finds cycles by walking up with one path and
-  a visit mark per class, then walks down once from each class with no
-  superclass, keeping the names of the classes above in scope and
-  numbering classes as it enters and leaves them, so "is a subclass of" is
-  two comparisons. A class in or below a cycle is never entered, and its
-  states and objects go unchecked, because the cycle is flagged. Every
-  table stays linear, because deep chains are the fuzzer's easiest way
-  past the 1024 bytes per input byte bound, and a diagnostic that can
-  repeat per reference names only text at that reference, never an owner
-  or class named elsewhere. Later walks must keep to the same rules.
+- **The ontology is objects, enums, and components.** An object lists
+  its properties in one block: `mode = Idle | Heating` and `health:
+  Health` are state groups, `heat()` and `log(Message)` are actions,
+  which take at most one value of an enum, `on reading()` is an event
+  the object receives, and `has display?: Display` is a component, which
+  `?` makes optional. Objects and enums share one namespace across the
+  project; property names are scoped by their object and values by
+  their enum or group, matching the `Owner.group` IRIs. A value is
+  unique among one object's state groups, so `while Thermostat is
+  Heating` finds its group. An object is a component of at most one
+  owner and never of itself, so components form a forest, and an object
+  is optional when it, or an owner above it, is an optional component.
+  A spec file names one `subject`, the only object its requirements make
+  do or be something, and `object` lines for the others they read;
+  naming an object brings its values, so values need no import. A short
+  trigger, `when reading`, is the subject's own event, and another
+  object's is written `when Thermostat.reading`; the verifier keys each
+  event as `Owner.name`. A requirement applies only in products with
+  every optional object it names, and must say `where` for each one,
+  except the file's subject, which counts as one. The system sets every
+  state group. In the verifier each group holds exactly one value at
+  both ticks of a step: `groups` collects a subject's groups,
+  `Encoding::exclusive` asserts it, and `evaluate` reports a step that
+  breaks it as `NotOneValue` instead of judging it, as it does for two
+  events. `libs/check/src/ontology.rs` finds cycles of components by
+  walking up with one path and a visit mark per object, then walks down
+  once from each object nothing has, numbering objects as it enters and
+  leaves them, so "sits below" is two comparisons. An object in or below
+  a cycle is never entered and counts as not optional, because the
+  cycle is flagged. Every table stays linear, because deep chains are
+  the fuzzer's easiest way past the 1024 bytes per input byte bound, and
+  a diagnostic that can repeat per reference names only text at that
+  reference, never an object or group named elsewhere. Later walks must
+  keep to the same rules.
 - **Keywords are reserved before they are used.** `libs/dsl/src/lexer.rs`
   lexes every keyword the planned grammar needs, including `initially`,
   `be`, and `not` and `or`, and the object model's words (`object`,
@@ -263,15 +277,18 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   their path under an ontology root (`ontology/hvac/sensors.onto.entail` is
   `hvac.sensors`); `.spec.entail` files hold requirements and are never
   imported. Any other name is an error asking for one of the two, as is a
-  requirement or invariant in an ontology file, a definition in a spec file, or an ontology
+  requirement, invariant, `subject` line, or block-less `object` line in
+  an ontology file, a definition in a spec file, or an ontology
   file no import could name (outside the ontology roots, or with a `.` in a
   folder or file name). `entail.toml` has `[project] base_iri` (absolute,
   ending in `#` or `/`, only IRI characters), `[paths] specs` and
   `ontology`, defaulting to `["specs"]` and `["ontology"]`, and an optional
-  `[products]` table naming each product that ships with its features,
-  such as `with-display = ["Display"]`; ontology roots may not overlap, so
-  each file has one module name. Every feature a product lists must be a
-  feature the ontology defines, whatever the imports. Only a run over the
+  `[products]` table naming each product that ships with its optional
+  components, such as `with-display = ["Display"]`; ontology roots may not
+  overlap, so each file has one module name. Every name a product lists
+  must be an optional component the ontology defines, whatever the
+  imports, and a product that lists one below another optional component
+  must list that one too. Only a run over the
   whole project checks that, since named files load only what they import,
   and the run then reports `entail.toml` as a file of its own. With no files, `entail
   check` finds `entail.toml` in the current directory or a parent and checks
@@ -287,7 +304,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   sources it is given, flags missing modules at the `import`, flags each
   import cycle once at its first file's `import` with labels leading back, and
   checks requirement IDs and the ontology across all of them, so a name is
-  defined once per project and a superclass may come from another module.
+  defined once per project and a component may come from another module.
   **Imports are not transitive for names:** a file, spec or ontology, may
   name only terms defined in it or in a module it imports directly. A term
   from elsewhere is flagged with the module that defines it ("`Device` is
@@ -384,10 +401,10 @@ cargo xtask mutants --in-diff origin/main  # only changed code; what pre-push ru
 cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask arch                        # hexagonal layers: crate graph + compiled core source
 cargo xtask coverage                    # per-file table, lcov + HTML in target/llvm-cov/
-(cd examples && cargo run -p entail -- check)   # the whole example project
-(cd examples && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
-(cd examples && cargo run --release -p entail -- verify)  # needs z3 on PATH
-(cd examples && cargo run --release -p entail -- verify --format json --timeout 30)
+(cd examples/thermostat && cargo run -p entail -- check)   # the whole example project
+(cd examples/thermostat && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
+(cd examples/thermostat && cargo run --release -p entail -- verify)  # needs z3 on PATH
+(cd examples/thermostat && cargo run --release -p entail -- verify --format json --timeout 30)
 (cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
@@ -415,7 +432,8 @@ and column fields. When an `entail.toml` has a problem, it is the entry for ever
 in its project.
 
 `entail verify --format json` prints `{"products", "files"}`: each
-product's `name` (null for the one with every feature), sorted `features`,
+product's `name` (null for the one with every optional component),
+sorted `components`,
 `conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
 none proven, or `"empty"` when it has no requirement to check), and
 each file with findings as `{"path",

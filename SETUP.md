@@ -112,7 +112,7 @@ Then, from the repository root:
 ```sh
 git config core.hooksPath .githooks   # run the checks before every push
 cargo test --workspace
-(cd examples && cargo run --release -p entail -- verify)
+(cd examples/thermostat && cargo run --release -p entail -- verify)
 ```
 
 Every test should pass, and `verify` on the example prints "no conflict, for runs of any length" for both products, `basic` and `with-display`, and exits 0.

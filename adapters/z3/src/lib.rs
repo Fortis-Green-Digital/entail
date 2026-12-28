@@ -221,11 +221,11 @@ mod tests {
     #[test]
     fn splits_smt_lib_into_tokens() {
         assert_eq!(
-            tokens(" ((|feature D| true)\n (|T.x(R)@1| false)) a\tb"),
+            tokens(" ((|component D| true)\n (|T.x(R)@1| false)) a\tb"),
             [
                 "(",
                 "(",
-                "|feature D|",
+                "|component D|",
                 "true",
                 ")",
                 "(",
@@ -312,7 +312,7 @@ mod tests {
     /// When `E`, `T` shall do `x`, in products with `Display`.
     fn formal() -> Formal {
         Formal {
-            features: Vec::from(["Display".to_string()]),
+            components: Vec::from(["Display".to_string()]),
             scope: Vec::new(),
             trigger: Some("E".to_string()),
             negated: false,
@@ -326,7 +326,7 @@ mod tests {
         let groups = [mode()];
         let none = BTreeSet::new();
         let mut on = formal();
-        on.features.clear();
+        on.components.clear();
         on.response = state("On");
         let mut off = on.clone();
         off.response = state("Off");
@@ -361,7 +361,7 @@ mod tests {
         let groups = [mode()];
         let none = BTreeSet::new();
         let always = |value: &str| Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: None,
             negated: false,
@@ -389,14 +389,14 @@ mod tests {
         let mut on_x = formal();
         on_x.scope.push(state("On"));
         let off = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: None,
             negated: false,
             response: state("Off"),
         };
         let groups = [mode()];
-        // `formal` needs the feature `Display`, so it never applies in a
+        // `formal` needs the component `Display`, so it never applies in a
         // product without it.
         let display = BTreeSet::from(["Display".to_string()]);
         let none = BTreeSet::new();

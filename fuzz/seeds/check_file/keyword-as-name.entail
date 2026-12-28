@@ -1,6 +1,6 @@
 requirement when { the T shall x }
-requirement A-1 { where state the T shall x }
+requirement A-1 { where object the T shall x }
 requirement A-2 { while is is X the T shall x }
 requirement A-3 { the T shall log the }
-requirement A-4 { the event shall x }
+requirement A-4 { the enum shall x }
 requirement A-5 { the T shall or "x" }

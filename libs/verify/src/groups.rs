@@ -4,7 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use entail_dsl::{Definition, StateGroup};
+use entail_dsl::{Definition, Enum, Object, PropertyKind};
 
 use crate::formal::{Fact, Formal};
 
@@ -12,44 +12,30 @@ use crate::formal::{Fact, Formal};
 /// of its values holds for the subject. The system sets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    /// The class whose state it is, as [`Fact::State`] names it.
+    /// The object whose state it is, as [`Fact::State`] names it.
     pub subject: String,
-    /// The group's name.
+    /// The group's name: the property that holds it.
     pub name: String,
     /// Its values, in source order.
     pub values: Vec<String>,
 }
 
-/// The groups of each subject that a state of `formals` names: those of
-/// the groups `definitions` give the subject's class and every class above
-/// it, the subject's own first, that hold a value `formals` names for that
-/// subject. Subjects come sorted by name, and each group's values are in
-/// source order, each once.
+/// The groups of each subject that a state of `formals` names: the state
+/// groups of the subject's object, in source order, that hold a value
+/// `formals` names for that subject. Subjects come sorted by name, and
+/// each group's values are in source order, each once.
 ///
 /// A group with no named value constrains only facts no requirement reads,
-/// so it is left out, which keeps the result linear in the states named
-/// rather than in subjects times the depth of the class chain.
+/// so it is left out.
 ///
 /// It expects definitions `entail check` passes. A name defined twice
-/// counts as its first definition, and the walk up from a subject stops at
-/// a class it has seen, so a subclass cycle can neither loop nor repeat a
-/// group.
+/// counts as its first definition, and so does a property.
 pub fn groups<'a>(
     definitions: impl IntoIterator<Item = &'a Definition>,
     formals: &[Formal],
 ) -> Vec<Group> {
-    let mut superclass: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    let mut owned: BTreeMap<&str, Vec<&StateGroup>> = BTreeMap::new();
-    for definition in definitions {
-        match definition {
-            Definition::Class(class) => {
-                let above = class.superclass.as_ref().map(|s| s.text.as_str());
-                superclass.entry(&class.name.text).or_insert(above);
-            }
-            Definition::State(group) => owned.entry(&group.owner.text).or_default().push(group),
-            _ => {}
-        }
-    }
+    let (objects, enums) = index(definitions);
+    let objects: BTreeMap<&str, &Object> = objects.into_iter().collect();
     let facts = formals
         .iter()
         .flat_map(|f| f.scope.iter().chain([&f.response]));
@@ -62,41 +48,180 @@ pub fn groups<'a>(
     }
     let mut found = Vec::new();
     for (subject, values) in named {
-        let mut class = Some(subject);
-        let mut seen = BTreeSet::new();
-        // The bound is only a backstop: `seen` ends a cycle first.
-        for _ in 0..=superclass.len() {
-            let Some(name) = class.filter(|&name| seen.insert(name)) else {
-                break;
-            };
-            for group in owned.get(name).into_iter().flatten() {
-                let texts = group.values.iter().map(|v| v.text.as_str());
-                if !texts.clone().any(|v| values.contains(v)) {
-                    continue;
-                }
-                let mut kept: Vec<String> = Vec::new();
-                for text in texts {
-                    if !kept.iter().any(|k| k == text) {
-                        kept.push(String::from(text));
-                    }
-                }
-                found.push(Group {
-                    subject: String::from(subject),
-                    name: group.name.text.clone(),
-                    values: kept,
-                });
+        let Some(object) = objects.get(subject) else {
+            continue;
+        };
+        let mut properties = BTreeSet::new();
+        for property in &object.properties {
+            if !properties.insert(property.name.text.as_str()) {
+                continue;
             }
-            class = superclass.get(name).copied().flatten();
+            let texts: Vec<&str> = match &property.kind {
+                PropertyKind::Values(values) => values.iter().map(|v| v.text.as_str()).collect(),
+                PropertyKind::Typed(e) => match enums.get(e.text.as_str()) {
+                    Some(e) => e.values.iter().map(|v| v.text.as_str()).collect(),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if !texts.iter().any(|v| values.contains(v)) {
+                continue;
+            }
+            let mut kept: Vec<String> = Vec::new();
+            for text in texts {
+                if !kept.iter().any(|k| k == text) {
+                    kept.push(String::from(text));
+                }
+            }
+            found.push(Group {
+                subject: String::from(subject),
+                name: property.name.text.clone(),
+                values: kept,
+            });
         }
     }
     found
+}
+
+/// The project's optional components, which decide the products a
+/// requirement can be in. An object is optional when it is an optional
+/// component or sits below one.
+///
+/// It holds two maps, linear in the objects, rather than every object's
+/// whole chain, which would grow with the square of a chain's depth.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Optional {
+    /// The lowest optional component at or above each optional object.
+    lowest: BTreeMap<String, String>,
+    /// The lowest optional component above each optional component, if
+    /// there is one.
+    above: BTreeMap<String, String>,
+}
+
+impl Optional {
+    /// Every optional component, sorted.
+    pub fn components(&self) -> BTreeSet<String> {
+        self.lowest
+            .iter()
+            .filter(|(object, lowest)| object == lowest)
+            .map(|(object, _)| object.clone())
+            .collect()
+    }
+
+    /// The optional components at or above `object`, from the lowest up:
+    /// it is present in a product exactly when they all are. None when it
+    /// is in every product. The walk stops at a component it has seen, so
+    /// a cycle `entail check` flags cannot loop.
+    pub fn needs(&self, object: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut at = self.lowest.get(object);
+        while let Some(component) = at.filter(|&c| seen.insert(c)) {
+            found.push(component.clone());
+            at = self.above.get(component);
+        }
+        found
+    }
+}
+
+/// The optional components `definitions` give, as [`Optional`].
+///
+/// It expects definitions `entail check` passes. An object's first owner
+/// counts, and an object in or below a cycle of components counts as not
+/// optional, as `entail check` has it, since the cycle is flagged.
+pub fn optional<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Optional {
+    let (objects, _) = index(definitions);
+    let mut owner: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for (name, object) in &objects {
+        for property in &object.properties {
+            if let PropertyKind::Component {
+                object: component,
+                optional,
+            } = &property.kind
+            {
+                owner
+                    .entry(component.text.as_str())
+                    .or_insert((name, *optional));
+            }
+        }
+    }
+    // Each object's lowest optional component at or above it, worked out
+    // once: a walk up stops at an object already settled, so every object
+    // is walked once. `None` inside means it is in every product, or is in
+    // or below a cycle.
+    let mut lowest: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut cyclic: BTreeSet<&str> = BTreeSet::new();
+    for &(name, _) in &objects {
+        let mut path = Vec::new();
+        let mut on_path = BTreeSet::new();
+        let mut at = Some(name);
+        let (mut below, in_cycle) = loop {
+            let Some(object) = at else {
+                break (None, false);
+            };
+            if let Some(&known) = lowest.get(object) {
+                break (known, cyclic.contains(object));
+            }
+            if !on_path.insert(object) {
+                break (None, true);
+            }
+            path.push(object);
+            at = owner.get(object).map(|&(next, _)| next);
+        };
+        // Settle the walk from the top down.
+        for &object in path.iter().rev() {
+            if in_cycle {
+                cyclic.insert(object);
+            } else if let Some(&(_, true)) = owner.get(object) {
+                below = Some(object);
+            }
+            lowest.insert(object, below);
+        }
+    }
+    let mut found = Optional::default();
+    for (&object, &component) in &lowest {
+        let Some(component) = component else {
+            continue;
+        };
+        found
+            .lowest
+            .insert(String::from(object), String::from(component));
+        if object == component
+            && let Some(&(next, _)) = owner.get(object)
+            && let Some(Some(up)) = lowest.get(next)
+        {
+            found.above.insert(String::from(object), String::from(*up));
+        }
+    }
+    found
+}
+
+/// The first object of each name, in source order, and the first enum.
+fn index<'a>(
+    definitions: impl IntoIterator<Item = &'a Definition>,
+) -> (Vec<(&'a str, &'a Object)>, BTreeMap<&'a str, &'a Enum>) {
+    let mut defined = BTreeSet::new();
+    let mut objects = Vec::new();
+    let mut enums = BTreeMap::new();
+    for definition in definitions {
+        let name = definition.name().text.as_str();
+        if !defined.insert(name) {
+            continue;
+        }
+        match definition {
+            Definition::Object(object) => objects.push((name, object)),
+            Definition::Enum(e) => {
+                enums.insert(name, e);
+            }
+        }
+    }
+    (objects, enums)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::string::ToString;
-    use alloc::vec;
 
     fn state(subject: &str, value: &str) -> Fact {
         Fact::State {
@@ -108,7 +233,7 @@ mod tests {
     /// A requirement on `response`, in a scope of `scope`.
     fn formal(scope: &[Fact], response: Fact) -> Formal {
         Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: scope.to_vec(),
             trigger: None,
             negated: false,
@@ -126,66 +251,140 @@ mod tests {
             .collect()
     }
 
-    const ONTOLOGY: &str = "class Device\nclass Probe : Device\nclass Fan\nclass Pump : Fan\n\
-                            state Health of Device = Ok | Bad\n\
-                            state Mode of Probe = On | Off\n\
-                            state Speed of Fan = Slow | Fast\n\
-                            state Load of Pump = Low | High\n\
-                            state Power of Probe = Mains | Battery";
+    const ONTOLOGY: &str = "enum Health = Ok | Bad\nenum Load = Low | High\n\
+                            object Probe { mode = On | Off\nhealth: Health\nx()\n\
+                            power = Mains | Battery }\n\
+                            object Pump { load: Load\nspeed = Slow | Fast\non e() }";
 
     #[test]
-    fn gives_each_named_subject_its_groups_and_those_above() {
+    fn gives_each_named_subject_the_groups_with_a_named_value() {
         let action = Fact::Action {
-            system: "Fan".to_string(),
+            system: "Pump".to_string(),
             action: "x".to_string(),
             object: None,
         };
         // A scope and a response both name subjects; an action does not.
         let formals = [
             formal(&[state("Probe", "On")], action),
-            formal(&[], state("Device", "Ok")),
+            formal(&[], state("Probe", "Bad")),
         ];
-        // Only groups with a value named for the subject: `Probe` names
-        // no `Power` or `Health` value.
+        // Only groups with a value named for the subject, in source
+        // order: `Probe` names no `power` value.
         assert_eq!(
             shown(ONTOLOGY, &formals),
-            ["Device.Health=Ok|Bad", "Probe.Mode=On|Off"]
+            ["Probe.mode=On|Off", "Probe.health=Ok|Bad"]
         );
-        // A class below the subject lends it nothing.
-        let formals = [formal(&[], state("Fan", "Slow"))];
-        assert_eq!(shown(ONTOLOGY, &formals), ["Fan.Speed=Slow|Fast"]);
-        let formals = [formal(&[], state("Pump", "Low"))];
-        assert_eq!(shown(ONTOLOGY, &formals), ["Pump.Load=Low|High"]);
-        // An inherited group counts once one of its values is named.
-        let formals = [
-            formal(&[state("Pump", "Fast")], state("Pump", "Low")),
-            formal(&[state("Probe", "Bad")], state("Probe", "Off")),
-        ];
+        // A group typed by an enum and one with its own values.
+        let formals = [formal(&[state("Pump", "Fast")], state("Pump", "Low"))];
         assert_eq!(
             shown(ONTOLOGY, &formals),
-            [
-                "Probe.Mode=On|Off",
-                "Probe.Health=Ok|Bad",
-                "Pump.Load=Low|High",
-                "Pump.Speed=Slow|Fast",
-            ]
+            ["Pump.load=Low|High", "Pump.speed=Slow|Fast"]
         );
+        // A value of another object's group gives this one nothing.
+        let formals = [formal(&[], state("Pump", "On"))];
+        assert_eq!(shown(ONTOLOGY, &formals), Vec::<String>::new());
         assert_eq!(shown(ONTOLOGY, &[]), Vec::<String>::new());
     }
 
     #[test]
-    fn takes_first_definitions_and_stops_on_a_cycle() {
+    fn takes_first_definitions_and_skips_what_check_flags() {
         let formals = [formal(&[state("A", "Z")], state("A", "X"))];
-        let src = "class A : B\nclass B : A\nclass A\nstate M of A = X | Y\nstate N of B = Z";
-        assert_eq!(shown(src, &formals), ["A.M=X|Y", "A.N=Z"]);
-        let src = "class A : A\nstate M of A = X";
-        assert_eq!(shown(src, &formals), ["A.M=X"]);
+        // The first object `A` counts, and so does its first `m`.
+        let src = "object A { m = X | Y\nm = Z }\nobject A { n = Z }\nenum A = Z";
+        assert_eq!(shown(src, &formals), ["A.m=X|Y"]);
+        // An enum first defines `A`, so the object has no groups.
+        let src = "enum A = X\nobject A { m = X }";
+        assert_eq!(shown(src, &formals), Vec::<String>::new());
+        // A type that names no enum gives no group.
+        let src = "object A { m: B\nn: A\no = Z }";
+        assert_eq!(shown(src, &formals), ["A.o=Z"]);
         // A value repeated in its group, which `entail check` flags, is
         // kept once, so the group can still hold.
-        let src = "state M of A = X | Y | X";
-        assert_eq!(shown(src, &formals), ["A.M=X|Y"]);
-        // A subject that is no class still has the groups it owns.
-        let src = "state M of A = X";
-        assert_eq!(shown(src, &formals), vec!["A.M=X"]);
+        let src = "object A { m = X | Y | X }";
+        assert_eq!(shown(src, &formals), ["A.m=X|Y"]);
+        let src = "enum E = Z | X | Z\nobject A { m: E }";
+        assert_eq!(shown(src, &formals), ["A.m=Z|X"]);
+    }
+
+    /// Each object of `src` that is optional, as `object=components`,
+    /// from the lowest component up, then every optional component.
+    fn optional_of(src: &str) -> (Vec<String>, Vec<String>) {
+        let (spec, diagnostics) = entail_dsl::parse(src);
+        assert_eq!(diagnostics, [], "{src}");
+        let found = optional(&spec.definitions);
+        let mut names: Vec<&str> = spec
+            .definitions
+            .iter()
+            .map(|d| d.name().text.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let needs = names
+            .into_iter()
+            .map(|o| (o, found.needs(o)))
+            .filter(|(_, needs)| !needs.is_empty())
+            .map(|(o, needs)| alloc::format!("{o}={}", needs.join(",")))
+            .collect();
+        (needs, found.components().into_iter().collect())
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lists_the_optional_components_at_or_above_each_object() {
+        let src = "object T { has d?: D\nhas p: P }\nobject D { has l: L }\n\
+                   object L { has b?: B }\nobject B { has c: C }\nobject C {}\nobject P {}";
+        // `P` is in every product, and so is `T`, which nothing has.
+        assert_eq!(
+            optional_of(src),
+            (
+                strings(&["B=B,D", "C=B,D", "D=D", "L=D"]),
+                strings(&["B", "D"])
+            )
+        );
+        // The first owner counts.
+        let src = "object T { has d: D }\nobject U { has d?: D }\nobject D {}";
+        assert_eq!(optional_of(src), (Vec::new(), Vec::new()));
+        let src = "object U { has d?: D }\nobject T { has d: D }\nobject D {}";
+        assert_eq!(optional_of(src), (strings(&["D=D"]), strings(&["D"])));
+        // An object in or below a cycle, which `entail check` flags, is
+        // not optional, whichever object the walks start from.
+        for src in [
+            "object A { has b?: B }\nobject B { has a: A\nhas c?: C }\nobject C {}",
+            "object C {}\nobject B { has a: A\nhas c?: C }\nobject A { has b?: B }",
+        ] {
+            assert_eq!(optional_of(src), (Vec::new(), Vec::new()), "{src}");
+        }
+        let src = "object A { has a?: A }";
+        assert_eq!(optional_of(src), (Vec::new(), Vec::new()));
+        // Only an object's own first definition has components.
+        let src = "object A { has b?: B }\nobject A { has c?: C }\nobject B {}\nobject C {}";
+        assert_eq!(optional_of(src), (strings(&["B=B"]), strings(&["B"])));
+        // An object that is not optional, or not defined, needs nothing.
+        assert_eq!(optional(&[]).needs("X"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_deep_chain_is_settled_once() {
+        // Every link optional, read from the top and from the bottom.
+        let n = 5_000;
+        let mut src = String::new();
+        for i in 0..n {
+            src.push_str(&alloc::format!("object O{i} {{ has c?: O{} }}\n", i + 1));
+        }
+        src.push_str(&alloc::format!("object O{n} {{}}\n"));
+        let (spec, _) = entail_dsl::parse(&src);
+        let found = optional(&spec.definitions);
+        assert_eq!(found.components().len(), n);
+        let needs = found.needs(&alloc::format!("O{n}"));
+        assert_eq!(needs.len(), n);
+        assert_eq!(
+            (needs[0].as_str(), needs[n - 1].as_str()),
+            (&*alloc::format!("O{n}"), "O1")
+        );
+        let reversed: Vec<Definition> = spec.definitions.into_iter().rev().collect();
+        assert_eq!(optional(&reversed), found);
     }
 }

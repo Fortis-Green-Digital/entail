@@ -1,23 +1,30 @@
 //! Checks the names a project defines and the names its files use.
 //!
-//! Definitions: duplicate names, duplicate state values, subclass cycles,
-//! and a subclass that reuses a state group name or value of a class above
-//! it. Names are unique across the project, so a definition in one module
-//! clashes with one in another. State group names are scoped by owner
-//! instead, like their values, so `Door` and `Valve` may both have a `Mode`.
+//! Definitions: objects and enums share one namespace across the project,
+//! so a name defined twice clashes even in two modules. Property names are
+//! scoped by their object and values by their enum or state group. Within
+//! one object a value names one state group, so `while Door is Open` finds
+//! it: a value two of an object's groups share is flagged. A state group's
+//! type must be an enum, a component's an object, and an action's argument
+//! an enum. An object is a component of at most one owner, and no object
+//! is a component of itself, so the components form a forest whose roots
+//! are the objects nothing has.
 //!
 //! References, in definitions and requirements: each name must be defined,
 //! be the kind of term its place needs, and be defined in the file itself
-//! or in a module it imports directly. A `while` value must be a state of
-//! its subject or of a class above it, as must a `shall be` value of its
-//! system, and an action's object must be given exactly when the action
-//! takes one, and be that class or a subclass.
+//! or in a module it imports directly. A spec file names one `subject`,
+//! the only object its requirements make do or be something, and `object`
+//! lines for the others it reads. A `while` value must be a state of its
+//! object, a trigger an event of the subject or of the object it names,
+//! and a response an action or a state of the subject. A requirement that
+//! names an optional object, one that is or sits below an optional
+//! component, needs `where` for it, unless it is the file's subject.
 //!
 //! Every walk is iterative and every table is linear in the number of
-//! definitions and references, because a long subclass chain is the easiest
-//! way for an input to blow the stack or the fuzz target's memory bound. A
-//! diagnostic that can repeat once per reference names only text at its own
-//! reference, never a class's or owner's name from elsewhere.
+//! definitions and references, because a long chain of components is the
+//! easiest way for an input to blow the stack or the fuzz target's memory
+//! bound. A diagnostic that can repeat once per reference names only text
+//! at its own reference, never an object's or group's name from elsewhere.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -26,8 +33,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Action, Class, Definition, Diagnostic, Related, Requirement, Response, StateGroup, Text,
-    Trigger,
+    Definition, Diagnostic, Enum, Object, Property, PropertyKind, Related, Requirement, Response,
+    Text,
 };
 
 use crate::Link;
@@ -40,6 +47,11 @@ pub(crate) struct File<'a> {
     pub definitions: &'a [Definition],
     /// Its requirements, or none if its role forbids them.
     pub requirements: &'a [Requirement],
+    /// Its `subject` lines, or none if its role forbids them.
+    pub subjects: &'a [Text],
+    /// The objects its `object Name` lines name, or none if its role
+    /// forbids them.
+    pub named: &'a [Text],
     /// The sources it imports, sorted.
     pub imports: Vec<usize>,
     /// Whether names this file uses may be defined where these checks
@@ -57,6 +69,9 @@ type Found = (usize, Diagnostic);
 /// A link and the index of the source its reference is in.
 type Linked = (usize, Link);
 
+/// Marks an object [`Ontology::walk`] has not entered.
+const UNSEEN: usize = usize::MAX;
+
 /// Checks the definitions and requirements of `files`, in order. Returns
 /// each diagnostic, and a link from each name that names a definition, with
 /// the index of the source it belongs in.
@@ -65,117 +80,92 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
     // The first definition of each name. Later ones are duplicates, and the
     // checks below skip them so one mistake gives one diagnostic.
     let mut defined: BTreeMap<&str, Placed> = BTreeMap::new();
-    // State groups, by owner and name, apart from every other name.
-    let mut groups: BTreeMap<(&str, &str), Placed> = BTreeMap::new();
-    // The first group of each name, only so a reference to it as another
-    // kind of term can say what it is.
-    let mut group_names: BTreeMap<&str, Placed> = BTreeMap::new();
-    let mut firsts = Vec::new();
-    // Groups that repeat an owner's group name. They are flagged here, and
-    // the walk only lends their values to `while` conditions.
-    let mut repeats = Vec::new();
+    let mut ontology = Ontology::default();
     for (source, file) in files.iter().enumerate() {
         for definition in file.definitions {
             let name = definition.name();
-            if let Definition::State(group) = definition {
-                let key = (group.owner.text.as_str(), name.text.as_str());
-                if let Some(&(at, first)) = groups.get(&key) {
-                    // Names only the group, never its owner, so many repeats
-                    // under a long owner name keep memory linear.
-                    let diagnostic = Diagnostic {
-                        message: format!("`{}` is already a state group of this owner", name.text),
-                        label: "rename or remove this definition".to_string(),
-                        span: name.span.clone(),
-                        related: vec![related(at, first.name(), "first defined here")],
-                    };
-                    diagnostics.push((source, diagnostic));
-                    repeats.push((source, group));
-                    continue;
-                }
-                groups.insert(key, (source, definition));
-                group_names
-                    .entry(&name.text)
-                    .or_insert((source, definition));
-                firsts.push((source, definition));
-                continue;
-            }
             if let Some(&(at, first)) = defined.get(name.text.as_str()) {
                 let message = format!(
                     "`{}` is already defined as {}",
                     name.text,
                     with_article(first.kind())
                 );
-                diagnostics.push((
-                    source,
-                    Diagnostic {
-                        message,
-                        label: "rename or remove this definition".to_string(),
-                        span: name.span.clone(),
-                        related: vec![related(at, first.name(), "first defined here")],
-                    },
-                ));
+                let first_here = vec![related(at, first.name(), "first defined here")];
+                let found = self::at(
+                    name,
+                    message,
+                    "rename or remove this definition",
+                    first_here,
+                );
+                diagnostics.push((source, found));
                 continue;
             }
             defined.insert(&name.text, (source, definition));
-            firsts.push((source, definition));
+            match definition {
+                Definition::Object(object) => {
+                    ontology
+                        .object_index
+                        .insert(&name.text, ontology.objects.len());
+                    ontology.objects.push((source, object));
+                }
+                Definition::Enum(e) => {
+                    ontology.enum_index.insert(&name.text, ontology.enums.len());
+                    ontology.enums.push((source, e));
+                }
+            }
         }
     }
-    // The first state value of each name, only so a reference to it as
-    // another kind of term can say what it is.
+    // The first value of each name, only so a reference to it as another
+    // kind of term can say what it is.
     let mut value_names: BTreeMap<&str, (usize, &Text)> = BTreeMap::new();
-    for &(source, definition) in &firsts {
-        if let Definition::State(group) = definition {
-            for value in &group.values {
-                value_names.entry(&value.text).or_insert((source, value));
+    for (i, &(source, e)) in ontology.enums.iter().enumerate() {
+        for value in &e.values {
+            value_names.entry(&value.text).or_insert((source, value));
+            if let Some(&first) = ontology.enum_values.get(&(i, value.text.as_str())) {
+                // Names only the value, so many repeats keep memory linear.
+                let message = format!("`{}` is already a value of this enum", value.text);
+                let first_here = vec![related(source, first, "first defined here")];
+                let found = at(value, message, "rename or remove this value", first_here);
+                diagnostics.push((source, found));
+                continue;
+            }
+            ontology.enum_values.insert((i, &value.text), value);
+            ontology.holding.entry(&value.text).or_default().push(i);
+        }
+    }
+    for &(source, object) in &ontology.objects {
+        for property in &object.properties {
+            if let PropertyKind::Values(values) = &property.kind {
+                for value in values {
+                    value_names.entry(&value.text).or_insert((source, value));
+                }
             }
         }
     }
     let mut names = Names {
         files,
         defined,
-        group_names,
         value_names,
         told: BTreeMap::new(),
         found: diagnostics,
         links: Vec::new(),
     };
-    for &(source, definition) in &firsts {
-        let (reference, label) = match definition {
-            Definition::Class(Class {
-                superclass: Some(superclass),
-                ..
-            }) => (superclass, "a superclass must be a class"),
-            Definition::Action(action) => match &action.object {
-                Some(object) => (object, "an action's object must be a class"),
-                None => continue,
-            },
-            Definition::State(group) => (&group.owner, "a state group's owner must be a class"),
-            _ => continue,
-        };
-        names.resolve(source, reference, "class", label);
+    ontology.typed = vec![BTreeSet::new(); ontology.objects.len()];
+    ontology.owner = vec![None; ontology.objects.len()];
+    for object in 0..ontology.objects.len() {
+        ontology.properties(object, &mut names);
     }
-    names.found.extend(duplicate_values(&firsts));
-    let forest = Forest::of(&firsts);
-    names.found.extend(subclass_cycles(&forest));
-    let mut queries = Queries {
-        states: Vec::new(),
-        objects: Vec::new(),
-    };
+    names.found.extend(ontology.cycles());
+    ontology.walk();
     for (source, file) in files.iter().enumerate() {
-        for requirement in file.requirements {
-            names.requirement(source, requirement, &forest, &mut queries);
-        }
-    }
-    let (enter, leave) = names.walk(&forest, &firsts, &repeats, &queries.states);
-    for query in &queries.objects {
-        names.subclass(query, &enter, &leave);
+        names.file(source, file, &ontology);
     }
     (names.found, names.links)
 }
 
-/// "a class", "an action", and so on.
+/// "an object", "an enum", and so on.
 fn with_article(kind: &str) -> String {
-    let article = if kind.starts_with(['a', 'e']) {
+    let article = if kind.starts_with(['a', 'e', 'o']) {
         "an"
     } else {
         "a"
@@ -202,11 +192,383 @@ fn at(at: &Text, message: String, label: &str, related: Vec<Related>) -> Diagnos
     }
 }
 
+/// What a property is, as an author would say it.
+fn what(property: &Property) -> &'static str {
+    match property.kind {
+        PropertyKind::Values(_) | PropertyKind::Typed(_) => "a state group",
+        PropertyKind::Component { .. } => "a component",
+        PropertyKind::Action(_) => "an action",
+        PropertyKind::Event => "an event",
+    }
+}
+
+/// The project's objects and enums, first definitions only, and what their
+/// properties resolve to.
+#[derive(Default)]
+struct Ontology<'a> {
+    /// Each object, with its source.
+    objects: Vec<(usize, &'a Object)>,
+    /// Each object's index in `objects`, by name.
+    object_index: BTreeMap<&'a str, usize>,
+    /// Each enum, with its source.
+    enums: Vec<(usize, &'a Enum)>,
+    /// Each enum's index in `enums`, by name.
+    enum_index: BTreeMap<&'a str, usize>,
+    /// The first value of each name in each enum, by the enum's index.
+    enum_values: BTreeMap<(usize, &'a str), &'a Text>,
+    /// The first property of each name in each object, by the object's
+    /// index, with the index of the enum or object its type names, if it
+    /// names one of the right kind.
+    properties: BTreeMap<(usize, &'a str), (&'a Property, Option<usize>)>,
+    /// The values of each object's own state groups, `mode = A | B`.
+    inline: BTreeMap<(usize, &'a str), &'a Text>,
+    /// The enums that type each object's state groups.
+    typed: Vec<BTreeSet<usize>>,
+    /// The enums that have each value.
+    holding: BTreeMap<&'a str, Vec<usize>>,
+    /// Each object's owner, if it is a component: the owner's index, the
+    /// property's type, which names the object, and whether it is optional.
+    owner: Vec<Option<(usize, &'a Text, bool)>>,
+    /// When [`Ontology::walk`] entered and left each object, counting
+    /// objects entered, so an object sits below another exactly when it
+    /// was entered while the other was being walked.
+    enter: Vec<usize>,
+    leave: Vec<usize>,
+    /// The lowest optional component at or above each object: it is
+    /// present exactly when that one is.
+    optional: Vec<Option<usize>>,
+}
+
+impl<'a> Ontology<'a> {
+    /// Checks `object`'s properties: names unique, types of the right
+    /// kind, values unique among its state groups, and a component's
+    /// object owned once. Records what each resolves to.
+    fn properties(&mut self, object: usize, names: &mut Names<'a>) {
+        let (source, definition) = self.objects[object];
+        let mut seen = Seen {
+            values: BTreeMap::new(),
+            enums: BTreeMap::new(),
+        };
+        for property in &definition.properties {
+            let name = &property.name;
+            if let Some(&(first, _)) = self.properties.get(&(object, name.text.as_str())) {
+                let message = format!("`{}` is already a property of this object", name.text);
+                let first_here = vec![related(source, &first.name, "first defined here")];
+                let found = at(name, message, "rename or remove this property", first_here);
+                names.found.push((source, found));
+                continue;
+            }
+            let resolved = match &property.kind {
+                PropertyKind::Values(values) => {
+                    for value in values {
+                        if let Some(&(at_source, first)) = seen.values.get(value.text.as_str()) {
+                            let message =
+                                format!("`{}` is already a value of this object", value.text);
+                            let label = "a value must be unique among an object's state groups";
+                            let first_here = vec![related(at_source, first, "first defined here")];
+                            names
+                                .found
+                                .push((source, at(value, message, label, first_here)));
+                            continue;
+                        }
+                        seen.values.insert(&value.text, (source, value));
+                        self.inline.insert((object, &value.text), value);
+                    }
+                    None
+                }
+                PropertyKind::Typed(reference) => {
+                    let label = "a state group's type must be an enum; write `has` before the \
+                                 property for a component";
+                    let e = names.enumeration(source, reference, label, self);
+                    if let Some(e) = e {
+                        self.typed_group(object, e, reference, &mut seen, names);
+                    }
+                    e
+                }
+                PropertyKind::Component {
+                    object: reference, ..
+                } => {
+                    let label = "a component must be an object; remove `has` for a state typed \
+                                 by an enum";
+                    let component = names.object(source, reference, label, self);
+                    if let Some(component) = component {
+                        self.own(object, component, property, reference, names);
+                    }
+                    component
+                }
+                PropertyKind::Action(Some(reference)) => {
+                    let label = "an action takes a value of an enum";
+                    names.enumeration(source, reference, label, self)
+                }
+                PropertyKind::Action(None) | PropertyKind::Event => None,
+            };
+            self.properties
+                .insert((object, &name.text), (property, resolved));
+        }
+    }
+
+    /// Flags a state group of `object` typed by `e`, at `reference`, that
+    /// repeats a value an earlier group of the object has, then adds `e`'s
+    /// values to `seen`. An enum the object already uses repeats every
+    /// value, so it is flagged without reading them.
+    fn typed_group(
+        &mut self,
+        object: usize,
+        e: usize,
+        reference: &'a Text,
+        seen: &mut Seen<'a>,
+        names: &mut Names<'a>,
+    ) {
+        let source = self.objects[object].0;
+        if let Some(&first) = seen.enums.get(&e) {
+            let message = format!(
+                "this object already has a state group of `{}`",
+                reference.text
+            );
+            let label = "a value must be unique among an object's state groups, so use one \
+                         group of each enum";
+            let first_here = vec![related(source, first, "first used here")];
+            names
+                .found
+                .push((source, at(reference, message, label, first_here)));
+            return;
+        }
+        seen.enums.insert(e, reference);
+        self.typed[object].insert(e);
+        let (enum_source, definition) = self.enums[e];
+        let mut clash = None;
+        for value in &definition.values {
+            match seen.values.get(value.text.as_str()) {
+                Some(&earlier) => {
+                    clash.get_or_insert((value, earlier));
+                }
+                None => {
+                    seen.values.insert(&value.text, (enum_source, value));
+                }
+            }
+        }
+        if let Some((value, (at_source, earlier))) = clash {
+            // Names only the type at the reference, never the value, so
+            // many objects that use the enum keep memory linear.
+            let message = format!(
+                "`{}` shares a value with another state group of this object",
+                reference.text
+            );
+            let label = "a value must be unique among an object's state groups";
+            let places = vec![
+                related(enum_source, value, "this value"),
+                related(at_source, earlier, "is already a value of the object here"),
+            ];
+            names
+                .found
+                .push((source, at(reference, message, label, places)));
+        }
+    }
+
+    /// Records that `owner` has `component` through `property`, whose type
+    /// is `reference`, unless another object has it already.
+    fn own(
+        &mut self,
+        owner: usize,
+        component: usize,
+        property: &Property,
+        reference: &'a Text,
+        names: &mut Names<'a>,
+    ) {
+        let optional = matches!(
+            property.kind,
+            PropertyKind::Component { optional: true, .. }
+        );
+        if let Some((first, earlier, _)) = self.owner[component] {
+            let message = format!(
+                "`{}` is already a component of another object",
+                reference.text
+            );
+            let label = "an object is a component of one owner; define another object for this one";
+            let first_here = vec![related(
+                self.objects[first].0,
+                earlier,
+                "first a component here",
+            )];
+            let source = self.objects[owner].0;
+            names
+                .found
+                .push((source, at(reference, message, label, first_here)));
+            return;
+        }
+        self.owner[component] = Some((owner, reference, optional));
+    }
+
+    /// The text at which `object` is a component, and its owner's index.
+    fn up(&self, object: usize) -> Option<(usize, &'a Text)> {
+        self.owner[object].map(|(owner, reference, _)| (owner, reference))
+    }
+
+    /// Flags each cycle of components once, at the component of the object
+    /// in it that comes first in the sources. Each object has at most one
+    /// owner, so every object is walked once, and the walk keeps one path.
+    fn cycles(&self) -> Vec<Found> {
+        let mut visit = vec![Visit::Not; self.objects.len()];
+        let mut path = Vec::new();
+        let mut diagnostics = Vec::new();
+        for start in 0..self.objects.len() {
+            let mut at = Some(start);
+            while let Some(i) = at {
+                match visit[i] {
+                    Visit::Done => break,
+                    Visit::OnPath => {
+                        // The walk has come back to `i`, so the path from
+                        // `i` on is a cycle.
+                        let from = path.iter().rposition(|&p| p == i).unwrap_or(0);
+                        diagnostics.extend(self.cycle(&path[from..]));
+                        break;
+                    }
+                    Visit::Not => {
+                        visit[i] = Visit::OnPath;
+                        path.push(i);
+                        at = self.up(i).map(|(owner, _)| owner);
+                    }
+                }
+            }
+            for i in path.drain(..) {
+                visit[i] = Visit::Done;
+            }
+        }
+        diagnostics
+    }
+
+    /// The diagnostic for `cycle`, the indices of objects that are each a
+    /// component of the next, at the component of the object that comes
+    /// first in the sources, with a related label at each other one.
+    fn cycle(&self, cycle: &[usize]) -> Option<Found> {
+        // Indices follow the sources, so the smallest came first.
+        let start = (0..cycle.len()).min_by_key(|&k| cycle[k])?;
+        let mut steps = cycle[start..].iter().chain(&cycle[..start]).map(|&i| {
+            let (owner, reference) = self.up(i)?;
+            let (source, object) = self.objects[owner];
+            Some((source, &object.name.text, reference))
+        });
+        let (source, _, reference) = steps.next()??;
+        let name = &reference.text;
+        let related_labels: Vec<Related> = steps
+            .flatten()
+            .map(|(at_source, owner, component)| {
+                let label = format!("`{owner}` has `{}`", component.text);
+                related(at_source, component, &label)
+            })
+            .collect();
+        let (message, label) = if related_labels.is_empty() {
+            (
+                format!("`{name}` is a component of itself"),
+                "an object cannot have itself as a component".to_string(),
+            )
+        } else {
+            (
+                format!("`{name}` is a component of itself"),
+                format!("this component leads back to `{name}`"),
+            )
+        };
+        Some((source, at(reference, message, &label, related_labels)))
+    }
+
+    /// Walks down from each object that is no component, so each object
+    /// learns when it was entered and left and the lowest optional
+    /// component at or above it. An object in or below a cycle is never
+    /// entered.
+    fn walk(&mut self) {
+        let n = self.objects.len();
+        let mut children = vec![Vec::new(); n];
+        for (object, owner) in self.owner.iter().enumerate() {
+            if let Some((owner, _, _)) = owner {
+                children[*owner].push(object);
+            }
+        }
+        self.enter = vec![UNSEEN; n];
+        self.leave = vec![UNSEEN; n];
+        self.optional = vec![None; n];
+        let mut entered = 0;
+        // Each object being walked, with the children it has yet to enter.
+        // Each object is entered at most once, so no mutant of the
+        // conditions below can grow this forever.
+        let mut stack = Vec::new();
+        for root in 0..n {
+            if self.owner[root].is_some() || self.enter[root] != UNSEEN {
+                continue;
+            }
+            let mut next = Some(root);
+            loop {
+                if let Some(object) = next.take() {
+                    self.enter[object] = entered;
+                    entered += 1;
+                    self.optional[object] = match self.owner[object] {
+                        Some((_, _, true)) => Some(object),
+                        Some((owner, _, false)) => self.optional[owner],
+                        None => None,
+                    };
+                    stack.push((object, children[object].iter()));
+                }
+                let Some((object, rest)) = stack.last_mut() else {
+                    break;
+                };
+                if let Some(&child) = rest.next() {
+                    if self.enter[child] == UNSEEN {
+                        next = Some(child);
+                    }
+                    continue;
+                }
+                self.leave[*object] = entered;
+                stack.pop();
+            }
+        }
+    }
+
+    /// Whether `object` is `above` or sits below it, by the walk.
+    fn within(&self, object: usize, above: usize) -> bool {
+        let (enter, leave) = (self.enter[above], self.leave[above]);
+        enter != UNSEEN && enter <= self.enter[object] && self.enter[object] < leave
+    }
+
+    /// Where `value` is defined among `object`'s state groups, and the
+    /// source it is in.
+    fn value(&self, object: usize, value: &str) -> Option<(usize, &'a Text)> {
+        if let Some(&text) = self.inline.get(&(object, value)) {
+            return Some((self.objects[object].0, text));
+        }
+        // Only the enums that have the value are read, so an object with
+        // many groups costs nothing per lookup.
+        let holding = self.holding.get(value)?;
+        let e = holding.iter().find(|e| self.typed[object].contains(e))?;
+        Some((self.enums[*e].0, self.enum_values[&(*e, value)]))
+    }
+
+    /// `object`'s property `name`, and what its type resolved to.
+    fn property(&self, object: usize, name: &str) -> Option<(&'a Property, Option<usize>)> {
+        self.properties.get(&(object, name)).copied()
+    }
+}
+
+/// What one object's state groups hold so far, as
+/// [`Ontology::properties`] reads them.
+struct Seen<'a> {
+    /// Each value, with its source and where it is defined.
+    values: BTreeMap<&'a str, (usize, &'a Text)>,
+    /// Each enum that types a group, with the reference to it.
+    enums: BTreeMap<usize, &'a Text>,
+}
+
+/// Where a walk up the owners has been.
+#[derive(Clone, Copy, PartialEq)]
+enum Visit {
+    Not,
+    /// On the walk now under way.
+    OnPath,
+    Done,
+}
+
 /// The project's names, what each file can see, and the diagnostics found.
 struct Names<'a> {
     files: &'a [File<'a>],
     defined: BTreeMap<&'a str, Placed<'a>>,
-    group_names: BTreeMap<&'a str, Placed<'a>>,
     value_names: BTreeMap<&'a str, (usize, &'a Text)>,
     /// Each file and source a diagnostic has told to import, with that
     /// diagnostic's index in `found`, so a file that uses many names from
@@ -218,40 +580,15 @@ struct Names<'a> {
     links: Vec<Linked>,
 }
 
-/// What [`Names::walk`] and [`Names::subclass`] check after the references.
-struct Queries<'a> {
-    /// Each state named of a class, by a `while` condition or a `shall
-    /// be` response.
-    states: Vec<StateQuery<'a>>,
-    /// Each object that must be a given class or a subclass.
-    objects: Vec<ObjectQuery<'a>>,
-}
-
-/// A state value named of a class, which must be a state of that class or
-/// of one above it.
-#[derive(Clone, Copy)]
-struct StateQuery<'a> {
-    /// The class's index in the forest.
-    class: usize,
+/// What a file's requirements are checked against: its subject and the
+/// objects it names.
+struct Context<'a> {
     file: usize,
-    subject: &'a Text,
-    /// Whether it is a `shall be` or `shall not be` response, which is the
-    /// system's to meet, rather than a `while` condition.
-    response: bool,
-    value: &'a Text,
-}
-
-/// A requirement's object, which must be the class its action takes or a
-/// subclass of it.
-struct ObjectQuery<'a> {
-    file: usize,
-    /// The object, and its class's index in the forest.
-    object: (&'a Text, usize),
-    /// The requirement's action.
-    action: &'a Text,
-    /// Where the action's definition names the class it takes, and that
-    /// class's index in the forest.
-    takes: (usize, &'a Text, usize),
+    /// The `subject` line, with the object it names if it names one, or
+    /// `None` when the file has no subject line.
+    line: Option<(Option<usize>, &'a Text)>,
+    /// The objects the file names, its subject among them.
+    named: BTreeSet<usize>,
 }
 
 impl<'a> Names<'a> {
@@ -325,17 +662,12 @@ impl<'a> Names<'a> {
         label: &str,
     ) -> Option<Placed<'a>> {
         let name = &reference.text;
-        let found = self
-            .defined
-            .get(name.as_str())
-            .or_else(|| self.group_names.get(name.as_str()))
-            .copied();
-        let Some((source, definition)) = found else {
+        let Some(&(source, definition)) = self.defined.get(name.as_str()) else {
             // Names only the kind, never the value's owner, so many such
             // references keep memory linear.
             if let Some(&(source, value)) = self.value_names.get(name.as_str()) {
                 self.link(file, reference, source, value);
-                let message = format!("`{name}` is a state value, not {}", with_article(kind));
+                let message = format!("`{name}` is a value, not {}", with_article(kind));
                 let defined_here = vec![related(source, value, "defined here")];
                 self.found
                     .push((file, at(reference, message, label, defined_here)));
@@ -362,542 +694,384 @@ impl<'a> Names<'a> {
         Some((source, definition))
     }
 
-    /// The class `reference` in `file` names, as its index in `forest`, if
-    /// it is one, flagging it, labeled `label`, if it is not.
-    fn class(
+    /// The object `reference` in `file` names, as its index, if it is one.
+    fn object(
         &mut self,
         file: usize,
         reference: &Text,
         label: &str,
-        forest: &Forest,
+        ontology: &Ontology,
     ) -> Option<usize> {
-        let (_, definition) = self.resolve(file, reference, "class", label)?;
-        forest.index.get(definition.name().text.as_str()).copied()
+        let (_, definition) = self.resolve(file, reference, "object", label)?;
+        ontology
+            .object_index
+            .get(definition.name().text.as_str())
+            .copied()
     }
 
-    /// Checks every term `requirement`, in `file`, names, and adds what
-    /// needs the class forest to `queries`.
-    fn requirement(
+    /// The enum `reference` in `file` names, as its index, if it is one.
+    fn enumeration(
         &mut self,
         file: usize,
+        reference: &Text,
+        label: &str,
+        ontology: &Ontology,
+    ) -> Option<usize> {
+        let (_, definition) = self.resolve(file, reference, "enum", label)?;
+        ontology
+            .enum_index
+            .get(definition.name().text.as_str())
+            .copied()
+    }
+
+    /// Checks `file`'s subject and object lines, then each of its
+    /// requirements.
+    fn file(&mut self, source: usize, file: &'a File<'a>, ontology: &Ontology<'a>) {
+        let mut context = Context {
+            file: source,
+            line: None,
+            named: BTreeSet::new(),
+        };
+        for subject in file.subjects {
+            let label = "a subject must be an object";
+            let object = self.object(source, subject, label, ontology);
+            let Some((_, first)) = context.line else {
+                context.line = Some((object, subject));
+                context.named.extend(object);
+                continue;
+            };
+            let message = "a spec file has one subject".to_string();
+            let label = format!(
+                "move the requirements about `{}` to a file of their own",
+                subject.text
+            );
+            let first_here = vec![related(source, first, "the file's subject")];
+            self.found
+                .push((source, at(subject, message, &label, first_here)));
+        }
+        for named in file.named {
+            let label = "an `object` line names an object";
+            context
+                .named
+                .extend(self.object(source, named, label, ontology));
+        }
+        if context.line.is_none()
+            && let Some(first) = file.requirements.first()
+        {
+            let message = "this file has no `subject` line".to_string();
+            let label = format!(
+                "add `subject {}` after the imports, to name what its requirements are about",
+                first.system.text
+            );
+            self.found
+                .push((source, at(&first.system, message, &label, Vec::new())));
+        }
+        for requirement in file.requirements {
+            self.requirement(&context, requirement, ontology);
+        }
+    }
+
+    /// The object `reference` names, as one a `while` or a trigger reads,
+    /// which the file must name unless it has no subject line.
+    fn read(
+        &mut self,
+        context: &Context,
+        reference: &Text,
+        label: &str,
+        ontology: &Ontology,
+    ) -> Option<usize> {
+        let object = self.object(context.file, reference, label, ontology)?;
+        if context.line.is_some() && !context.named.contains(&object) {
+            let message = format!("`{}` is not named in this file", reference.text);
+            let label = format!("add `object {}` after the subject", reference.text);
+            self.found
+                .push((context.file, at(reference, message, &label, Vec::new())));
+        }
+        Some(object)
+    }
+
+    /// Checks every term `requirement` names against the ontology and the
+    /// file's subject.
+    fn requirement(
+        &mut self,
+        context: &Context,
         requirement: &'a Requirement,
-        forest: &Forest,
-        queries: &mut Queries<'a>,
+        ontology: &Ontology<'a>,
     ) {
-        for feature in &requirement.features {
-            self.resolve(file, feature, "feature", "expected a feature");
-        }
-        for condition in &requirement.states {
-            let label = "a state's subject must be a class";
-            let subject = &condition.subject;
-            if let Some(class) = self.class(file, subject, label, forest) {
-                let value = &condition.value;
-                queries.states.push(StateQuery {
-                    class,
-                    file,
-                    subject,
-                    response: false,
-                    value,
-                });
-            }
-        }
-        if let Some(Trigger::When(event) | Trigger::If(event)) = &requirement.trigger {
-            self.resolve(file, event, "event", "expected an event");
-        }
+        let file = context.file;
         let system = &requirement.system;
-        let class = self.class(file, system, "the system must be a class", forest);
-        let (action, object) = match &requirement.response {
-            Response::Action { action, object } => (action, object),
-            Response::State(value) => {
-                if let Some(class) = class {
-                    queries.states.push(StateQuery {
-                        class,
-                        file,
-                        subject: system,
-                        response: true,
-                        value,
-                    });
+        let resolved = self.object(file, system, "the system must be an object", ontology);
+        // The subject the response is checked against: the system, when it
+        // is the file's subject or the file names none.
+        let subject = match context.line {
+            None => resolved,
+            Some((line, first)) => match (resolved, line) {
+                (Some(s), Some(l)) if s != l => {
+                    let message = format!("`{}` is not this file's subject", system.text);
+                    let label = "a requirement makes only its file's subject do or be something";
+                    let subject_here = vec![related(file, first, "the subject is named here")];
+                    self.found
+                        .push((file, at(system, message, label, subject_here)));
+                    None
                 }
-                return;
-            }
+                (Some(_), Some(_)) => resolved,
+                _ => None,
+            },
         };
-        let takes = match self.resolve(file, action, "action", "expected an action") {
-            Some((source, Definition::Action(definition))) => Some((source, definition)),
-            _ => None,
+        // What the requirement's `where` covers: its own objects and the
+        // file's subject, which counts as one.
+        let mut covers: Vec<usize> = match context.line {
+            Some((line, _)) => line.into_iter().collect(),
+            None => resolved.into_iter().collect(),
         };
-        match (takes, object) {
-            (
-                Some((
-                    source,
-                    Action {
-                        object: None, name, ..
-                    },
-                )),
-                Some(object),
-            ) => {
-                let message = format!("`{}` takes no object", action.text);
-                let defined_here = vec![related(source, name, "defined without an object here")];
-                let found = at(object, message, "remove this object", defined_here);
-                self.found.push((file, found));
+        for component in &requirement.components {
+            let label = "`where` names an optional component";
+            let Some(object) = self.object(file, component, label, ontology) else {
+                continue;
+            };
+            if ontology.enter[object] != UNSEEN && ontology.optional[object].is_none() {
+                let message = format!(
+                    "`{}` is in every product, so `where` cannot depend on it",
+                    component.text
+                );
+                let label = "`where` names an optional component, one marked `has name?:`";
+                self.found
+                    .push((file, at(component, message, label, Vec::new())));
             }
-            (
-                Some((
-                    source,
-                    Action {
-                        object: Some(class),
-                        ..
-                    },
-                )),
-                None,
-            ) => {
-                let message = format!("`{}` needs an object", action.text);
-                let label = "add the object it acts on after it";
-                let takes_this = vec![related(source, class, "it takes this class")];
+            covers.push(object);
+        }
+        let mut needs = Needs {
+            covers,
+            told: BTreeSet::new(),
+        };
+        for condition in &requirement.states {
+            let reference = &condition.subject;
+            let label = "a state's subject must be an object";
+            let Some(object) = self.read(context, reference, label, ontology) else {
+                continue;
+            };
+            self.need(file, &mut needs, object, reference, ontology);
+            let value = &condition.value;
+            if let Some((source, defined)) = ontology.value(object, &value.text) {
+                self.link(file, value, source, defined);
+            } else if !self.files[file].incomplete {
+                let message = format!("`{}` is not a state of `{}`", value.text, reference.text);
+                let label = "expected a value of one of its state groups";
+                let (source, defined) = ontology.objects[object];
+                let defined_here =
+                    vec![related(source, &defined.name, "the object is defined here")];
+                self.found
+                    .push((file, at(value, message, label, defined_here)));
+            }
+        }
+        if let Some(trigger) = &requirement.trigger {
+            let event = trigger.event();
+            let owner = match &event.owner {
+                None => subject,
+                Some(reference) => {
+                    let label = "a trigger's object must be an object";
+                    let owner = self.read(context, reference, label, ontology);
+                    if let Some(owner) = owner {
+                        self.need(file, &mut needs, owner, reference, ontology);
+                    }
+                    owner
+                }
+            };
+            if let Some(owner) = owner {
+                self.event(file, owner, event, ontology);
+            }
+        }
+        let Some(subject) = subject else {
+            return;
+        };
+        match &requirement.response {
+            Response::Action { action, object } => {
+                self.action(file, subject, system, action, object.as_ref(), ontology);
+            }
+            Response::State(value) => {
+                if let Some((source, defined)) = ontology.value(subject, &value.text) {
+                    self.link(file, value, source, defined);
+                } else if !self.files[file].incomplete {
+                    let message = format!("`{}` is not a state of `{}`", value.text, system.text);
+                    let label = "expected a value of one of the subject's state groups";
+                    let (source, defined) = ontology.objects[subject];
+                    let defined_here = vec![related(
+                        source,
+                        &defined.name,
+                        "the subject is defined here",
+                    )];
+                    self.found
+                        .push((file, at(value, message, label, defined_here)));
+                }
+            }
+        }
+    }
+
+    /// Flags `reference`, in `file`, which names `object`, if the object
+    /// is optional and the requirement's `where` does not cover it. A
+    /// requirement hears of each object once.
+    fn need(
+        &mut self,
+        file: usize,
+        needs: &mut Needs,
+        object: usize,
+        reference: &Text,
+        ontology: &Ontology,
+    ) {
+        let Some(optional) = ontology.optional[object] else {
+            return;
+        };
+        if !needs.told.insert(object) || needs.covers.iter().any(|&w| ontology.within(w, optional))
+        {
+            return;
+        }
+        let name = &reference.text;
+        let message = format!("`{name}` is optional, so this requirement needs `where {name}`");
+        let label = format!("add `where {name}`, so it applies only in products with it");
+        self.found
+            .push((file, at(reference, message, &label, Vec::new())));
+    }
+
+    /// Checks that `event` is an event of `owner`.
+    fn event(
+        &mut self,
+        file: usize,
+        owner: usize,
+        event: &entail_dsl::EventName,
+        ontology: &Ontology,
+    ) {
+        let name = &event.name;
+        let (source, object) = ontology.objects[owner];
+        match ontology.property(owner, &name.text) {
+            Some((property, _)) => {
+                self.link(file, name, source, &property.name);
+                if matches!(property.kind, PropertyKind::Event) {
+                    return;
+                }
+                let message = format!("`{}` is {}, not an event", name.text, what(property));
+                let label = "a trigger names an event, declared with `on` in its object's block";
+                let defined_here = vec![related(source, &property.name, "defined here")];
+                self.found
+                    .push((file, at(name, message, label, defined_here)));
+            }
+            None => {
+                let (message, label) = match &event.owner {
+                    None => (
+                        format!("`{}` is not an event of this file's subject", name.text),
+                        format!(
+                            "declare it with `on {0}()` in the subject's block, or write \
+                             `Owner.{0}` for another object's event",
+                            name.text
+                        ),
+                    ),
+                    Some(reference) => (
+                        format!("`{}` is not an event of `{}`", name.text, reference.text),
+                        "expected an event declared with `on` in its object's block".to_string(),
+                    ),
+                };
+                let defined_here =
+                    vec![related(source, &object.name, "the object is defined here")];
+                self.found
+                    .push((file, at(name, message, &label, defined_here)));
+            }
+        }
+    }
+
+    /// Checks that `action` is an action of `subject`, named `system`,
+    /// given an argument exactly when it takes one, and that the argument
+    /// is a value of its enum.
+    fn action(
+        &mut self,
+        file: usize,
+        subject: usize,
+        system: &Text,
+        action: &Text,
+        argument: Option<&Text>,
+        ontology: &Ontology,
+    ) {
+        let (source, object) = ontology.objects[subject];
+        let Some((property, takes)) = ontology.property(subject, &action.text) else {
+            let message = format!("`{}` is not an action of `{}`", action.text, system.text);
+            let label = "expected an action declared in the subject's block";
+            let defined_here = vec![related(source, &object.name, "the subject is defined here")];
+            self.found
+                .push((file, at(action, message, label, defined_here)));
+            return;
+        };
+        self.link(file, action, source, &property.name);
+        let PropertyKind::Action(written) = &property.kind else {
+            let message = format!("`{}` is {}, not an action", action.text, what(property));
+            let label = "expected an action declared in the subject's block";
+            let defined_here = vec![related(source, &property.name, "defined here")];
+            self.found
+                .push((file, at(action, message, label, defined_here)));
+            return;
+        };
+        match (written, argument) {
+            (None, Some(argument)) => {
+                let message = format!("`{}` takes no argument", action.text);
+                let defined_here =
+                    vec![related(source, &property.name, "defined without one here")];
+                self.found
+                    .push((file, at(argument, message, "remove this", defined_here)));
+            }
+            (Some(written), None) => {
+                let message = format!("`{}` needs a value", action.text);
+                let label = "add a value of its enum after it";
+                let takes_this = vec![related(source, written, "it takes this enum")];
                 self.found
                     .push((file, at(action, message, label, takes_this)));
             }
-            (takes, Some(object)) => {
-                let label = "an action's object must be a class";
-                let Some(found) = self.class(file, object, label, forest) else {
+            (Some(_), Some(argument)) => {
+                // An argument whose enum is not defined is flagged at the
+                // action's definition.
+                let Some(e) = takes else {
                     return;
                 };
-                let Some((
-                    source,
-                    Action {
-                        object: Some(class),
-                        ..
-                    },
-                )) = takes
-                else {
+                let (enum_source, definition) = ontology.enums[e];
+                if let Some(value) = ontology.enum_values.get(&(e, argument.text.as_str())) {
+                    self.link(file, argument, enum_source, value);
                     return;
-                };
-                if let Some(&taken) = forest.index.get(class.text.as_str()) {
-                    queries.objects.push(ObjectQuery {
-                        file,
-                        object: (object, found),
-                        action,
-                        takes: (source, class, taken),
-                    });
                 }
+                let message = format!("`{}` is not a value `{}` takes", argument.text, action.text);
+                let label = "expected a value of the action's enum";
+                let enum_here = vec![related(enum_source, &definition.name, "it takes this enum")];
+                self.found
+                    .push((file, at(argument, message, label, enum_here)));
             }
-            _ => {}
-        }
-    }
-
-    /// Flags the object of `query` unless it is the class its action takes
-    /// or a subclass, given when [`Names::walk`] entered and left each
-    /// class. A class it never entered is in or below a subclass cycle,
-    /// which is flagged already, so it is not checked.
-    fn subclass(&mut self, query: &ObjectQuery, enter: &[usize], leave: &[usize]) {
-        let (object, class) = query.object;
-        let (source, takes, taken) = query.takes;
-        if enter[class] == UNSEEN || enter[taken] == UNSEEN {
-            return;
-        }
-        if enter[taken] <= enter[class] && enter[class] < leave[taken] {
-            return;
-        }
-        let message = format!(
-            "`{}` is not the class `{}` takes, or a subclass of it",
-            object.text, query.action.text
-        );
-        let label = "expected the action's class or a subclass";
-        let takes_this = vec![related(source, takes, "the action takes this class")];
-        self.found
-            .push((query.file, at(object, message, label, takes_this)));
-    }
-
-    /// Walks down from each class with no superclass, keeping in scope the
-    /// state group names and values of the classes above, so each class's
-    /// groups are checked against them and each `while` condition in
-    /// `states` finds its value. Returns when each class was entered, and
-    /// when it was left, counting classes entered, so a class is below
-    /// another exactly when it was entered while the other was being
-    /// walked. A class in or below a subclass cycle is never entered.
-    fn walk(
-        &mut self,
-        forest: &Forest,
-        firsts: &[Placed<'a>],
-        repeats: &[(usize, &'a StateGroup)],
-        states: &[StateQuery<'a>],
-    ) -> (Vec<usize>, Vec<usize>) {
-        let n = forest.classes.len();
-        let mut children = vec![Vec::new(); n];
-        for (class, parent) in forest.parents.iter().enumerate() {
-            if let Some((parent, _)) = parent {
-                children[*parent].push(class);
-            }
-        }
-        // Each class's state groups, and whether each is checked: a
-        // repeated group is flagged already, and only lends its values.
-        let mut owned: Vec<Vec<Owned>> = vec![Vec::new(); n];
-        let groups = firsts
-            .iter()
-            .filter_map(|&(source, definition)| match definition {
-                Definition::State(group) => Some((source, group, true)),
-                _ => None,
-            });
-        let repeated = repeats
-            .iter()
-            .map(|&(source, group)| (source, group, false));
-        for (source, group, checked) in groups.chain(repeated) {
-            if let Some(&owner) = forest.index.get(group.owner.text.as_str()) {
-                owned[owner].push((source, group, checked));
-            }
-        }
-        let mut asked: Vec<Vec<StateQuery>> = vec![Vec::new(); n];
-        for &query in states {
-            asked[query.class].push(query);
-        }
-        let mut scope = Scope {
-            groups: BTreeMap::new(),
-            values: BTreeMap::new(),
-            added: Vec::new(),
-        };
-        let mut enter = vec![UNSEEN; n];
-        let mut leave = vec![UNSEEN; n];
-        let mut entered = 0;
-        // Each class being walked, with the children it has yet to enter
-        // and how much it had added to scope before it. Each class is
-        // entered at most once, so no mutant of the conditions below can
-        // grow this forever.
-        let mut stack = Vec::new();
-        for root in 0..n {
-            if forest.parents[root].is_some() || enter[root] != UNSEEN {
-                continue;
-            }
-            let mut next = Some(root);
-            loop {
-                if let Some(class) = next.take() {
-                    enter[class] = entered;
-                    entered += 1;
-                    let before = scope.added.len();
-                    self.found.extend(scope.enter(&owned[class]));
-                    for query in &asked[class] {
-                        self.state(query, &scope, forest);
-                    }
-                    stack.push((class, children[class].iter(), before));
-                }
-                let Some((class, rest, before)) = stack.last_mut() else {
-                    break;
-                };
-                if let Some(&child) = rest.next() {
-                    if enter[child] == UNSEEN {
-                        next = Some(child);
-                    }
-                    continue;
-                }
-                leave[*class] = entered;
-                scope.leave(*before);
-                stack.pop();
-            }
-        }
-        (enter, leave)
-    }
-
-    /// Flags `query`'s value unless it is in `scope`, which holds the
-    /// states of its class and the classes above.
-    fn state(&mut self, query: &StateQuery, scope: &Scope, forest: &Forest) {
-        let StateQuery {
-            class,
-            file,
-            subject,
-            response,
-            value,
-        } = *query;
-        if let Some(&(source, defined)) = scope.values.get(value.text.as_str()) {
-            self.link(file, value, source, defined);
-            self.imported(file, value, source, defined);
-            return;
-        }
-        // The value may be in a module no import finds, which is flagged.
-        if self.files[file].incomplete {
-            return;
-        }
-        let message = format!("`{}` is not a state of `{}`", value.text, subject.text);
-        let role = if response { "system" } else { "subject" };
-        let label = format!("expected a state of the {role} or of a class above it");
-        let (source, subject) = forest.classes[class];
-        let here = format!("the {role} is defined here");
-        let defined_here = vec![related(source, &subject.name, &here)];
-        self.found
-            .push((file, at(value, message, &label, defined_here)));
-    }
-}
-
-/// A class's state group, its source, and whether it is checked.
-type Owned<'a> = (usize, &'a StateGroup, bool);
-
-/// Marks a class [`Names::walk`] has not entered.
-const UNSEEN: usize = usize::MAX;
-
-/// The state group names and values of the classes on the walk, each with
-/// its source and where it is defined.
-struct Scope<'a> {
-    groups: BTreeMap<&'a str, (usize, &'a Text)>,
-    values: BTreeMap<&'a str, (usize, &'a Text)>,
-    /// Each name added, as whether it is a group's, and the name, so
-    /// leaving a class can take its names out again.
-    added: Vec<(bool, &'a str)>,
-}
-
-impl<'a> Scope<'a> {
-    /// Flags each of `groups`, the groups of a class being entered, whose
-    /// name or value a class above already has, then adds them. A group
-    /// whose name is flagged, or that is not checked, has its values added
-    /// unchecked, so one mistake gives one diagnostic and a `while` can
-    /// still find them.
-    fn enter(&mut self, groups: &[Owned<'a>]) -> Vec<Found> {
-        let mut diagnostics = Vec::new();
-        let mut fresh = Vec::new();
-        // This class's values so far. `duplicate_values` flags a repeat
-        // among them, so it is not flagged again here.
-        let mut own = BTreeSet::new();
-        for &(source, group, checked) in groups {
-            let name = &group.name;
-            if !checked {
-                fresh.push((source, group));
-                continue;
-            }
-            if let Some(&(at_source, first)) = self.groups.get(name.text.as_str()) {
-                let message = format!("`{}` is already a state group of a superclass", name.text);
-                let label = "rename this group, or use the superclass's";
-                let first_here = vec![related(at_source, first, "first defined here")];
-                diagnostics.push((source, at(name, message, label, first_here)));
-                own.extend(group.values.iter().map(|v| v.text.as_str()));
-                fresh.push((source, group));
-                continue;
-            }
-            for value in &group.values {
-                if !own.insert(value.text.as_str()) {
-                    continue;
-                }
-                let Some(&(at_source, first)) = self.values.get(value.text.as_str()) else {
-                    continue;
-                };
-                let message = format!("`{}` is already a state of a superclass", value.text);
-                let label = "a value must be unique among its owner's and superclasses' states";
-                let first_here = vec![related(at_source, first, "first defined here")];
-                diagnostics.push((source, at(value, message, label, first_here)));
-            }
-            fresh.push((source, group));
-        }
-        // Added only now, so this class's values are checked only against
-        // the classes above.
-        // A group added unchecked always finds its name here already: a
-        // class above has it, or this class's first group of that name.
-        for (source, group) in fresh {
-            if !self.groups.contains_key(group.name.text.as_str()) {
-                self.groups.insert(&group.name.text, (source, &group.name));
-                self.added.push((true, &group.name.text));
-            }
-            for value in &group.values {
-                if !self.values.contains_key(value.text.as_str()) {
-                    self.values.insert(&value.text, (source, value));
-                    self.added.push((false, &value.text));
-                }
-            }
-        }
-        diagnostics
-    }
-
-    /// Takes out every name added since `added` held `before` names.
-    fn leave(&mut self, before: usize) {
-        for (group, name) in self.added.drain(before..) {
-            if group {
-                self.groups.remove(name);
-            } else {
-                self.values.remove(name);
-            }
+            (None, None) => {}
         }
     }
 }
 
-/// Flags a state value that an earlier group of the same owner, or the
-/// same group, already has. Values are scoped by owner, so two owners may
-/// share one.
-fn duplicate_values(firsts: &[Placed]) -> Vec<Found> {
-    let mut diagnostics = Vec::new();
-    let mut seen: BTreeMap<(&str, &str), (usize, &Text)> = BTreeMap::new();
-    for &(source, definition) in firsts {
-        let Definition::State(group) = definition else {
-            continue;
-        };
-        let owner = group.owner.text.as_str();
-        // Each diagnostic names only the value at its own span, never the
-        // owner or group, so many repeats of a value cannot multiply a long
-        // name: memory stays linear in the input.
-        for value in &group.values {
-            let Some(&(at_source, earlier)) = seen.get(&(owner, value.text.as_str())) else {
-                seen.insert((owner, &value.text), (source, value));
-                continue;
-            };
-            let diagnostic = Diagnostic {
-                message: format!("`{}` is already a state of this owner", value.text),
-                label: "a value must be unique among its owner's state groups".to_string(),
-                span: value.span.clone(),
-                related: vec![related(at_source, earlier, "first defined here")],
-            };
-            diagnostics.push((source, diagnostic));
-        }
-    }
-    diagnostics
-}
-
-/// A class and the index of the source it is in.
-type PlacedClass<'a> = (usize, &'a Class);
-
-/// The project's classes, first definitions only, and their superclasses.
-struct Forest<'a> {
-    classes: Vec<PlacedClass<'a>>,
-    /// Each class's index in `classes`, by name.
-    index: BTreeMap<&'a str, usize>,
-    /// Each class's superclass, as its index and the text that names it,
-    /// if that names a class.
-    parents: Vec<Option<(usize, &'a Text)>>,
-}
-
-impl<'a> Forest<'a> {
-    /// The classes among `firsts`.
-    fn of(firsts: &[Placed<'a>]) -> Forest<'a> {
-        let classes: Vec<PlacedClass> = firsts
-            .iter()
-            .filter_map(|&(source, definition)| match definition {
-                Definition::Class(class) => Some((source, class)),
-                _ => None,
-            })
-            .collect();
-        let index: BTreeMap<&str, usize> = classes
-            .iter()
-            .enumerate()
-            .map(|(i, (_, class))| (class.name.text.as_str(), i))
-            .collect();
-        let parents = classes
-            .iter()
-            .map(|(_, class)| {
-                let reference = class.superclass.as_ref()?;
-                Some((*index.get(reference.text.as_str())?, reference))
-            })
-            .collect();
-        Forest {
-            classes,
-            index,
-            parents,
-        }
-    }
-}
-
-/// Where a walk up the superclasses has been.
-#[derive(Clone, Copy, PartialEq)]
-enum Visit {
-    Not,
-    /// On the walk now under way.
-    OnPath,
-    Done,
-}
-
-/// Flags each subclass cycle once, at the superclass of its class that
-/// comes first in the sources. Each class has at most one superclass, so
-/// every class is walked once, and the walk keeps one path.
-fn subclass_cycles(forest: &Forest) -> Vec<Found> {
-    let classes = &forest.classes;
-    let parents = &forest.parents;
-    let next = |i: usize| parents[i].map(|(parent, _)| parent);
-    let mut visit = vec![Visit::Not; classes.len()];
-    let mut path = Vec::new();
-    let mut diagnostics = Vec::new();
-    for start in 0..classes.len() {
-        let mut at = Some(start);
-        while let Some(i) = at {
-            match visit[i] {
-                Visit::Done => break,
-                Visit::OnPath => {
-                    // The walk has come back to `i`, so the path from `i`
-                    // on is a cycle.
-                    let from = path.iter().rposition(|&p| p == i).unwrap_or(0);
-                    diagnostics.extend(cycle_diagnostic(classes, parents, &path[from..]));
-                    break;
-                }
-                Visit::Not => {
-                    visit[i] = Visit::OnPath;
-                    path.push(i);
-                    at = next(i);
-                }
-            }
-        }
-        for i in path.drain(..) {
-            visit[i] = Visit::Done;
-        }
-    }
-    diagnostics
-}
-
-/// The diagnostic for `cycle`, the indices of classes that each have the
-/// next as superclass, at the superclass of the class that comes first in
-/// the sources, with a related label at each other superclass.
-fn cycle_diagnostic(
-    classes: &[PlacedClass],
-    parents: &[Option<(usize, &Text)>],
-    cycle: &[usize],
-) -> Option<Found> {
-    // Indices follow the sources, so the smallest came first.
-    let start = (0..cycle.len()).min_by_key(|&k| cycle[k])?;
-    let mut steps = cycle[start..]
-        .iter()
-        .chain(&cycle[..start])
-        .map(|&i| Some((classes[i].0, &classes[i].1.name.text, parents[i]?.1)));
-    let (source, name, reference) = steps.next()??;
-    let related_labels: Vec<Related> = steps
-        .flatten()
-        .map(|(at_source, class, parent)| {
-            let label = format!("`{class}` is a subclass of `{}`", parent.text);
-            related(at_source, parent, &label)
-        })
-        .collect();
-    let (message, label) = if related_labels.is_empty() {
-        (
-            format!("`{name}` is its own superclass"),
-            "a class cannot be its own superclass".to_string(),
-        )
-    } else {
-        (
-            format!("`{name}` is a subclass of itself"),
-            format!("this superclass leads back to `{name}`"),
-        )
-    };
-    let diagnostic = Diagnostic {
-        message,
-        label,
-        span: reference.span.clone(),
-        related: related_labels,
-    };
-    Some((source, diagnostic))
+/// The optional objects one requirement's `where` covers, and those it
+/// has been told to add.
+struct Needs {
+    covers: Vec<usize>,
+    told: BTreeSet<usize>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::string::String;
-    use entail_dsl::Spec;
 
-    /// Checks one file's definitions, as source 0.
-    fn one_file(spec: &Spec) -> Vec<Diagnostic> {
+    /// Checks `src` as one file, as source 0, sorted by where each starts.
+    fn checked(src: &str) -> Vec<Diagnostic> {
+        let (spec, parsed) = entail_dsl::parse(src);
+        assert_eq!(parsed, [], "{src:?}");
         let file = File {
             module: None,
             definitions: &spec.definitions,
             requirements: &spec.requirements,
+            subjects: &spec.subjects,
+            named: &spec.named,
             imports: Vec::new(),
             incomplete: false,
         };
         let (found, _) = check(&[file]);
         assert!(found.iter().all(|&(source, _)| source == 0), "{found:?}");
-        found.into_iter().map(|(_, d)| d).collect()
-    }
-
-    fn checked(src: &str) -> Vec<Diagnostic> {
-        let (spec, parsed) = entail_dsl::parse(src);
-        assert_eq!(parsed, [], "{src:?}");
-        let mut diagnostics = one_file(&spec);
+        let mut diagnostics: Vec<Diagnostic> = found.into_iter().map(|(_, d)| d).collect();
         diagnostics.sort_by_key(|d| d.span.start);
         diagnostics
     }
@@ -920,294 +1094,11 @@ mod tests {
         (message.to_string(), at, label.to_string())
     }
 
-    #[test]
-    fn the_plan_example_has_no_problems() {
-        let src = "class Device\nclass Thermostat : Device \"note\"\nclass Reading\n\
-                   state Mode of Thermostat = Idle | Heating\n\
-                   state Power of Thermostat = On | Off\nstate Power2 of Reading = On | Idle\n\
-                   event E\nfeature F\naction log(Reading)\naction shut-down";
-        assert_eq!(checked(src), []);
-    }
-
-    #[test]
-    fn every_kind_but_state_groups_shares_one_namespace() {
-        let src = "class X\naction X\nstate X of X = A\nevent X\nfeature X\nevent Y\nclass Y";
-        let at: Vec<usize> = src.match_indices('X').map(|(i, _)| i).collect();
-        let diagnostics = checked(src);
-        let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
-        // The state group `X` is scoped by its owner, so it clashes with
-        // nothing, and its owner `X` is a class.
-        assert_eq!(starts, [at[1], at[4], at[5], src.rfind('Y').unwrap()]);
-        for d in &diagnostics[..3] {
-            assert_eq!(d.message, "`X` is already defined as a class");
-            assert_eq!(d.related[0].span.start, at[0]);
-        }
-        assert_eq!(
-            shown(src, &diagnostics[3..]),
-            [
-                line(
-                    "`Y` is already defined as an event",
-                    "Y",
-                    "rename or remove this definition"
-                ),
-                line("", "Y", "first defined here"),
-            ]
-        );
-    }
-
-    #[test]
-    fn names_the_kind_of_the_first_definition() {
-        for (src, kind) in [
-            ("action a\nclass a", "an action"),
-            ("feature a\nclass a", "a feature"),
-        ] {
-            let diagnostics = checked(src);
-            let message = format!("`a` is already defined as {kind}");
-            assert_eq!(diagnostics.last().unwrap().message, message, "{src:?}");
-        }
-    }
-
-    #[test]
-    fn superclasses_owners_and_objects_must_be_classes() {
-        let src = "event E\nclass A : Ghost\nclass B : E\nstate S of Nobody = V\n\
-                   state T of E = V\naction a(None)\naction b(E)\naction c(A)\nstate U of A = V";
-        assert_eq!(
-            shown(src, &checked(src)),
-            [
-                line(
-                    "`Ghost` is not defined",
-                    "Ghost",
-                    "a superclass must be a class"
-                ),
-                line(
-                    "`E` is an event, not a class",
-                    "E",
-                    "a superclass must be a class"
-                ),
-                line("", "E", "defined here"),
-                line(
-                    "`Nobody` is not defined",
-                    "Nobody",
-                    "a state group's owner must be a class"
-                ),
-                line(
-                    "`E` is an event, not a class",
-                    "E",
-                    "a state group's owner must be a class"
-                ),
-                line("", "E", "defined here"),
-                line(
-                    "`None` is not defined",
-                    "None",
-                    "an action's object must be a class"
-                ),
-                line(
-                    "`E` is an event, not a class",
-                    "E",
-                    "an action's object must be a class"
-                ),
-                line("", "E", "defined here"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_value_is_unique_among_its_owners_groups() {
-        let src = "class T\nclass U\nstate M of T = Idle | On | Idle\n\
-                   state P of T = On | Off\nstate Q of U = On | Off";
-        let diagnostics = checked(src);
-        let label = "a value must be unique among its owner's state groups";
-        assert_eq!(
-            shown(src, &diagnostics),
-            [
-                line("`Idle` is already a state of this owner", "Idle", label),
-                line("", "Idle", "first defined here"),
-                line("`On` is already a state of this owner", "On", label),
-                line("", "On", "first defined here"),
-            ]
-        );
-        let idle = src.find("Idle").unwrap();
-        assert_eq!(diagnostics[0].related[0].span.start, idle);
-        assert_eq!(diagnostics[0].span.start, src.rfind("Idle").unwrap());
-        assert_eq!(diagnostics[1].span.start, src.find("On | Off").unwrap());
-    }
-
-    #[test]
-    fn repeated_values_do_not_repeat_a_long_owner_or_group_name() {
-        // Each `| A` costs 4 bytes, so a diagnostic that copied the owner's
-        // or group's name per repeat would grow with n * n.
-        let n = 2000;
-        let long = "O".repeat(n);
-        let src = format!(
-            "class {long}\nstate G{long} of {long} = A{}",
-            " | A".repeat(n)
-        );
-        let diagnostics = checked(&src);
-        assert_eq!(diagnostics.len(), n);
-        let text: usize = diagnostics
+    /// Each diagnostic's message and the text at its span.
+    fn brief(src: &str) -> Vec<(String, String)> {
+        checked(src)
             .iter()
-            .map(|d| {
-                let related: usize = d.related.iter().map(|r| r.label.len()).sum();
-                d.message.len() + d.label.len() + related
-            })
-            .sum();
-        assert!(
-            text <= 64 * src.len(),
-            "{text} bytes of text for {} of input",
-            src.len()
-        );
-    }
-
-    #[test]
-    fn a_duplicate_definition_gets_no_other_diagnostic() {
-        for src in [
-            "class B\nclass B : Ghost",
-            "event A\nclass A : A",
-            "class C\naction a\naction a(Ghost)",
-        ] {
-            let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-            let [message] = messages.as_slice() else {
-                panic!("{src:?}: {messages:?}");
-            };
-            assert!(
-                message.contains("is already defined as"),
-                "{src:?}: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_duplicate_group_reports_only_its_name() {
-        let src = "class T\nstate M of T = A\nstate M of T = A";
-        let diagnostics = checked(src);
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(
-            diagnostics[0].message,
-            "`M` is already a state group of this owner"
-        );
-        assert_eq!(diagnostics[0].span.start, src.rfind('M').unwrap());
-        assert_eq!(diagnostics[0].related[0].span.start, src.find('M').unwrap());
-    }
-
-    #[test]
-    fn state_group_names_are_scoped_by_owner() {
-        // Two owners may each have a `Mode`, and a group may share a name
-        // with a class, because group names live under their owner.
-        let src = "class Door\nclass Valve\nclass Mode\n\
-                   state Mode of Door = Open | Shut\nstate Mode of Valve = Open | Shut";
-        assert_eq!(checked(src), []);
-        // A group's name is not a class, and the message says what it is,
-        // pointing at the first group of that name.
-        let src = "class Door\nclass Valve\nstate Mode of Door = Open\n\
-                   state Mode of Valve = Shut\naction set(Mode)";
-        let diagnostics = checked(src);
-        let [d] = diagnostics.as_slice() else {
-            panic!("{diagnostics:?}");
-        };
-        assert_eq!(d.message, "`Mode` is a state group, not a class");
-        assert_eq!(d.span.start, src.rfind("Mode").unwrap());
-        assert_eq!(d.related[0].span.start, src.find("Mode").unwrap());
-    }
-
-    #[test]
-    fn reports_a_class_that_is_its_own_superclass() {
-        let src = "class A : A";
-        assert_eq!(
-            shown(src, &checked(src)),
-            [line(
-                "`A` is its own superclass",
-                "A",
-                "a class cannot be its own superclass"
-            )]
-        );
-        assert_eq!(checked(src)[0].span, 10..11);
-    }
-
-    #[test]
-    fn reports_a_cycle_once_at_its_first_class() {
-        // The walk from X enters the cycle at B, but A comes first.
-        let src = "class X : B\nclass A : C\nclass B : A\nclass C : B\nclass D : X";
-        let diagnostics = checked(src);
-        assert_eq!(
-            shown(src, &diagnostics),
-            [
-                line(
-                    "`A` is a subclass of itself",
-                    "C",
-                    "this superclass leads back to `A`"
-                ),
-                line("", "B", "`C` is a subclass of `B`"),
-                line("", "A", "`B` is a subclass of `A`"),
-            ]
-        );
-        assert_eq!(diagnostics[0].span.start, src.find("A : C").unwrap() + 4);
-        assert_eq!(
-            diagnostics[0].related[0].span.start,
-            src.find("C : B").unwrap() + 4
-        );
-        assert_eq!(
-            diagnostics[0].related[1].span.start,
-            src.find("B : A").unwrap() + 4
-        );
-    }
-
-    #[test]
-    fn reports_each_of_two_cycles_and_no_chain_into_them() {
-        let src = "class A : B\nclass B : A\nclass C : C\nclass D : A\nclass E : D\nclass F : E";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-        assert_eq!(
-            messages,
-            ["`A` is a subclass of itself", "`C` is its own superclass"]
-        );
-    }
-
-    #[test]
-    fn a_tree_or_a_chain_to_an_unknown_class_is_no_cycle() {
-        let src =
-            "class R\nclass A : R\nclass B : A\nclass C : A\nclass D : B\nclass E : Z\nclass F : E";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-        assert_eq!(messages, ["`Z` is not defined"]);
-    }
-
-    #[test]
-    fn only_the_first_definition_of_a_class_has_a_superclass() {
-        // The second B, a duplicate, would close a cycle.
-        let src = "class A : B\nclass B\nclass B : A";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-        assert_eq!(messages, ["`B` is already defined as a class"]);
-    }
-
-    #[test]
-    fn walks_a_deep_chain_and_cycle_without_recursion() {
-        // A recursive walk would overflow the test thread's stack here.
-        let depth = 100_000;
-        // The first walk starts at the deep end and runs the whole chain.
-        let mut src = format!("class Y : C{}\n", depth - 1);
-        for i in (1..depth).rev() {
-            src.push_str(&format!("class C{i} : C{}\n", i - 1));
-        }
-        src.push_str("class C0 : X\nclass X : C0\n");
-        let (spec, _) = entail_dsl::parse(&src);
-        let diagnostics = one_file(&spec);
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].message, "`C0` is a subclass of itself");
-    }
-
-    /// The ontology the requirement tests below use.
-    const TERMS: &str = "class Device\nclass Thermostat : Device\nclass Probe : Thermostat\n\
-                         class Reading\nclass Fast : Reading\nclass Error\n\
-                         state Health of Device = Healthy | Faulted\n\
-                         state Mode of Thermostat = Idle | Heating\nstate Tip of Probe = Hot\n\
-                         event Arrives\nfeature Display\n\
-                         action log(Reading)\naction shut-down\n";
-
-    /// The diagnostics for `reqs` after [`TERMS`], each as its message and
-    /// the text at its span.
-    fn terms(reqs: &str) -> Vec<(String, String)> {
-        let src = format!("{TERMS}{reqs}");
-        checked(&src)
-            .into_iter()
-            .map(|d| (d.message, src[d.span].to_string()))
+            .map(|d| (d.message.clone(), src[d.span.clone()].to_string()))
             .collect()
     }
 
@@ -1215,405 +1106,682 @@ mod tests {
         (message.to_string(), at.to_string())
     }
 
-    #[test]
-    fn every_ears_pattern_with_good_terms_has_no_problems() {
-        let reqs = "requirement A { the Thermostat shall not log Reading }\n\
-                    #[note = \"note\"] requirement B { when Arrives the Probe shall log Fast }\n\
-                    requirement C { while the Probe is Hot and Probe is Heating and Probe is Faulted \
-                            the Device shall not shut-down }\n\
-                    requirement D { if Arrives then the Thermostat shall shut-down }\n\
-                    requirement E { where Display while Device is Healthy when Arrives \
-                            the Thermostat shall log Reading }";
-        assert_eq!(terms(reqs), []);
+    /// A thermostat with an optional display, which holds a required light,
+    /// which holds an optional bulb.
+    const ONTOLOGY: &str = "enum Health = Healthy | Faulted\nenum Message = Reading | Error\n\
+                            object Thermostat {\n  health: Health\n  mode = Idle | Heating\n  \
+                            on reading()\n  log(Message)\n  heat()\n  has display?: Display\n}\n\
+                            object Display {\n  screen = Lit | Dark\n  show(Message)\n  on press()\n  has light: Light\n}\n\
+                            object Light {\n  glow = Dim | Bright\n  has bulb?: Bulb\n}\n\
+                            object Bulb {\n  on blow()\n  life = New | Worn\n}\n";
+
+    /// `ONTOLOGY`, a subject line, and `rest`.
+    fn spec(subject: &str, rest: &str) -> String {
+        format!("{ONTOLOGY}subject {subject}\n{rest}")
     }
 
     #[test]
-    fn each_place_needs_its_kind_of_term() {
-        let reqs = "requirement A { where Device while Mode is Idle when Display \
-                            the Arrives shall Reading Error }\n\
-                    requirement B { if Thermostat then the Ghost shall log Display }\n\
-                    requirement C { the Thermostat shall not Nothing Error }";
-        assert_eq!(
-            terms(reqs),
-            [
-                pair("`Device` is a class, not a feature", "Device"),
-                pair("`Mode` is a state group, not a class", "Mode"),
-                pair("`Display` is a feature, not an event", "Display"),
-                pair("`Arrives` is an event, not a class", "Arrives"),
-                pair("`Reading` is a class, not an action", "Reading"),
-                pair("`Thermostat` is a class, not an event", "Thermostat"),
-                pair("`Ghost` is not defined", "Ghost"),
-                pair("`Display` is a feature, not a class", "Display"),
-                pair("`Nothing` is not defined", "Nothing"),
-            ]
+    fn every_kind_of_term_in_its_place_has_no_problems() {
+        let src = spec(
+            "Thermostat",
+            "object Display\n\
+             invariant A { while Thermostat is Idle the Thermostat shall be Healthy }\n\
+             requirement B { when reading the Thermostat shall log Reading }\n\
+             requirement C { if Thermostat.reading then the Thermostat shall heat }\n\
+             requirement D { where Display while Display is Lit and Thermostat is Faulted \
+             when Display.press the Thermostat shall not be Heating }\n\
+             requirement E { while Thermostat is Heating the Thermostat shall not heat }",
         );
-        // The action is wrong, so its object is only checked as a class.
-        let src = format!("{TERMS}requirement A {{ the Device shall not Reading Error }}");
-        let diagnostics = checked(&src);
-        assert_eq!(diagnostics[0].label, "expected an action");
-        assert_eq!(&src[diagnostics[0].related[0].span.clone()], "Reading");
-        assert_eq!(diagnostics[0].related[0].label, "defined here");
-        assert_eq!(
-            diagnostics[0].related[0].span.start,
-            src.find("Reading").unwrap()
-        );
-        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(checked(&src), []);
     }
 
     #[test]
-    fn a_state_response_is_its_systems() {
-        let reqs = "requirement A { when Arrives the Probe shall be Faulted }\n\
-                    invariant B { the Probe shall be Hot }\n\
-                    invariant C { the Device shall be Heating }\n\
-                    requirement D { when Arrives the Thermostat shall be Hot }\n\
-                    invariant F { the Thermostat shall not be Idle }\n\
-                    invariant H { the Arrives shall be Idle }";
-        assert_eq!(
-            terms(reqs),
-            [
-                pair("`Heating` is not a state of `Device`", "Heating"),
-                pair("`Hot` is not a state of `Thermostat`", "Hot"),
-                pair("`Arrives` is an event, not a class", "Arrives"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_shall_be_value_is_checked_against_the_system() {
-        let src = format!("{TERMS}invariant A {{ the Device shall be Heating }}");
-        assert_eq!(
-            shown(&src, &checked(&src)),
-            [
-                line(
-                    "`Heating` is not a state of `Device`",
-                    "Heating",
-                    "expected a state of the system or of a class above it"
-                ),
-                line("", "Device", "the system is defined here"),
-            ]
-        );
-    }
-
-    #[test]
-    fn labels_say_what_each_place_needs() {
-        let reqs = "requirement A { where X while Y is Idle when Z the W shall V U }\nrequirement B { if T then \
-                    the Device shall shut-down }";
-        let src = format!("{TERMS}{reqs}");
-        let labels: Vec<(String, String)> = checked(&src)
-            .into_iter()
-            .map(|d| (src[d.span].to_string(), d.label))
-            .collect();
-        let expected = [
-            ("X", "expected a feature"),
-            ("Y", "a state's subject must be a class"),
-            ("Z", "expected an event"),
-            ("W", "the system must be a class"),
-            ("V", "expected an action"),
-            ("U", "an action's object must be a class"),
-            ("T", "expected an event"),
-        ];
-        let expected: Vec<(String, String)> = expected
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect();
-        assert_eq!(labels, expected);
-    }
-
-    #[test]
-    fn an_object_is_given_exactly_when_the_action_takes_one() {
-        let src = format!(
-            "{TERMS}requirement A {{ the Device shall not shut-down Reading }}\n\
-             requirement B {{ the Device shall not log }}"
-        );
-        assert_eq!(
-            shown(&src, &checked(&src)),
-            [
-                line(
-                    "`shut-down` takes no object",
-                    "Reading",
-                    "remove this object"
-                ),
-                line("", "shut-down", "defined without an object here"),
-                line(
-                    "`log` needs an object",
-                    "log",
-                    "add the object it acts on after it"
-                ),
-                line("", "Reading", "it takes this class"),
-            ]
-        );
-        let diagnostics = checked(&src);
-        assert_eq!(
-            diagnostics[0].related[0].span.start,
-            src.find("shut-down\n").unwrap()
-        );
-        assert_eq!(
-            diagnostics[1].related[0].span.start,
-            src.find("Reading)").unwrap()
-        );
-    }
-
-    #[test]
-    fn an_object_is_the_class_the_action_takes_or_below_it() {
-        // `Reading` itself and `Fast` below it are fine. `Error` is entered
-        // just after `Fast`'s walk ends, and `Device` just before.
-        let reqs = "requirement A { the Device shall not log Reading }\nrequirement B { the Device shall not log Fast }\n\
-                    requirement C { the Device shall not log Error }\nrequirement D { the Device shall not log Probe }";
-        let src = format!("{TERMS}{reqs}");
-        let diagnostics = checked(&src);
-        assert_eq!(
-            shown(&src, &diagnostics),
-            [
-                line(
-                    "`Error` is not the class `log` takes, or a subclass of it",
-                    "Error",
-                    "expected the action's class or a subclass"
-                ),
-                line("", "Reading", "the action takes this class"),
-                line(
-                    "`Probe` is not the class `log` takes, or a subclass of it",
-                    "Probe",
-                    "expected the action's class or a subclass"
-                ),
-                line("", "Reading", "the action takes this class"),
-            ]
-        );
-        assert_eq!(
-            diagnostics[0].related[0].span.start,
-            src.find("Reading)").unwrap()
-        );
-        // A superclass of the class taken is not one.
-        let src = "class R\nclass S : R\naction go(S)\nrequirement A { the R shall not go R }";
-        assert_eq!(
-            checked(src)[0].message,
-            "`R` is not the class `go` takes, or a subclass of it"
-        );
-    }
-
-    #[test]
-    fn a_class_in_or_below_a_cycle_is_not_checked_as_an_object() {
-        // The cycle is flagged, and nothing about objects or states.
-        let src = "class A : B\nclass B : A\nclass C : A\nclass R\nstate M of R = On\n\
-                   action take-a(A)\naction take-r(R)\n\
-                   requirement X { the R shall not take-a R }\nrequirement Y { the R shall not take-r C }\n\
-                   requirement Z { while C is On the R shall not take-r R }";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-        assert_eq!(messages, ["`A` is a subclass of itself"]);
-    }
-
-    #[test]
-    fn a_state_is_its_subjects_or_a_superclasss() {
-        let src = format!(
-            "{TERMS}requirement A {{ while Device is Idle and Thermostat is Hot and Reading is Idle \
-             the Device shall not shut-down }}"
-        );
-        let diagnostics = checked(&src);
-        let label = "expected a state of the subject or of a class above it";
-        assert_eq!(
-            shown(&src, &diagnostics),
-            [
-                line("`Idle` is not a state of `Device`", "Idle", label),
-                line("", "Device", "the subject is defined here"),
-                line("`Hot` is not a state of `Thermostat`", "Hot", label),
-                line("", "Thermostat", "the subject is defined here"),
-                line("`Idle` is not a state of `Reading`", "Idle", label),
-                line("", "Reading", "the subject is defined here"),
-            ]
-        );
-        let class = |name: &str| src.find(&format!("class {name}")).unwrap() + 6;
-        let related: Vec<usize> = diagnostics
-            .iter()
-            .map(|d| d.related[0].span.start)
-            .collect();
-        assert_eq!(
-            related,
-            [class("Device"), class("Thermostat"), class("Reading")]
-        );
-    }
-
-    #[test]
-    fn a_subclass_cannot_reuse_a_group_name_or_value_from_above() {
-        // `Sub` comes before its superclasses, so a walk that started at
-        // it would not see theirs. `Mode` is flagged once, values and all.
-        let src = "class Sub : Mid\nclass Mid : Top\nclass Top\n\
-                   state Mode of Top = Idle | Busy | Away\nstate Power of Mid = On | Off\n\
-                   state Mode of Sub = Idle | Busy\nstate Lamp of Sub = Lit | On | Away | Idle";
+    fn objects_and_enums_share_one_namespace() {
+        let src = "object X {}\nenum X = A\nenum Y = B\nobject Y {}\nobject X {}";
+        let at: Vec<usize> = src.match_indices('X').map(|(i, _)| i).collect();
         let diagnostics = checked(src);
+        let starts: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
+        assert_eq!(starts, [at[1], src.rfind('Y').unwrap(), at[2]]);
+        assert_eq!(
+            shown(src, &diagnostics[..2]),
+            [
+                line(
+                    "`X` is already defined as an object",
+                    "X",
+                    "rename or remove this definition"
+                ),
+                line("", "X", "first defined here"),
+                line(
+                    "`Y` is already defined as an enum",
+                    "Y",
+                    "rename or remove this definition"
+                ),
+                line("", "Y", "first defined here"),
+            ]
+        );
+        assert_eq!(diagnostics[0].related[0].span.start, at[0]);
+        // A duplicate's properties are not checked.
+        assert_eq!(checked("object X {}\nobject X { m: Ghost }").len(), 1);
+    }
+
+    #[test]
+    fn properties_and_values_are_unique_where_they_are_scoped() {
+        let src = "enum E = A | B | A\nobject O { m = X | Y\nn = Z | X\nm = W }\n\
+                   object P { m = X | A }";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line(
+                    "`A` is already a value of this enum",
+                    "A",
+                    "rename or remove this value"
+                ),
+                line("", "A", "first defined here"),
+                line(
+                    "`X` is already a value of this object",
+                    "X",
+                    "a value must be unique among an object's state groups"
+                ),
+                line("", "X", "first defined here"),
+                line(
+                    "`m` is already a property of this object",
+                    "m",
+                    "rename or remove this property"
+                ),
+                line("", "m", "first defined here"),
+            ]
+        );
+        // The repeats point at the first of each.
+        let d = checked(src);
+        assert_eq!(d[0].related[0].span.start, src.find('A').unwrap());
+        assert_eq!(d[1].span.start, src.rfind("X\nm").unwrap());
+        assert_eq!(d[1].related[0].span.start, src.find("X |").unwrap());
+        // Each object and enum has its own values.
+        assert_eq!(checked("enum E = A\nenum F = A\nobject O { m = A }"), []);
+    }
+
+    #[test]
+    fn a_state_group_shares_no_value_with_another_of_its_object() {
+        let src = "enum E = A | B\nenum F = C | B | A\n\
+                   object O { m = X | B\nn: E\no: E\np: F\nq = A }";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line(
+                    "`E` shares a value with another state group of this object",
+                    "E",
+                    "a value must be unique among an object's state groups"
+                ),
+                line("", "B", "this value"),
+                line("", "B", "is already a value of the object here"),
+                line(
+                    "this object already has a state group of `E`",
+                    "E",
+                    "a value must be unique among an object's state groups, so use one \
+                     group of each enum"
+                ),
+                line("", "E", "first used here"),
+                line(
+                    "`F` shares a value with another state group of this object",
+                    "F",
+                    "a value must be unique among an object's state groups"
+                ),
+                line("", "B", "this value"),
+                line("", "B", "is already a value of the object here"),
+                line(
+                    "`A` is already a value of this object",
+                    "A",
+                    "a value must be unique among an object's state groups"
+                ),
+                line("", "A", "first defined here"),
+            ]
+        );
+        let d = checked(src);
+        // `n`'s `B` is the enum's, which clashes with `m`'s own.
+        let m = src.find("X | B").unwrap() + 4;
+        assert_eq!(d[0].related[0].span.start, src.find('B').unwrap());
+        assert_eq!(d[0].related[1].span.start, m);
+        assert_eq!(d[1].related[0].span.start, src.find("n: E").unwrap() + 3);
+        // `F`'s first clash is `B`, which `m` has; its `A` came with `E`.
+        assert_eq!(d[2].related[0].span.start, src.find("C | B").unwrap() + 4);
+        assert_eq!(d[2].related[1].span.start, m);
+        assert_eq!(d[3].related[0].span.start, src.find("A |").unwrap());
+        // Another object may use the same enum and values.
+        assert_eq!(
+            checked("enum E = A\nobject O { m: E }\nobject P { m: E\nn = B }"),
+            []
+        );
+    }
+
+    #[test]
+    fn each_type_must_be_the_kind_its_place_needs() {
+        let src = "enum E = V\nobject O {}\nobject P { a: O\nhas b: E\nc(O)\nd: Ghost\n\
+                   has e?: V\nf(E)\nhas g: O }";
+        let state = "a state group's type must be an enum; write `has` before the property \
+                     for a component";
+        let component = "a component must be an object; remove `has` for a state typed by an \
+                         enum";
+        let argument = "an action takes a value of an enum";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line("`O` is an object, not an enum", "O", state),
+                line("", "O", "defined here"),
+                line("`E` is an enum, not an object", "E", component),
+                line("", "E", "defined here"),
+                line("`O` is an object, not an enum", "O", argument),
+                line("", "O", "defined here"),
+                line("`Ghost` is not defined", "Ghost", state),
+                line("`V` is a value, not an object", "V", component),
+                line("", "V", "defined here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_object_is_a_component_of_one_owner() {
+        let src = "object A { has c: C }\nobject B { has c?: C }\nobject C {}";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [
+                line(
+                    "`C` is already a component of another object",
+                    "C",
+                    "an object is a component of one owner; define another object for this one"
+                ),
+                line("", "C", "first a component here"),
+            ]
+        );
+        assert_eq!(
+            checked(src)[0].span.start,
+            src.rfind("C }\nobject").unwrap()
+        );
+        // Its first owner counts: the second's `?` does not make it optional.
+        let src = format!(
+            "{src}\nsubject A\nobject C\n\
+                           requirement R {{ while C is X the A shall not y }}"
+        );
+        let messages: Vec<String> = checked(&src).into_iter().map(|d| d.message).collect();
+        assert!(
+            !messages.iter().any(|m| m.contains("optional")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn reports_a_cycle_of_components_once_at_its_first_object() {
+        let src = "object A { has a: A }";
+        assert_eq!(
+            shown(src, &checked(src)),
+            [line(
+                "`A` is a component of itself",
+                "A",
+                "an object cannot have itself as a component"
+            )]
+        );
+        let src =
+            "object Z {}\nobject B { has c: C }\nobject C { has d: D }\nobject D { has b: B }";
+        let diagnostics = checked(src);
+        // The labels go up the owners: `D` has `B`, `C` has `D`, and so on.
         assert_eq!(
             shown(src, &diagnostics),
             [
                 line(
-                    "`Mode` is already a state group of a superclass",
-                    "Mode",
-                    "rename this group, or use the superclass's"
+                    "`B` is a component of itself",
+                    "B",
+                    "this component leads back to `B`"
                 ),
-                line("", "Mode", "first defined here"),
-                line(
-                    "`On` is already a state of a superclass",
-                    "On",
-                    "a value must be unique among its owner's and superclasses' states"
-                ),
-                line("", "On", "first defined here"),
-                line(
-                    "`Away` is already a state of a superclass",
-                    "Away",
-                    "a value must be unique among its owner's and superclasses' states"
-                ),
-                line("", "Away", "first defined here"),
-                // Also in the flagged `Mode` of its own class, so it gets
-                // only the diagnostic for that.
-                line(
-                    "`Idle` is already a state of this owner",
-                    "Idle",
-                    "a value must be unique among its owner's state groups"
-                ),
-                line("", "Idle", "first defined here"),
+                line("", "D", "`C` has `D`"),
+                line("", "C", "`B` has `C`"),
             ]
         );
-        assert_eq!(diagnostics[0].span.start, src.rfind("Mode").unwrap());
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].span.start, src.rfind('B').unwrap());
+        // A chain into a cycle, or to an object no one has, is no cycle.
+        let src = "object B { has c: C\nhas a: A }\nobject C { has b: B }\nobject A {}";
+        assert_eq!(checked(src).len(), 1);
         assert_eq!(
-            diagnostics[0].related[0].span.start,
-            src.find("Mode").unwrap()
-        );
-        assert_eq!(
-            diagnostics[1].related[0].span.start,
-            src.find("On").unwrap()
-        );
-        assert_eq!(
-            diagnostics[2].related[0].span.start,
-            src.find("Away").unwrap()
+            checked("object A { has b: B }\nobject B { has c: C }\nobject C {}"),
+            []
         );
     }
 
     #[test]
-    fn siblings_and_their_children_may_share_names() {
-        // Each walk takes its class's names out of scope as it leaves.
-        let src = "class Top\nclass A : Top\nclass B : Top\nclass C : A\nclass D : B\n\
-                   state G of A = X\nstate X of B = G\nstate G of B = Y\nstate G of D = Z\n\
-                   state H of C = Y\nstate H of D = X | Y";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
+    fn walks_a_deep_chain_and_cycle_without_recursion() {
+        let n = 20_000;
+        let mut src = String::new();
+        for i in 0..n {
+            src.push_str(&format!("object O{i} {{ has c: O{} }}\n", i + 1));
+        }
+        src.push_str(&format!("object O{n} {{ has c?: O0 }}\n"));
+        let diagnostics = checked(&src);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].related.len(), n);
+        // The same chain with an end walks down without recursion too, and
+        // finds the optional component at its foot.
+        let src = src.replace(&format!("object O{n} {{ has c?: O0 }}\n"), "")
+            + &format!(
+                "object O{n} {{ has d?: D }}\nobject D {{ m = X }}\nsubject O0\n\
+                        object D\nrequirement R {{ while D is X the O0 shall not y }}"
+            );
+        let d = checked(&src);
         assert_eq!(
-            messages,
+            d.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
             [
-                "`G` is already a state group of a superclass",
-                "`Y` is already a state of a superclass"
+                "`D` is optional, so this requirement needs `where D`",
+                "`y` is not an action of `O0`"
             ]
         );
-        let diagnostics = checked(src);
-        assert_eq!(diagnostics[0].span.start, src.find("G of D").unwrap());
-        assert_eq!(diagnostics[1].span.start, src.rfind('Y').unwrap());
+    }
+
+    #[test]
+    fn a_spec_file_names_one_subject_and_the_objects_it_reads() {
+        let src = format!("{ONTOLOGY}requirement R {{ when reading the Thermostat shall heat }}");
+        assert_eq!(
+            shown(&src, &checked(&src)),
+            [line(
+                "this file has no `subject` line",
+                "Thermostat",
+                "add `subject Thermostat` after the imports, to name what its requirements \
+                 are about"
+            )]
+        );
+        // With no requirements, no subject is needed.
+        assert_eq!(checked(ONTOLOGY), []);
+        let src = spec(
+            "Thermostat",
+            "subject Display\nsubject Health\nobject Ghost\nobject Message\n\
+             requirement R { while Display is Lit the Thermostat shall heat }",
+        );
+        assert_eq!(
+            brief(&src),
+            [
+                pair("a spec file has one subject", "Display"),
+                pair("`Health` is an enum, not an object", "Health"),
+                pair("a spec file has one subject", "Health"),
+                pair("`Ghost` is not defined", "Ghost"),
+                pair("`Message` is an enum, not an object", "Message"),
+                pair("`Display` is not named in this file", "Display"),
+                pair(
+                    "`Display` is optional, so this requirement needs `where Display`",
+                    "Display"
+                ),
+            ]
+        );
+        let d = checked(&src);
+        assert_eq!(
+            d[0].label,
+            "move the requirements about `Display` to a file of their own"
+        );
+        assert_eq!(&src[d[0].related[0].span.clone()], "Thermostat");
+        assert_eq!(d[0].related[0].label, "the file's subject");
+        assert_eq!(d[5].label, "add `object Display` after the subject");
+    }
+
+    #[test]
+    fn only_the_subject_is_made_to_do_or_be_something() {
+        let src = spec(
+            "Thermostat",
+            "object Display\nrequirement R { when reading the Display shall show Ghost }\n\
+             requirement S { when reading the Message shall show Ghost }",
+        );
+        let diagnostics = checked(&src);
+        assert_eq!(
+            shown(&src, &diagnostics[..1]),
+            [
+                line(
+                    "`Display` is not this file's subject",
+                    "Display",
+                    "a requirement makes only its file's subject do or be something"
+                ),
+                line("", "Thermostat", "the subject is named here"),
+            ]
+        );
+        // Neither response is checked further: one mistake, one diagnostic.
+        assert_eq!(
+            brief(&src)[1..],
+            [pair("`Message` is an enum, not an object", "Message")]
+        );
+        // A subject line that names no object checks no response.
+        let src = spec(
+            "Ghost",
+            "requirement R { when reading the Thermostat shall fly }",
+        );
+        assert_eq!(brief(&src), [pair("`Ghost` is not defined", "Ghost")]);
+    }
+
+    #[test]
+    fn a_while_value_is_a_state_of_its_object() {
+        let src = spec(
+            "Thermostat",
+            "object Display\nobject Light\n\
+             requirement R { where Display while Thermostat is Healthy and Light is Idle \
+             and Display is Dim and Message is Reading the Thermostat shall not heat }",
+        );
+        assert_eq!(
+            shown(&src, &checked(&src)),
+            [
+                line(
+                    "`Idle` is not a state of `Light`",
+                    "Idle",
+                    "expected a value of one of its state groups"
+                ),
+                line("", "Light", "the object is defined here"),
+                line(
+                    "`Dim` is not a state of `Display`",
+                    "Dim",
+                    "expected a value of one of its state groups"
+                ),
+                line("", "Display", "the object is defined here"),
+                line(
+                    "`Message` is an enum, not an object",
+                    "Message",
+                    "a state's subject must be an object"
+                ),
+                line("", "Message", "defined here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trigger_is_an_event_of_the_object_it_names() {
+        let src = spec(
+            "Thermostat",
+            "object Display\n\
+             requirement A { when heat the Thermostat shall log Reading }\n\
+             requirement B { when press the Thermostat shall log Reading }\n\
+             requirement C { where Display when Display.reading the Thermostat shall heat }\n\
+             requirement D { where Display if Display.light then the Thermostat shall heat }\n\
+             requirement E { when Message.x the Thermostat shall heat }",
+        );
+        let short = "declare it with `on press()` in the subject's block, or write \
+                     `Owner.press` for another object's event";
+        let declared = "a trigger names an event, declared with `on` in its object's block";
+        assert_eq!(
+            shown(&src, &checked(&src)),
+            [
+                line("`heat` is an action, not an event", "heat", declared),
+                line("", "heat", "defined here"),
+                line(
+                    "`press` is not an event of this file's subject",
+                    "press",
+                    short
+                ),
+                line("", "Thermostat", "the object is defined here"),
+                line(
+                    "`reading` is not an event of `Display`",
+                    "reading",
+                    "expected an event declared with `on` in its object's block"
+                ),
+                line("", "Display", "the object is defined here"),
+                line("`light` is a component, not an event", "light", declared),
+                line("", "light", "defined here"),
+                line(
+                    "`Message` is an enum, not an object",
+                    "Message",
+                    "a trigger's object must be an object"
+                ),
+                line("", "Message", "defined here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_response_is_an_action_or_a_state_of_the_subject() {
+        let src = spec(
+            "Thermostat",
+            "requirement A { when reading the Thermostat shall show Reading }\n\
+             requirement B { when reading the Thermostat shall mode }\n\
+             requirement C { when reading the Thermostat shall heat Reading }\n\
+             requirement D { when reading the Thermostat shall log }\n\
+             requirement E { when reading the Thermostat shall log Healthy }\n\
+             requirement F { when reading the Thermostat shall be Dim }",
+        );
+        assert_eq!(
+            shown(&src, &checked(&src)),
+            [
+                line(
+                    "`show` is not an action of `Thermostat`",
+                    "show",
+                    "expected an action declared in the subject's block"
+                ),
+                line("", "Thermostat", "the subject is defined here"),
+                line(
+                    "`mode` is a state group, not an action",
+                    "mode",
+                    "expected an action declared in the subject's block"
+                ),
+                line("", "mode", "defined here"),
+                line("`heat` takes no argument", "Reading", "remove this"),
+                line("", "heat", "defined without one here"),
+                line(
+                    "`log` needs a value",
+                    "log",
+                    "add a value of its enum after it"
+                ),
+                line("", "Message", "it takes this enum"),
+                line(
+                    "`Healthy` is not a value `log` takes",
+                    "Healthy",
+                    "expected a value of the action's enum"
+                ),
+                line("", "Message", "it takes this enum"),
+                line(
+                    "`Dim` is not a state of `Thermostat`",
+                    "Dim",
+                    "expected a value of one of the subject's state groups"
+                ),
+                line("", "Thermostat", "the subject is defined here"),
+            ]
+        );
+        // An argument whose enum is not defined is flagged only there.
+        let src = "object T { log(Ghost) }\nsubject T\n\
+                   requirement A { when e the T shall log X }";
+        assert_eq!(
+            brief(src),
+            [
+                pair("`Ghost` is not defined", "Ghost"),
+                pair("`e` is not an event of this file's subject", "e"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_requirement_says_where_for_each_optional_object_it_names() {
+        let req = |subject: &str, objects: &str, body: &str| {
+            let src = spec(subject, &format!("{objects}\nrequirement R {{ {body} }}"));
+            brief(&src)
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect::<Vec<String>>()
+        };
+        let needs =
+            |name: &str| format!("`{name}` is optional, so this requirement needs `where {name}`");
+        // The subject counts as a `where`, and so does everything above it.
+        assert_eq!(
+            req(
+                "Bulb",
+                "object Display\nobject Light",
+                "while Display is Lit and Light \
+                 is Dim when blow the Bulb shall be Worn"
+            ),
+            Vec::<String>::new()
+        );
+        // Elsewhere each optional object needs one, said once per object.
+        assert_eq!(
+            req(
+                "Thermostat",
+                "object Light\nobject Bulb",
+                "while Light is Dim and Light \
+                 is Bright and Bulb is New when Bulb.blow the Thermostat shall heat"
+            ),
+            [needs("Light"), needs("Bulb")]
+        );
+        // `where Bulb` covers the Light above it, but `where Light` does not
+        // cover the optional Bulb below.
+        assert_eq!(
+            req(
+                "Thermostat",
+                "object Light\nobject Bulb",
+                "where Bulb while Light is Dim \
+                 when Bulb.blow the Thermostat shall heat"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            req(
+                "Thermostat",
+                "object Light\nobject Bulb",
+                "where Light while Light is Dim \
+                 and Bulb is New the Thermostat shall not heat"
+            ),
+            [needs("Bulb")]
+        );
+        // A required component below an optional one goes with it.
+        assert_eq!(
+            req(
+                "Thermostat",
+                "object Light",
+                "where Display while Light is Dim \
+                 the Thermostat shall not heat"
+            ),
+            Vec::<String>::new()
+        );
+        // A `where` must name something optional.
+        assert_eq!(
+            req(
+                "Display",
+                "",
+                "where Thermostat when press the Display shall show Error"
+            ),
+            ["`Thermostat` is in every product, so `where` cannot depend on it"]
+        );
+        // A `where` beside a subject below it adds nothing, but is allowed.
+        assert_eq!(
+            req("Bulb", "", "where Display when blow the Bulb shall be Worn"),
+            Vec::<String>::new()
+        );
+        // A sibling entered just after an optional component's subtree does
+        // not cover it.
+        let src = "object T { has d?: D\nhas e?: E\nheat() }\nobject D { m = X }\n\
+                   object E {}\nsubject T\nobject D\n\
+                   requirement R { where E while D is X the T shall not heat }";
+        assert_eq!(
+            brief(src),
+            [pair(
+                "`D` is optional, so this requirement needs `where D`",
+                "D"
+            )]
+        );
+        let src = spec(
+            "Thermostat",
+            "object Light\n\
+                       requirement R { while Light is Dim the Thermostat shall not heat }",
+        );
+        let d = checked(&src);
+        assert_eq!(&src[d[0].span.clone()], "Light");
+        assert_eq!(
+            d[0].label,
+            "add `where Light`, so it applies only in products with it"
+        );
+    }
+
+    #[test]
+    fn a_where_in_a_cycle_is_not_flagged_again() {
+        let src = "object A { has b: B }\nobject B { has a: A }\nsubject A\n\
+                   requirement R { where B the A shall not x }";
+        assert_eq!(
+            brief(src)
+                .iter()
+                .map(|(m, _)| m.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "`A` is a component of itself",
+                "`x` is not an action of `A`"
+            ]
+        );
     }
 
     #[test]
     fn many_failing_references_do_not_repeat_a_long_name() {
-        // A message per reference may name only text at that reference.
-        let n = 2000;
-        let long = "O".repeat(n);
-        let mut src = format!(
-            "class {long}\nclass C : {long}\nclass R\nstate S{long} of {long} = A\n\
-             action go({long})\naction stop\n"
-        );
-        for i in 0..n {
+        // Each diagnostic names only text at its reference, so the total
+        // grows with the input, not with references times a long name.
+        let long = "L".repeat(4_000);
+        let mut src = format!("enum {long} = V | W\nobject O {{ has o: P }}\n");
+        for i in 0..200 {
             src.push_str(&format!(
-                "requirement R{i} {{ while C is B the C shall not go R }}\nrequirement Q{i} {{ the R shall not go }}\n"
+                "object P{i} {{ a: {long}\nb: {long}\nhas o: P }}\n"
             ));
         }
-        let diagnostics = checked(&src);
-        assert_eq!(diagnostics.len(), 3 * n);
-        let text: usize = diagnostics
+        src.push_str("object P {}\n");
+        let total: usize = checked(&src)
             .iter()
             .map(|d| {
-                let related: usize = d.related.iter().map(|r| r.label.len()).sum();
-                d.message.len() + d.label.len() + related
+                d.message.len()
+                    + d.label.len()
+                    + d.related.iter().map(|r| r.label.len()).sum::<usize>()
             })
             .sum();
-        assert!(text <= 64 * src.len(), "{text} bytes for {}", src.len());
-    }
-
-    #[test]
-    fn walks_a_deep_chain_down_without_recursion() {
-        // A value at the top, used and reused at the bottom.
-        let depth = 100_000;
-        let mut src = String::from("class C0\nstate M of C0 = On\n");
-        for i in 1..depth {
-            src.push_str(&format!("class C{i} : C{}\n", i - 1));
-        }
-        let last = depth - 1;
-        src.push_str(&format!(
-            "state N of C{last} = On\naction go(C0)\n\
-             requirement A {{ while C{last} is On the C{last} shall go C{last} }}\n"
-        ));
-        let (spec, _) = entail_dsl::parse(&src);
-        let messages: Vec<String> = one_file(&spec).into_iter().map(|d| d.message).collect();
-        assert_eq!(messages, ["`On` is already a state of a superclass"]);
-    }
-
-    #[test]
-    fn a_flagged_groups_values_are_still_states_of_its_owner() {
-        // Each group is flagged once, and a `while` still finds its values.
-        let src = "class Top\nstate Mode of Top = Idle\nclass Sub : Top\n\
-                   state Mode of Sub = Fresh\nstate Lamp of Top = Lit\nstate Lamp of Top = Dim\n\
-                   action go\nrequirement A { while Sub is Fresh and Top is Dim the Sub shall not go }\n\
-                   requirement B { while Top is Fresh the Top shall not go }";
-        let messages: Vec<String> = checked(src).into_iter().map(|d| d.message).collect();
-        assert_eq!(
-            messages,
-            [
-                "`Mode` is already a state group of a superclass",
-                "`Lamp` is already a state group of this owner",
-                "`Fresh` is not a state of `Top`",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_state_value_in_another_place_says_it_is_a_state_value() {
-        let src = "class T\nstate M of T = Idle\nclass U\nstate N of U = Idle\nclass S : Idle\n\
-                   action go\nrequirement A { while Idle is On when Idle the Idle shall go }";
-        let diagnostics = checked(src);
-        let first = src.find("Idle").unwrap();
-        let shown: Vec<(&str, &str, usize)> = diagnostics
-            .iter()
-            .map(|d| {
-                (
-                    d.message.as_str(),
-                    d.label.as_str(),
-                    d.related[0].span.start,
-                )
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                (
-                    "`Idle` is a state value, not a class",
-                    "a superclass must be a class",
-                    first
-                ),
-                (
-                    "`Idle` is a state value, not a class",
-                    "a state's subject must be a class",
-                    first
-                ),
-                (
-                    "`Idle` is a state value, not an event",
-                    "expected an event",
-                    first
-                ),
-                (
-                    "`Idle` is a state value, not a class",
-                    "the system must be a class",
-                    first
-                ),
-            ]
-        );
         assert!(
-            diagnostics
-                .iter()
-                .all(|d| d.related[0].label == "defined here")
+            total < src.len(),
+            "{total} bytes of diagnostics for {}",
+            src.len()
         );
-        // A name that is a class as well as a value is the class.
-        let src = "class Idle\nclass T\nstate M of T = Idle\naction go\nrequirement A { the Idle shall not go }";
-        assert_eq!(checked(src), []);
+    }
+
+    #[test]
+    fn each_reference_links_to_what_it_names() {
+        let src = spec(
+            "Thermostat",
+            "object Display\n\
+             requirement R { where Display while Display is Lit and Thermostat is Healthy \
+             when Display.press the Thermostat shall log Error }\n\
+             requirement S { when reading the Thermostat shall be Idle }",
+        );
+        let (spec, _) = entail_dsl::parse(&src);
+        let file = File {
+            module: None,
+            definitions: &spec.definitions,
+            requirements: &spec.requirements,
+            subjects: &spec.subjects,
+            named: &spec.named,
+            imports: Vec::new(),
+            incomplete: false,
+        };
+        let (found, links) = check(&[file]);
+        assert_eq!(found, []);
+        let mut shown: Vec<(&str, usize)> = links
+            .iter()
+            .map(|(_, l)| (&src[l.span.clone()], l.target.start))
+            .collect();
+        shown.sort_by_key(|&(_, target)| target);
+        shown.dedup();
+        let def = |text: &str| src.find(text).unwrap();
+        let object = |name: &str| src.find(&format!("object {name} {{")).unwrap() + 7;
+        let expected = [
+            ("Health", def("Health")),
+            ("Healthy", def("Healthy")),
+            ("Message", def("Message")),
+            ("Error", def("Error")),
+            ("Thermostat", def("Thermostat")),
+            ("Idle", def("Idle")),
+            ("reading", def("reading")),
+            ("log", def("log")),
+            ("Display", object("Display")),
+            ("press", def("press")),
+            ("Light", object("Light")),
+            ("Lit", def("Lit")),
+            ("Bulb", object("Bulb")),
+        ];
+        for item in expected {
+            assert!(shown.contains(&item), "{item:?} in {shown:?}");
+        }
+        // Every reference after the ontology links somewhere: the two
+        // lines, ten names in `R`, and three in `S`.
+        let in_specs = links
+            .iter()
+            .filter(|(_, l)| l.span.start > src.find("subject").unwrap())
+            .count();
+        assert_eq!(in_specs, 2 + 10 + 3);
     }
 }

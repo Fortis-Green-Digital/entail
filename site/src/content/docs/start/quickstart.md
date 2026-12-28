@@ -60,7 +60,7 @@ requirement THERM-006 { when SensorFault the Thermostat shall be Idle }
 ## Check it
 
 ```sh
-cd examples
+cd examples/thermostat
 entail check
 ```
 

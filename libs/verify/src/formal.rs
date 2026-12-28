@@ -12,7 +12,7 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use entail_dsl::{Requirement, Response, Trigger};
+use entail_dsl::{Requirement, Response};
 
 /// The tick of a step's pre-state.
 pub(crate) const PRE: usize = 0;
@@ -22,7 +22,7 @@ pub(crate) const POST: usize = 1;
 /// Something that is true at one tick of a step.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fact {
-    /// The event that starts the step, at [`POST`].
+    /// The event that starts the step, at [`POST`], as `Owner.name`.
     Event(String),
     /// The system does the action during the step, at [`POST`], to the
     /// object if the action takes one.
@@ -38,12 +38,17 @@ pub enum Fact {
 /// A requirement as the verifier reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Formal {
-    /// The features of its `where` clause. It applies only to a product
-    /// that has all of them.
-    pub features: Vec<String>,
+    /// The optional components it needs, which [`formalize`] takes from
+    /// its `where` clause. It applies only to a product that has all of
+    /// them; the CLI adds those its objects sit below, from [`optional`].
+    ///
+    /// [`optional`]: crate::optional
+    pub components: Vec<String>,
     /// The [`Fact::State`]s of its `while` clause, which must all hold.
     pub scope: Vec<Fact>,
-    /// The event of its `when` or `if` clause.
+    /// The event of its `when` or `if` clause, as `Owner.name`: a short
+    /// trigger names an event of the system, which `entail check` holds
+    /// to be the file's subject.
     pub trigger: Option<String>,
     /// Whether it says `shall not`.
     pub negated: bool,
@@ -67,8 +72,11 @@ pub fn formalize(requirement: &Requirement) -> Option<Formal> {
         subject: state.subject.text.clone(),
         value: state.value.text.clone(),
     });
-    let trigger = requirement.trigger.as_ref().map(|trigger| match trigger {
-        Trigger::When(event) | Trigger::If(event) => event.text.clone(),
+    let system = requirement.system.text.clone();
+    let trigger = requirement.trigger.as_ref().map(|trigger| {
+        let event = trigger.event();
+        let owner = event.owner.as_ref().map_or(&system, |o| &o.text);
+        alloc::format!("{owner}.{}", event.name.text)
     });
     let state = matches!(requirement.response, Response::State(_));
     let fits = if requirement.invariant {
@@ -79,7 +87,6 @@ pub fn formalize(requirement: &Requirement) -> Option<Formal> {
     if !fits {
         return None;
     }
-    let system = requirement.system.text.clone();
     let response = match &requirement.response {
         Response::Action { action, object } => Fact::Action {
             system,
@@ -92,8 +99,8 @@ pub fn formalize(requirement: &Requirement) -> Option<Formal> {
         },
     };
     Some(Formal {
-        features: requirement
-            .features
+        components: requirement
+            .components
             .iter()
             .map(|f| f.text.clone())
             .collect(),
@@ -143,9 +150,9 @@ mod tests {
         assert_eq!(
             f,
             Some(Formal {
-                features: [s("Display"), s("Remote")].into(),
+                components: [s("Display"), s("Remote")].into(),
                 scope: [state("T", "On"), state("D", "Shut")].into(),
-                trigger: Some(s("E")),
+                trigger: Some(s("T.E")),
                 negated: false,
                 response: Fact::Action {
                     system: s("T"),
@@ -154,10 +161,11 @@ mod tests {
                 },
             })
         );
-        let f = formal("requirement A { if E then the T shall not be Off }").unwrap();
+        // A dotted trigger names its own object; a short one the system's.
+        let f = formal("requirement A { if D.E then the T shall not be Off }").unwrap();
         assert_eq!(
             (f.trigger, f.negated, f.response),
-            (Some(s("E")), true, state("T", "Off"))
+            (Some(s("D.E")), true, state("T", "Off"))
         );
         let f = formal("requirement A { the T shall not x }").unwrap();
         assert_eq!((f.trigger, f.negated), (None, true));
@@ -193,7 +201,7 @@ mod tests {
 
     #[test]
     fn lists_each_trigger_once() {
-        let mut formals: Vec<Formal> = ["when F", "when E", "if F then", ""]
+        let mut formals: Vec<Formal> = ["when F", "when E", "if T.F then", ""]
             .iter()
             .map(|when| {
                 formal(&alloc::format!(
@@ -202,7 +210,7 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        assert_eq!(events(&formals), [s("E"), s("F")]);
+        assert_eq!(events(&formals), [s("T.E"), s("T.F")]);
         formals.clear();
         assert_eq!(events(&formals), Vec::<String>::new());
     }

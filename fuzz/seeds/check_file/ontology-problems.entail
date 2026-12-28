@@ -1,16 +1,20 @@
-class Device
-class Device : Device
-event Device
-class A : C
-class B : A
-class C : B
-class D : A
-class Self : Self
-class Orphan : Ghost
-class Odd : Spark
-event Spark
-state Mode of Device = Idle | Heating | Idle
-state Power of Device = On | Heating
-state Mode of Nobody = X
-action log(Spark)
-action show(Nothing)
+object Device { has d: Device }
+enum Device = X
+object A { has c: C }
+object B { has a: A }
+object C { has b: B }
+object D { has a: A }
+object Orphan { has g: Ghost }
+enum Spark = Lit
+object Odd { has s: Spark
+  m: Odd
+  m = Idle | Heating | Idle
+  p = On | Heating
+  q: Spark
+  r: Spark
+  log(Odd)
+  show(Nothing)
+}
+enum Health = Healthy | Faulted | Healthy
+object Probe { h: Health
+  g = Faulted }

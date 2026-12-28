@@ -1,17 +1,19 @@
-// Each requirement names a term of the wrong kind, a missing object, an
-// object of the wrong class, or a state its subject does not have.
-class Top
-class Sub : Top
-class Other
-state Mode of Top = Idle | Busy
-state Mode of Sub = Idle
-state Lamp of Sub = Busy | Lit
-event E
-feature F
-action go(Top)
-action stop
-requirement A { where E while Mode is Idle when F the E shall Top F }
+// Each requirement names a term of the wrong kind, a missing term, an
+// action it does not have, or a state its subject does not have.
+enum Mode = Idle | Busy
+object Top { mode: Mode
+  on e()
+  go(Mode)
+  stop()
+  has sub?: Sub }
+object Sub { lamp = Busy | Lit }
+object Other { m: Mode }
+subject Top
+object Sub
+requirement A { where Mode while Mode is Idle when Mode.e the Mode shall Top Idle }
 requirement B { if Sub then the Ghost shall go }
-requirement C { the Sub shall stop Top }
-requirement D { the Sub shall go Other }
-requirement E { while Sub is Lit and Top is Lit and Other is Idle the Top shall go Sub }
+requirement C { when e the Top shall stop Idle }
+requirement D { when e the Top shall go Lit }
+requirement E { while Sub is Lit and Top is Lit and Other is Idle the Top shall not go }
+requirement F { when Sub.e the Sub shall be Lit }
+requirement G { when e the Top shall go }

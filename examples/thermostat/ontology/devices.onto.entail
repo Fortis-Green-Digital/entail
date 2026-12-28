@@ -1,0 +1,2 @@
+// The module `devices`: values that more than one kind of device uses.
+enum Health = Healthy | Faulted

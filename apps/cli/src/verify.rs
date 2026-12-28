@@ -1,7 +1,7 @@
 //! `entail verify`: the checks across requirements that need a solver.
 //!
 //! It runs on a project that `entail check` passes. For each product
-//! `[products]` lists, or for one product with every feature when it lists
+//! `[products]` lists, or for one product with every component when it lists
 //! none, it asks whether some state meets every invariant, whether the
 //! system can answer each event from every such state, and whether each
 //! requirement can ever apply. The first two together prove the product's
@@ -58,10 +58,10 @@ pub enum Outcome {
 /// One product checked.
 #[derive(Debug, Clone)]
 pub struct Checked {
-    /// Its name in `[products]`, or `None` for the one with every feature.
+    /// Its name in `[products]`, or `None` for the one with every component.
     pub name: Option<String>,
-    /// The features it ships.
-    pub features: BTreeSet<String>,
+    /// The components it ships.
+    pub components: BTreeSet<String>,
     /// What its conflict checks found.
     pub outcome: Outcome,
 }
@@ -134,10 +134,16 @@ where
             None => {}
         }
     }
+    let optional = entail_verify::optional(&definitions);
     let mut kept = Vec::new();
     for (file, requirement) in &requirements {
         // `entail check` flags every requirement this cannot formalize.
-        if let Some(formal) = entail_verify::formalize(requirement) {
+        if let Some(mut formal) = entail_verify::formalize(requirement) {
+            // A requirement needs every optional component at or above its
+            // `where` objects and its subject, which counts as a `where`.
+            let named = formal.components.iter().chain([&requirement.system.text]);
+            let needs: BTreeSet<String> = named.flat_map(|o| optional.needs(o)).collect();
+            formal.components = needs.into_iter().collect();
             let id = requirement.id.clone();
             let file = *file;
             kept.push(Kept { file, id, formal });
@@ -155,7 +161,7 @@ where
     // What each product's requirements, by their indices in `kept`, were
     // found to do, with the conflicts found and the requirements a
     // conflict kept from being asked. Products with the same requirements
-    // share one check, because features that no requirement names change
+    // share one check, because components that no requirement names change
     // nothing.
     let mut done: BTreeMap<Vec<usize>, (Outcome, Vec<Key>, Vec<usize>)> = BTreeMap::new();
     // For each kept requirement, whether it applied in some product,
@@ -173,9 +179,15 @@ where
     let mut sure = vec![false; kept.len()];
     let mut unasked: Vec<Vec<Option<String>>> = vec![Vec::new(); kept.len()];
     let mut checked = Vec::new();
-    for (name, features) in products(project, &definitions) {
+    for (name, components) in products(project, &optional) {
         let members: Vec<usize> = (0..kept.len())
-            .filter(|&i| kept[i].formal.features.iter().all(|f| features.contains(f)))
+            .filter(|&i| {
+                kept[i]
+                    .formal
+                    .components
+                    .iter()
+                    .all(|f| components.contains(f))
+            })
             .collect();
         for &i in &members {
             included[i] = true;
@@ -202,8 +214,8 @@ where
             // The checks the solver could not decide: `None` for whether the
             // invariants hold, or the event whose conflict check it was.
             let mut doubts: BTreeSet<Option<String>> = BTreeSet::new();
-            let found =
-                entail_verify::contradiction(&chosen, &groups, &features, solver).map_err(fail)?;
+            let found = entail_verify::contradiction(&chosen, &groups, &components, solver)
+                .map_err(fail)?;
             match found {
                 Contradiction::None { .. } => {}
                 Contradiction::Unknown => {
@@ -235,7 +247,7 @@ where
                 entail_verify::events(&chosen)
             };
             for event in events {
-                let found = entail_verify::conflict(&chosen, &groups, &features, &event, solver)
+                let found = entail_verify::conflict(&chosen, &groups, &components, &event, solver)
                     .map_err(fail)?;
                 match found {
                     Conflict::None => {}
@@ -287,7 +299,7 @@ where
                     blocked.push(i);
                     continue;
                 }
-                let found = entail_verify::vacuity(&chosen, position, &groups, &features, solver)
+                let found = entail_verify::vacuity(&chosen, position, &groups, &components, solver)
                     .map_err(fail)?;
                 match found {
                     // The step meets every requirement here, so each that
@@ -327,7 +339,7 @@ where
         };
         checked.push(Checked {
             name,
-            features,
+            components,
             outcome,
         });
     }
@@ -338,7 +350,7 @@ where
     }
     for (i, k) in kept.iter().enumerate() {
         let finding = if !included[i] {
-            let label = "list a product with all of its `where` features in `[products]`";
+            let label = "list a product with all of its `where` components in `[products]`";
             warning(k.file, &k.id, "is in no product", label.into())
         } else if applied[i] || conflicting.contains(&i) {
             continue;
@@ -358,7 +370,7 @@ where
         } else {
             let label = "it should apply in some step that meets the others, from a state \
                          that meets every invariant; check its `while` states, trigger, and \
-                         `where` features"
+                         `where` components"
                 .to_string();
             let mut finding = warning(k.file, &k.id, "can never apply", label);
             finding.severity = Severity::Error;
@@ -380,22 +392,19 @@ where
     })
 }
 
-/// The products to check, each with its name and features: those
-/// `[products]` lists, or one with every feature the ontology defines.
+/// The products to check, each with its name and components: those
+/// `[products]` lists, or one with every optional component, given
+/// `optional`.
 fn products(
     project: &Project,
-    definitions: &[Definition],
+    optional: &entail_verify::Optional,
 ) -> Vec<(Option<String>, BTreeSet<String>)> {
     if project.products.is_empty() {
-        let every = definitions.iter().filter_map(|d| match d {
-            Definition::Feature(term) => Some(term.name.text.clone()),
-            _ => None,
-        });
-        return Vec::from([(None, every.collect())]);
+        return Vec::from([(None, optional.components())]);
     }
     let listed = project.products.iter().map(|p| {
-        let features = p.features.iter().map(|(f, _)| f.clone()).collect();
-        (Some(p.name.clone()), features)
+        let components = p.components.iter().map(|(c, _)| c.clone()).collect();
+        (Some(p.name.clone()), components)
     });
     listed.collect()
 }
@@ -407,7 +416,7 @@ fn unchecked(products: &[Option<String>]) -> String {
         .iter()
         .map(|name| match name {
             Some(name) => format!("`{name}`"),
-            None => "the product with every feature".to_string(),
+            None => "the product with every component".to_string(),
         })
         .collect();
     let names = names.join(", ");
@@ -542,13 +551,13 @@ fn conflict(kept: &[Kept], set: &[usize], event: Option<&str>, found: &Found) ->
 }
 
 /// Where the requirements at `set` in `kept` were found in the products
-/// `names`: those products, or with none listed, the features it takes.
+/// `names`: those products, or with none listed, the components it takes.
 fn where_found(kept: &[Kept], set: &[usize], names: &[Option<String>]) -> String {
     let listed: Vec<String> = names.iter().flatten().map(|n| format!("`{n}`")).collect();
     if listed.is_empty() {
         let mut needed = BTreeSet::new();
         for &i in set {
-            needed.extend(kept[i].formal.features.iter().cloned());
+            needed.extend(kept[i].formal.components.iter().cloned());
         }
         let needed: Vec<String> = needed.into_iter().map(|f| format!("`{f}`")).collect();
         let needed = needed.join(" and ");
@@ -571,9 +580,9 @@ mod tests {
     use entail_verify::Answer;
     use entail_z3::Z3;
 
-    const ONTOLOGY: &str = "class T\nevent E\nevent F\naction x\naction y\n\
-                            state Mode of T = On | Off\nstate Heat of T = Hot | Cold\n\
-                            state Lone of T = Only\nfeature D\nfeature R\n";
+    const ONTOLOGY: &str = "object T {\n  mode = On | Off\n  heat = Hot | Cold\n  \
+                            lone = Only\n  on e()\n  on f()\n  x()\n  y()\n  \
+                            has d?: D\n  has r?: R\n}\nobject D {}\nobject R {}\n";
 
     /// The ontology and a spec holding `reqs`, as files.
     fn files(reqs: &str) -> Vec<File> {
@@ -587,7 +596,11 @@ mod tests {
         };
         Vec::from([
             file("t.onto.entail", ONTOLOGY.to_string(), Role::Ontology),
-            file("a.spec.entail", format!("import t\n{reqs}"), Role::Spec),
+            file(
+                "a.spec.entail",
+                format!("import t\nsubject T\n{reqs}"),
+                Role::Spec,
+            ),
         ])
     }
 
@@ -598,9 +611,9 @@ mod tests {
             ontology: Vec::new(),
             products: products
                 .iter()
-                .map(|(name, features)| Product {
+                .map(|(name, components)| Product {
                     name: name.to_string(),
-                    features: features.iter().map(|f| (f.to_string(), 0..0)).collect(),
+                    components: components.iter().map(|f| (f.to_string(), 0..0)).collect(),
                 })
                 .collect(),
         }
@@ -638,12 +651,12 @@ mod tests {
     fn reports_each_kind_of_finding_per_product() {
         // `A` and `B` conflict where `D` ships, and `C` can never apply,
         // because `G` keeps `T` Off; `H` applies, and `Z` ships nowhere.
-        let reqs = "requirement A { where D when E the T shall x }\n\
+        let reqs = "requirement A { where D when e the T shall x }\n\
                     requirement B { the T shall not x }\n\
-                    requirement C { while T is On when F the T shall y }\n\
+                    requirement C { while T is On when f the T shall y }\n\
                     invariant G { the T shall be Off }\n\
-                    requirement H { when F the T shall y }\n\
-                    requirement Z { where R when E the T shall y }";
+                    requirement H { when f the T shall y }\n\
+                    requirement Z { where R when e the T shall y }";
         let products: &[(&str, &[&str])] = &[("basic", &[]), ("with-d", &["D"])];
         let verified = run(reqs, products);
         use Severity::{Error, Warning};
@@ -652,7 +665,7 @@ mod tests {
             [
                 line(
                     Error,
-                    "`A` and `B` conflict on `E`",
+                    "`A` and `B` conflict on `T.e`",
                     &["from the state where T is Off", "in product `with-d`"]
                 ),
                 line(Error, "`C` can never apply", &[]),
@@ -665,7 +678,7 @@ mod tests {
         assert_eq!(
             conflict.label,
             "change one of these, or add an invariant that rules out this state, so that the \
-             system can answer `E`"
+             system can answer `T.e`"
         );
         let related = &conflict.related;
         assert_eq!((related.len(), &text[related[0].span.clone()]), (1, "B"));
@@ -676,11 +689,11 @@ mod tests {
         assert_eq!(
             verified.findings[1].diagnostic.label,
             "it should apply in some step that meets the others, from a state that meets every \
-             invariant; check its `while` states, trigger, and `where` features"
+             invariant; check its `while` states, trigger, and `where` components"
         );
         assert_eq!(
             verified.findings[2].diagnostic.label,
-            "list a product with all of its `where` features in `[products]`"
+            "list a product with all of its `where` components in `[products]`"
         );
         assert_eq!(
             outcomes(&verified),
@@ -690,7 +703,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            verified.products[1].features,
+            verified.products[1].components,
             BTreeSet::from(["D".to_string()])
         );
         assert!(verified.failed());
@@ -698,34 +711,34 @@ mod tests {
 
     #[test]
     fn names_the_state_a_requirement_left_unchanged() {
-        // On `E` from Off, `T` turns Hot but keeps Off, which `B` forbids.
-        let reqs = "requirement A { while T is Off when E the T shall be Hot }\n\
+        // On `T.e` from Off, `T` turns Hot but keeps Off, which `B` forbids.
+        let reqs = "requirement A { while T is Off when e the T shall be Hot }\n\
                     invariant B { while T is Hot the T shall be On }";
         let verified = run(reqs, &[]);
         assert_eq!(
             shown(&verified),
             [line(
                 Severity::Error,
-                "`A` and `B` conflict on `E`",
+                "`A` and `B` conflict on `T.e`",
                 &[
                     "from the state where T is Cold and T is Off",
                     "in every product",
-                    "`T` keeps `Off`, because no requirement that applies from this state sets it on `E`"
+                    "`T` keeps `Off`, because no requirement that applies from this state sets it on `T.e`"
                 ]
             )]
         );
         // A requirement that sets it, but not from this state, is not
         // enough.
-        let scoped = "requirement A { while T is On when E the T shall be Off }\n\
-                      requirement B { when E the T shall be Hot }\n\
+        let scoped = "requirement A { while T is On when e the T shall be Off }\n\
+                      requirement B { when e the T shall be Hot }\n\
                       invariant C { while T is Hot the T shall be On }";
         let verified = run(scoped, &[]);
         assert_eq!(
             verified.findings[1].notes[2],
-            "`T` keeps `Off`, because no requirement that applies from this state sets it on `E`"
+            "`T` keeps `Off`, because no requirement that applies from this state sets it on `T.e`"
         );
         // Setting it too answers the event.
-        let fixed = format!("{reqs}\nrequirement C {{ when E the T shall be On }}");
+        let fixed = format!("{reqs}\nrequirement C {{ when e the T shall be On }}");
         let verified = run(&fixed, &[]);
         assert!(verified.findings.is_empty(), "{:?}", shown(&verified));
         assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
@@ -735,10 +748,10 @@ mod tests {
     fn invariants_no_state_meets_leave_the_others_unasked() {
         // `Z` comes first and is in no product, so the conflict's indices
         // must be mapped past it.
-        let reqs = "requirement Z { where D when E the T shall y }\n\
+        let reqs = "requirement Z { where D when e the T shall y }\n\
                     invariant A { the T shall be On }\n\
                     invariant B { the T shall be Off }\n\
-                    requirement C { when E the T shall y }";
+                    requirement C { when e the T shall y }";
         let verified = run(reqs, &[("basic", &[])]);
         use Severity::{Error, Warning};
         assert_eq!(
@@ -770,7 +783,7 @@ mod tests {
         // A requirement that can never apply where it was asked says so.
         let reqs = "invariant A { where D the T shall be On }\n\
                     invariant B { where D the T shall be Off }\n\
-                    requirement C { while T is On when E the T shall y }\n\
+                    requirement C { while T is On when e the T shall y }\n\
                     invariant G { where R the T shall be Off }";
         let products: &[(&str, &[&str])] = &[("with-d", &["D"]), ("with-r", &["R"])];
         let verified = run(reqs, products);
@@ -789,10 +802,10 @@ mod tests {
         let both = "it could not be checked in `basic`, `also`, because of the conflict \
                     there; resolve it and verify again";
         for reqs in [
-            "requirement A { when E the T shall be On }\nrequirement B { when E the T shall be Off }\n\
-             requirement C { while T is On when E the T shall x }\nrequirement G { when F the T shall be Hot }",
+            "requirement A { when e the T shall be On }\nrequirement B { when e the T shall be Off }\n\
+             requirement C { while T is On when e the T shall x }\nrequirement G { when f the T shall be Hot }",
             "invariant A { the T shall be On }\ninvariant B { the T shall be Off }\n\
-             requirement C { while T is On when E the T shall x }",
+             requirement C { while T is On when e the T shall x }",
         ] {
             let verified = run(reqs, shared);
             let c = &verified.findings[1].diagnostic;
@@ -802,12 +815,12 @@ mod tests {
                 "{reqs}"
             );
         }
-        // Every step on `E` breaks `A` or `B`, so `C`, which `E` triggers,
+        // Every step on `T.e` breaks `A` or `B`, so `C`, which `T.e` triggers,
         // cannot apply beside them, but that is the conflict's doing.
-        let reqs = "requirement A { when E the T shall be On }\n\
-                    requirement B { when E the T shall be Off }\n\
-                    requirement C { when E the T shall y }\n\
-                    requirement H { when F the T shall be Off }";
+        let reqs = "requirement A { when e the T shall be On }\n\
+                    requirement B { when e the T shall be Off }\n\
+                    requirement C { when e the T shall y }\n\
+                    requirement H { when f the T shall be Off }";
         let verified = run(reqs, &[("basic", &[])]);
         assert_eq!(
             shown(&verified)[1..],
@@ -847,25 +860,25 @@ mod tests {
         );
         assert_eq!(verified.findings[0].diagnostic.related.len(), 2);
         // With no state to read, any state starts the conflict.
-        let actions = "requirement A { when E the T shall x }\nrequirement B { the T shall not x }";
+        let actions = "requirement A { when e the T shall x }\nrequirement B { the T shall not x }";
         let verified = run(actions, &[]);
         assert_eq!(verified.findings[0].notes[0], "from any state");
     }
 
     #[test]
-    fn with_no_products_listed_names_the_features_a_conflict_needs() {
+    fn with_no_products_listed_names_the_components_a_conflict_needs() {
         let reqs =
-            "requirement A { where D when E the T shall x }\nrequirement B { the T shall not x }";
+            "requirement A { where D when e the T shall x }\nrequirement B { the T shall not x }";
         let verified = run(reqs, &[]);
         assert_eq!(verified.findings[0].notes[1], "only in a product with `D`");
         let product = &verified.products[0];
         assert_eq!(
-            (product.name.clone(), product.features.clone()),
+            (product.name.clone(), product.components.clone()),
             (None, BTreeSet::from(["D".to_string(), "R".to_string()]))
         );
         // A conflict in every product says so, once for all of them,
         // whether its products share their checks or not.
-        let reqs = "requirement A { when E the T shall x }\nrequirement B { the T shall not x }";
+        let reqs = "requirement A { when e the T shall x }\nrequirement B { the T shall not x }";
         let verified = run(reqs, &[]);
         assert_eq!(verified.findings[0].notes[1], "in every product");
         let products: &[(&str, &[&str])] = &[("basic", &[]), ("with-d", &["D"])];
@@ -875,7 +888,7 @@ mod tests {
             verified.findings[0].notes[1],
             "in products `basic`, `with-d`"
         );
-        let split = format!("{reqs}\nrequirement C {{ where D when F the T shall y }}");
+        let split = format!("{reqs}\nrequirement C {{ where D when f the T shall y }}");
         let verified = run(&split, products);
         assert_eq!(verified.findings.len(), 1);
         assert_eq!(
@@ -883,14 +896,14 @@ mod tests {
             "in products `basic`, `with-d`"
         );
         let contradiction = "invariant A { the T shall be On }\ninvariant B { the T shall be Off }\n\
-                             requirement C { where D when F the T shall y }";
+                             requirement C { where D when f the T shall y }";
         let verified = run(contradiction, products);
         assert_eq!(
             verified.findings[0].notes,
             ["in products `basic`, `with-d`"]
         );
         // Each event that conflicts is its own finding.
-        let both = "requirement A { when E the T shall x }\nrequirement B { when F the T shall x }\n\
+        let both = "requirement A { when e the T shall x }\nrequirement B { when f the T shall x }\n\
                     requirement C { the T shall not x }";
         let messages: Vec<String> = run(both, &[])
             .findings
@@ -899,20 +912,61 @@ mod tests {
             .collect();
         assert_eq!(
             messages,
-            ["`A` and `C` conflict on `E`", "`B` and `C` conflict on `F`"]
+            [
+                "`A` and `C` conflict on `T.e`",
+                "`B` and `C` conflict on `T.f`"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_requirement_needs_the_optional_components_above_its_subject() {
+        // `B` sits in `L`, which is required in the optional `D`, and is
+        // optional itself, so its spec applies only with `D` and `B`.
+        let ontology = "object T { has d?: D }\nobject D { has l: L }\n\
+                        object L { has b?: B }\nobject B { on w()\nz() }";
+        let mut files = files("");
+        files[0].text = ontology.to_string();
+        files[1].text = "import t\nsubject B\nrequirement A { when w the B shall z }\n\
+                         requirement C { the B shall not z }"
+            .to_string();
+        let products: &[(&str, &[&str])] = &[("d", &["D"]), ("db", &["D", "B"])];
+        let verified = verify(&files, &project(products), &mut Z3::on_path()).unwrap();
+        assert_eq!(
+            shown(&verified),
+            [line(
+                Severity::Error,
+                "`A` and `C` conflict on `B.w`",
+                &["from any state", "in product `db`"]
+            )]
+        );
+        assert_eq!(
+            outcomes(&verified),
+            [(Some("d"), Outcome::Empty), (Some("db"), Outcome::Conflict)]
+        );
+        // With no products listed, the one checked has every optional
+        // component, and the finding names those it needs.
+        let verified = verify(&files, &project(&[]), &mut Z3::on_path()).unwrap();
+        assert_eq!(
+            verified.products[0].components,
+            BTreeSet::from(["B".to_string(), "D".to_string()])
+        );
+        assert_eq!(
+            verified.findings[0].notes[1],
+            "only in a product with `B` and `D`"
         );
     }
 
     #[test]
     fn a_clean_project_passes() {
-        let verified = run("requirement A { when E the T shall x }", &[]);
+        let verified = run("requirement A { when e the T shall x }", &[]);
         assert!(verified.findings.is_empty());
         assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
         assert!(!verified.failed());
         // When the conflict checks cannot decide, a requirement is still
         // asked, and a conflict the solver missed could be why it never
         // applies.
-        let reqs = "requirement C { while T is On when E the T shall y }\ninvariant F { the T shall be Off }";
+        let reqs = "requirement C { while T is On when e the T shall y }\ninvariant F { the T shall be Off }";
         let mut z3 = counted();
         let mut undecided = Undecided(&mut z3, None, 0);
         let verified = verify(&files(reqs), &project(&[]), &mut undecided).unwrap();
@@ -926,11 +980,11 @@ mod tests {
             ],
         );
         assert_eq!(shown(&verified), std::slice::from_ref(&doubted));
-        // A conflict found on `F` does not settle `E`, the event `C` needs,
-        // and an undecided check of `F` alone cannot hide why it never
+        // A conflict found on `T.f` does not settle `T.e`, the event `C` needs,
+        // and an undecided check of `T.f` alone cannot hide why it never
         // applies.
-        let reqs = "requirement C { while T is On when E the T shall y }\ninvariant G { the T shall be Off }\n\
-                    requirement A { when F the T shall x }\nrequirement B { the T shall not x }";
+        let reqs = "requirement C { while T is On when e the T shall y }\ninvariant G { the T shall be Off }\n\
+                    requirement A { when f the T shall x }\nrequirement B { the T shall not x }";
         let blamed = |position| {
             let mut z3 = counted();
             let mut undecided = Undecided(&mut z3, Some(position), 0);
@@ -949,7 +1003,7 @@ mod tests {
         );
         // A requirement no listed product ships is only a warning, and a
         // product with no requirement asks nothing.
-        let reqs = "requirement A { where D when E the T shall x }";
+        let reqs = "requirement A { where D when e the T shall x }";
         let mut z3 = counted();
         let verified = verify(&files(reqs), &project(&[("basic", &[])]), &mut z3).unwrap();
         assert_eq!(
@@ -1020,26 +1074,26 @@ mod tests {
             verify(&files(reqs), &project(products), &mut z3).unwrap();
             z3.1
         };
-        // Whether the invariants hold, whether `E` can be answered, and
+        // Whether the invariants hold, whether `T.e` can be answered, and
         // whether `A` can apply.
-        let one = "requirement A { when E the T shall x }";
+        let one = "requirement A { when e the T shall x }";
         assert_eq!(count(one, &[("basic", &[])]), 3);
         // Products with the same requirements share their checks.
         assert_eq!(count(one, &[("basic", &[]), ("with-d", &["D"])]), 3);
         // The step where `A` applies meets `B` and `C`, and both of them
-        // apply there, so one query answers for all three; `F` needs its
+        // apply there, so one query answers for all three; `T.f` needs its
         // own two.
-        let three = "requirement A { when E the T shall x }\n\
-                     requirement B { when E the T shall x }\n\
-                     requirement C { when E the T shall y }";
+        let three = "requirement A { when e the T shall x }\n\
+                     requirement B { when e the T shall x }\n\
+                     requirement C { when e the T shall y }";
         assert_eq!(count(three, &[]), 3);
-        let four = format!("{three}\nrequirement G {{ when F the T shall y }}");
+        let four = format!("{three}\nrequirement G {{ when f the T shall y }}");
         assert_eq!(count(&four, &[]), 5);
     }
 
     #[test]
     fn passes_on_what_the_solver_cannot_do() {
-        let reqs = "requirement A { when E the T shall x }";
+        let reqs = "requirement A { when e the T shall x }";
         let spec = files(reqs);
         let project = project(&[]);
         let verified = verify(&spec, &project, &mut Fixed(Ok(Answer::Unknown))).unwrap();
@@ -1087,7 +1141,7 @@ mod tests {
     #[test]
     fn shows_a_conflict_s_doubts() {
         let formal = entail_verify::formalize(
-            &entail_dsl::parse("requirement A { when E the T shall x }")
+            &entail_dsl::parse("requirement A { when e the T shall x }")
                 .0
                 .requirements[0],
         )

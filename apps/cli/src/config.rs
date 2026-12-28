@@ -18,16 +18,16 @@ pub struct Project {
     /// Folders that hold ontology files. Module names are paths under them.
     pub ontology: Vec<PathBuf>,
     /// The products `[products]` lists, sorted by name. With none listed,
-    /// a conflict check takes one product with every feature.
+    /// a conflict check takes one product with every component.
     pub products: Vec<Product>,
 }
 
-/// One product a project ships, and its features.
+/// One product a project ships, and its components.
 pub struct Product {
     /// Its key in `[products]`.
     pub name: String,
-    /// Each feature's name, with its span in `entail.toml`.
-    pub features: Vec<(String, Range<usize>)>,
+    /// Each component's name, with its span in `entail.toml`.
+    pub components: Vec<(String, Range<usize>)>,
 }
 
 /// The `entail.toml` in `dir` or the nearest of its parents, as cargo finds
@@ -48,12 +48,12 @@ struct Config {
     /// `[paths]`, which may be left out.
     #[serde(default)]
     paths: Paths,
-    /// `[products]`: each product's name, and the features it has. Left
-    /// out, every feature is taken to ship together.
+    /// `[products]`: each product's name, and the components it has. Left
+    /// out, every component is taken to ship together.
     products: Option<Spanned<ProductsTable>>,
 }
 
-/// The `[products]` table: each product's name and its features.
+/// The `[products]` table: each product's name and its components.
 type ProductsTable = BTreeMap<Spanned<String>, Vec<Spanned<String>>>;
 
 /// The `[project]` table.
@@ -136,7 +136,7 @@ pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
 }
 
 /// The products of `[products]`, which must list at least one, each naming
-/// a feature at most once.
+/// a component at most once.
 fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Vec<Product> {
     let span = table.span();
     let table = table.into_inner();
@@ -149,17 +149,17 @@ fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Ve
         });
     }
     let mut products = Vec::new();
-    for (name, features) in table {
+    for (name, components) in table {
         let name = name.into_inner();
         let mut seen: BTreeMap<String, Range<usize>> = BTreeMap::new();
         let mut kept = Vec::new();
-        for feature in features {
-            let span = feature.span();
-            let feature = feature.into_inner();
-            if let Some(first) = seen.get(&feature) {
+        for component in components {
+            let span = component.span();
+            let component = component.into_inner();
+            if let Some(first) = seen.get(&component) {
                 problems.push(Diagnostic {
-                    message: format!("`{feature}` is listed twice in product `{name}`"),
-                    label: "list each feature once".to_string(),
+                    message: format!("`{component}` is listed twice in product `{name}`"),
+                    label: "list each component once".to_string(),
                     span,
                     related: Vec::from([Related {
                         source: 0,
@@ -169,12 +169,12 @@ fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Ve
                 });
                 continue;
             }
-            seen.insert(feature.clone(), span.clone());
-            kept.push((feature, span));
+            seen.insert(component.clone(), span.clone());
+            kept.push((component, span));
         }
         products.push(Product {
             name,
-            features: kept,
+            components: kept,
         });
     }
     products
@@ -215,7 +215,7 @@ fn toml_problem(message: &str, table: &str) -> (String, String) {
         };
         let expected = plain(expected);
         let example = match expected.as_str() {
-            "a list" if table == "products" => " of features, such as `[\"Display\"]`",
+            "a list" if table == "products" => " of components, such as `[\"Display\"]`",
             "a list" => " of folders, such as `[\"specs\"]`",
             "a string" => " in quotes",
             _ => "",
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_each_product_and_its_features() {
+    fn reads_each_product_and_its_components() {
         let dir = tree("config-products", &[]);
         let base = "[project]\nbase_iri = \"x:#\"\n";
         let read = |text: &str| -> Vec<(String, Vec<String>)> {
@@ -581,16 +581,16 @@ mod tests {
             };
             let products = project.products.into_iter();
             products
-                .map(|p| (p.name, p.features.into_iter().map(|(f, _)| f).collect()))
+                .map(|p| (p.name, p.components.into_iter().map(|(f, _)| f).collect()))
                 .collect()
         };
         assert_eq!(read(base), []);
         let text =
             format!("{base}[products]\nwith-display = [\"Display\", \"Remote\"]\nbasic = []\n");
         let products = parse(&dir, &text).ok().unwrap().products;
-        let (feature, span) = &products[1].features[1];
+        let (component, span) = &products[1].components[1];
         assert_eq!(
-            (feature.as_str(), &text[span.clone()]),
+            (component.as_str(), &text[span.clone()]),
             ("Remote", "\"Remote\"")
         );
         assert_eq!(
@@ -618,7 +618,7 @@ mod tests {
         };
         let [d] = &found[..] else { panic!("{found:?}") };
         assert_eq!(d.message, "`Display` is listed twice in product `full`");
-        assert_eq!(d.label, "list each feature once");
+        assert_eq!(d.label, "list each component once");
         assert_eq!(d.span.start, text.rfind("\"Display\"").unwrap());
         assert_eq!(d.related[0].span.start, text.find("\"Display\"").unwrap());
         assert_eq!(d.related[0].label, "listed here");
@@ -627,7 +627,7 @@ mod tests {
         assert_eq!(found[0].0, "expected a list here, not a string");
         assert_eq!(
             found[0].1,
-            "write a list of features, such as `[\"Display\"]`"
+            "write a list of components, such as `[\"Display\"]`"
         );
         // A table after `[products]` gets its own example back.
         let text = format!("{base}[products]\nfull = []\n[paths]\nspecs = \"s\"\n");

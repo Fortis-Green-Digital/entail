@@ -7,8 +7,8 @@ base_iri = "https://example.com/thermostat#"
 specs = ["specs"]
 ontology = ["ontology"]
 
-# The products that ship, by name, with their features. Left out, every
-# feature counts as shipping together.
+# The products that ship, by name, with their optional components. Left
+# out, every optional component counts as shipping together.
 [products]
 basic = []
 with-display = ["Display"]

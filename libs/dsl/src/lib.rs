@@ -1,33 +1,40 @@
 //! The entail DSL: lexer, parser, and spanned AST.
 //!
-//! A file starts with `import` lines, then holds ontology definitions,
-//! requirements, and invariants. Each follows the EARS patterns: optional
+//! A file starts with `import` lines. An ontology file then defines
+//! objects, which list their properties in a block, and enums of values. A
+//! spec file names its `subject`, the other objects it reads, and holds
+//! requirements and invariants. Each follows the EARS patterns: optional
 //! `where`, `while`, and `when` or `if … then` clauses, in that order,
-//! before `the System shall action Object?`, or `shall be State`. An
+//! before `the Subject shall action Value?`, or `shall be Value`. An
 //! invariant holds in every state, so it has no trigger and a state
 //! response. Attributes such as `#[note = "…"]` above an item hold its
 //! unchecked text. entail does not check timings, so a timing such as
 //! `within 1 s` is an error that offers to keep it in the note:
 //!
 //! ```text
-//! import devices
+//! // thermostat.onto.entail
+//! enum Message = Reading | Error
 //!
-//! class Thermostat : Device "Wall-mounted controller"
-//! class Error
-//! state Mode of Thermostat = Idle | Heating
-//! event SensorFault
-//! feature Display
-//! action show(Error)
+//! #[description = "Wall-mounted controller"]
+//! object Thermostat {
+//!   mode = Idle | Heating
+//!   show(Message)
+//!   on sensorFault()
+//!   has display?: Display
+//! }
+//!
+//! // thermostat.spec.entail
+//! import thermostat
+//! subject Thermostat
+//! object Display
 //!
 //! #[note = "within 1 s, on the display"]
 //! requirement THERM-006 {
 //!   where Display
 //!   while the Thermostat is Heating
-//!   when SensorFault
+//!   when sensorFault
 //!   the Thermostat shall show Error
 //! }
-//!
-//! invariant THERM-001 { while the Thermostat is Faulted the Thermostat shall be Idle }
 //! ```
 //!
 //! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
@@ -44,7 +51,7 @@ mod lexer;
 mod parser;
 
 pub use ast::{
-    Action, Class, Definition, Diagnostic, Import, Related, Requirement, Response, Span, Spec,
-    StateCondition, StateGroup, Term, Text, Trigger,
+    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Related,
+    Requirement, Response, Span, Spec, StateCondition, Text, Trigger,
 };
 pub use parser::parse;

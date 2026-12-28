@@ -62,7 +62,7 @@ enum Command {
     /// no trigger is an invariant, which every state meets, and a state
     /// keeps its value through a step unless a triggered requirement that
     /// applies sets it. In each product `[products]` lists, or in one with
-    /// every feature, it asks whether some state meets every invariant,
+    /// every component, it asks whether some state meets every invariant,
     /// and whether, from every such state, the system can answer each
     /// event; together these prove the requirements can be met however
     /// long a run goes. Any state that meets the invariants counts as one
@@ -121,10 +121,10 @@ struct JsonVerified {
 /// One product in [`JsonVerified`].
 #[derive(Serialize)]
 struct JsonProduct {
-    /// Its name in `[products]`, or null for the one with every feature.
+    /// Its name in `[products]`, or null for the one with every component.
     name: Option<String>,
-    /// Its features, sorted.
-    features: Vec<String>,
+    /// Its components, sorted.
+    components: Vec<String>,
     /// `"none"`, `"found"`, `"unknown"` when none was found but none
     /// proven either, or `"empty"` when it has no
     /// requirement to check.
@@ -410,7 +410,7 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
     for product in &verified.products {
         let name = match &product.name {
             Some(name) => format!("product `{name}`"),
-            None => "the product with every feature".to_string(),
+            None => "the product with every component".to_string(),
         };
         let found = match product.outcome {
             verify::Outcome::Clear => "no conflict, for runs of any length",
@@ -607,7 +607,7 @@ fn gather(cwd: &Path, files: &[PathBuf], open: &Open) -> Result<Found, String> {
                     }
                 };
                 // Named files load only what they import, which may not
-                // define every feature a product lists.
+                // define every component a product lists.
                 let products = (named.is_none() && !project.products.is_empty()).then(|| Listed {
                     path: path.clone(),
                     real: toml.clone(),
@@ -734,17 +734,17 @@ fn check_group(group: &Group, cwd: &Path, open: &Open, found: &mut Found) {
     }
 }
 
-/// A diagnostic for each feature a product lists that the project does not
-/// define as a feature.
+/// A diagnostic for each component a product lists that the project does not
+/// define as a component.
 fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Diagnostic> {
     let listed: Vec<entail_check::Listed> = products
         .iter()
         .flat_map(|p| {
-            p.features
+            p.components
                 .iter()
-                .map(|(feature, span)| entail_check::Listed {
+                .map(|(component, span)| entail_check::Listed {
                     product: &p.name,
-                    feature,
+                    component,
                     span: span.clone(),
                 })
         })
@@ -840,7 +840,7 @@ fn json_verified(files: &[File], verified: &Verified) -> JsonVerified {
     }
     let products = verified.products.iter().map(|p| JsonProduct {
         name: p.name.clone(),
-        features: p.features.iter().cloned().collect(),
+        components: p.components.iter().cloned().collect(),
         conflict: match p.outcome {
             verify::Outcome::Clear => "none",
             verify::Outcome::Conflict => "found",
@@ -974,14 +974,14 @@ pub(crate) mod tests {
 
     /// A project with one ontology file and a spec holding `reqs`.
     fn verify_tree(name: &str, toml: &str, reqs: &str) -> PathBuf {
-        let spec = format!("import t\n{reqs}");
+        let spec = format!("import t\nsubject T\n{reqs}");
         tree(
             name,
             &[
                 ("entail.toml", &format!("{}{toml}", TOML.1)),
                 (
                     "ontology/t.onto.entail",
-                    "class T\nevent E\nevent F\naction x\nfeature D\nstate Mode of T = On | Off",
+                    "object T {\n  mode = On | Off\n  on e()\n  on f()\n  x()\n  has d?: D\n}\nobject D {}",
                 ),
                 ("specs/a.spec.entail", &spec),
             ],
@@ -1001,22 +1001,25 @@ pub(crate) mod tests {
 
     #[test]
     fn verify_reports_conflicts_and_a_line_per_product() {
-        let reqs = "requirement A { when E the T shall x }\nrequirement B { the T shall not x }";
+        let reqs = "requirement A { when e the T shall x }\nrequirement B { the T shall not x }";
         let dir = verify_tree("verify-human", "", reqs);
         let mut z3 = entail_z3::Z3::on_path();
         let (code, out, err) = verified(&dir.join("specs"), Format::Human, &mut z3);
         assert_eq!((code, out.as_str()), (ExitCode::FAILURE, ""));
-        assert!(err.contains("Error: `A` and `B` conflict on `E`"), "{err}");
+        assert!(
+            err.contains("Error: `A` and `B` conflict on `T.e`"),
+            "{err}"
+        );
         assert!(err.contains("Note 1: from any state"), "{err}");
         assert!(err.contains("Note 2: in every product"), "{err}");
         let last = err.lines().last().unwrap();
-        assert_eq!(last, "the product with every feature: a conflict");
+        assert_eq!(last, "the product with every component: a conflict");
         // Without `B`, it passes, and a listed product is named.
         let toml = "[products]\nbasic = []\n";
         let dir = verify_tree(
             "verify-clean",
             toml,
-            "requirement A { when E the T shall x }",
+            "requirement A { when e the T shall x }",
         );
         let (code, _, err) = verified(&dir, Format::Human, &mut z3);
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1028,8 +1031,8 @@ pub(crate) mod tests {
 
     #[test]
     fn verify_prints_one_json_document() {
-        let reqs = "requirement A { when E the T shall x }\nrequirement B { the T shall not x }\n\
-                    requirement C { while T is On when F the T shall be Off }\n\
+        let reqs = "requirement A { when e the T shall x }\nrequirement B { the T shall not x }\n\
+                    requirement C { while T is On when f the T shall be Off }\n\
                     invariant G { the T shall be Off }";
         let dir = verify_tree("verify-json", "", reqs);
         let (code, out, err) = verified(&dir, Format::Json, &mut entail_z3::Z3::on_path());
@@ -1038,7 +1041,7 @@ pub(crate) mod tests {
         assert_eq!(
             json["products"],
             serde_json::json!([
-                {"name": null, "features": ["D"], "conflict": "found"}
+                {"name": null, "components": ["D"], "conflict": "found"}
             ])
         );
         let file = &json["files"][0];
@@ -1056,17 +1059,17 @@ pub(crate) mod tests {
         assert_eq!(
             kinds,
             [
-                ("error", "`A` and `B` conflict on `E`"),
+                ("error", "`A` and `B` conflict on `T.e`"),
                 ("error", "`C` can never apply"),
             ]
         );
         let conflict = &findings[0];
         assert_eq!(
             (conflict["line"].clone(), conflict["column"].clone()),
-            (2.into(), 13.into())
+            (3.into(), 13.into())
         );
         assert_eq!(conflict["related"][0]["path"], "specs/a.spec.entail");
-        assert_eq!(conflict["related"][0]["line"], 3);
+        assert_eq!(conflict["related"][0]["line"], 4);
         assert_eq!(
             conflict["notes"],
             serde_json::json!(["from the state where T is Off", "in every product"])
@@ -1078,7 +1081,7 @@ pub(crate) mod tests {
         let dir = verify_tree(
             "verify-warn",
             toml,
-            "requirement C { where D when E the T shall x }",
+            "requirement C { where D when e the T shall x }",
         );
         let (code, out, _) = verified(&dir, Format::Json, &mut Broken);
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1106,8 +1109,8 @@ pub(crate) mod tests {
             );
             // The check's own report, and nothing from the solver.
             let reported = match format {
-                Format::Human => err.contains("`q` is not defined"),
-                Format::Json => out.contains("`q` is not defined"),
+                Format::Human => err.contains("`q` is not an action of `T`"),
+                Format::Json => out.contains("`q` is not an action of `T`"),
             };
             assert!(reported, "{out}{err}");
         }
@@ -1128,7 +1131,7 @@ pub(crate) mod tests {
         let dir = verify_tree(
             "verify-broken",
             "",
-            "requirement A { when E the T shall x }",
+            "requirement A { when e the T shall x }",
         );
         let (code, _, err) = verified(&dir, Format::Human, &mut Broken);
         assert_eq!(
@@ -1142,10 +1145,10 @@ pub(crate) mod tests {
         let dir = tree(
             "fails",
             &[
-                ("h.onto.entail", "class H\naction x"),
+                ("h.onto.entail", "object H { x() }"),
                 (
                     "good.spec.entail",
-                    "import h\nrequirement A { the H shall not x }",
+                    "import h\nsubject H\nrequirement A { the H shall not x }",
                 ),
                 ("bad.spec.entail", r#"requirement B { the H "x" }"#),
             ],
@@ -1170,16 +1173,15 @@ pub(crate) mod tests {
 
     #[test]
     fn json_reports_every_file_with_lines_and_columns() {
-        // The error is on line 3, after a multi-byte `é` in the same span.
-        let bad_src =
-            "import h\nrequirement A { the H shall not x }\nrequirement B { the H \"é\" }";
+        // The error is on line 4, after a multi-byte `é` in the same span.
+        let bad_src = "import h\nsubject H\nrequirement A { the H shall not x }\nrequirement B { the H \"é\" }";
         let dir = tree(
             "json",
             &[
-                ("h.onto.entail", "class H\naction x"),
+                ("h.onto.entail", "object H { x() }"),
                 (
                     "good.spec.entail",
-                    "import h\nrequirement C { the H shall not x }",
+                    "import h\nsubject H\nrequirement C { the H shall not x }",
                 ),
                 ("bad.spec.entail", bad_src),
             ],
@@ -1208,7 +1210,7 @@ pub(crate) mod tests {
         assert_eq!(d["span"]["end"], bad_src.len() - 2);
         // `"é"` is 3 characters but 4 bytes, so a byte column would end at 27.
         let lines_columns = [&d["line"], &d["column"], &d["end_line"], &d["end_column"]];
-        assert_eq!(lines_columns, [3, 23, 3, 26]);
+        assert_eq!(lines_columns, [4, 23, 4, 26]);
         assert_eq!(d["related"], serde_json::json!([]));
         assert!(entries[2]["error"].is_string(), "{json}");
         assert!(entries[2].get("diagnostics").is_none(), "{json}");
@@ -1240,7 +1242,7 @@ pub(crate) mod tests {
                 TOML,
                 (
                     "ontology/devices.onto.entail",
-                    "import hvac.sensors\nclass H\naction x\naction y",
+                    "import hvac.sensors\nobject H { x()\ny() }",
                 ),
                 (
                     "ontology/hvac/sensors.onto.entail",
@@ -1248,11 +1250,11 @@ pub(crate) mod tests {
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import devices\nrequirement A-1 { the H shall not x }",
+                    "import devices\nsubject H\nrequirement A-1 { the H shall not x }",
                 ),
                 (
                     "specs/b/b.spec.entail",
-                    "import devices\nrequirement A-1 { the H shall not y }",
+                    "import devices\nsubject H\nrequirement A-1 { the H shall not y }",
                 ),
                 ("specs/old.entail", ""),
                 (
@@ -1285,8 +1287,8 @@ pub(crate) mod tests {
             &serde_json::json!([{
                 "path": "specs/a.spec.entail",
                 "label": "first used here",
-                "span": {"start": 27, "end": 30},
-                "line": 2, "column": 13, "end_line": 2, "end_column": 16,
+                "span": {"start": 37, "end": 40},
+                "line": 3, "column": 13, "end_line": 3, "end_column": 16,
             }])
         );
         // From a folder inside, paths are shown from there.
@@ -1311,15 +1313,15 @@ pub(crate) mod tests {
                 ("ontology/devices.onto.entail", "import missing"),
                 (
                     "ontology/hvac/sensors.onto.entail",
-                    "import devices\nclass H\naction x\naction y",
+                    "import devices\nobject H { x()\ny() }",
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import hvac.sensors\nrequirement A-1 { the H shall not x }",
+                    "import hvac.sensors\nsubject H\nrequirement A-1 { the H shall not x }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import hvac.sensors\nrequirement A-1 { the H shall not y }",
+                    "import hvac.sensors\nsubject H\nrequirement A-1 { the H shall not y }",
                 ),
             ],
         );
@@ -1385,15 +1387,15 @@ pub(crate) mod tests {
                 ("one/devices.onto.entail", ""),
                 (
                     "one/hvac/sensors.onto.entail",
-                    "import devices\nclass H\naction x",
+                    "import devices\nobject H { x() }",
                 ),
                 (
                     "one/s.spec.entail",
-                    "import hvac.sensors\nrequirement A { the H shall not x }",
+                    "import hvac.sensors\nsubject H\nrequirement A { the H shall not x }",
                 ),
                 (
                     "two/t.spec.entail",
-                    "import devices\nrequirement A { the H shall not x }",
+                    "import devices\nsubject H\nrequirement A { the H shall not x }",
                 ),
             ],
         );
@@ -1433,9 +1435,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn each_feature_a_product_lists_must_be_defined() {
+    fn each_component_a_product_lists_must_be_defined() {
         let toml = "[project]\nbase_iri = \"https://example.com/t#\"\n\
-                    [products]\nfull = [\"Display\", \"Dispaly\", \"Reading\", \"log\"]\n\
+                    [products]\nfull = [\"Display\", \"Dispaly\", \"Reading\", \"T\"]\n\
                     basic = []\n";
         let dir = tree(
             "products",
@@ -1443,11 +1445,11 @@ pub(crate) mod tests {
                 ("entail.toml", toml),
                 (
                     "ontology/t.onto.entail",
-                    "feature Display\nclass Reading\naction log",
+                    "object T { has display?: Display }\nobject Display { blink() }\nenum Reading = R",
                 ),
                 (
                     "specs/a.spec.entail",
-                    "import t\nrequirement A { where Display the Reading shall not log }",
+                    "import t\nsubject Display\nrequirement A { the Display shall not blink }",
                 ),
             ],
         );
@@ -1460,8 +1462,8 @@ pub(crate) mod tests {
                     "entail.toml",
                     &[
                         "product `full` lists `Dispaly`, which the ontology does not define",
-                        "product `full` lists `Reading`, which is a class, not a feature",
-                        "product `full` lists `log`, which is an action, not a feature",
+                        "product `full` lists `Reading`, which is an enum, not an optional component",
+                        "product `full` lists `T`, which is not an optional component, so every product has it",
                     ]
                 ),
                 entry("ontology/t.onto.entail", &[]),
@@ -1470,13 +1472,16 @@ pub(crate) mod tests {
         );
         let d = &report["files"][0]["diagnostics"][0];
         assert_eq!([&d["line"], &d["column"]], [4, 20]);
-        assert_eq!(d["label"], "list a feature the ontology defines");
+        assert_eq!(
+            d["label"],
+            "list an optional component, one marked `has name?:` in its owner"
+        );
         // A named file loads only what it imports, so products go unchecked.
         let (code, report) = json(&dir, &["specs/a.spec.entail"]);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(summary(&report), [entry("specs/a.spec.entail", &[])]);
-        // Products that list only features pass.
-        let fixed = toml.replace(", \"Dispaly\", \"Reading\", \"log\"", "");
+        // Products that list only components pass.
+        let fixed = toml.replace(", \"Dispaly\", \"Reading\", \"T\"", "");
         std::fs::write(dir.join("entail.toml"), fixed).unwrap();
         let (code, report) = json(&dir, &[]);
         assert_eq!(code, ExitCode::SUCCESS, "{report}");
@@ -1493,14 +1498,14 @@ pub(crate) mod tests {
                 TOML,
                 ("ontology/a.onto.entail", "import b"),
                 ("ontology/b.onto.entail", "import a"),
-                ("ontology/h.onto.entail", "class H\naction x"),
+                ("ontology/h.onto.entail", "object H { x() }"),
                 (
                     "specs/s.spec.entail",
-                    "import h\nrequirement A { the H shall not x }",
+                    "import h\nsubject H\nrequirement A { the H shall not x }",
                 ),
                 (
                     "specs/t.spec.entail",
-                    "import h\nrequirement A { the H shall not x }\nrequirement A { the H shall not x }",
+                    "import h\nsubject H\nrequirement A { the H shall not x }\nrequirement A { the H shall not x }",
                 ),
                 ("specs/x.entail", ""),
             ],
@@ -1521,11 +1526,11 @@ pub(crate) mod tests {
                 "╭─[ ontology/a.onto.entail:1:1 ]",
                 "├─[ ontology/b.onto.entail:1:1 ]",
                 "Error: duplicate requirement ID `A`",
-                "╭─[ specs/t.spec.entail:2:13 ]",
-                "├─[ specs/s.spec.entail:2:13 ]",
-                "Error: duplicate requirement ID `A`",
                 "╭─[ specs/t.spec.entail:3:13 ]",
-                "├─[ specs/s.spec.entail:2:13 ]",
+                "├─[ specs/s.spec.entail:3:13 ]",
+                "Error: duplicate requirement ID `A`",
+                "╭─[ specs/t.spec.entail:4:13 ]",
+                "├─[ specs/s.spec.entail:3:13 ]",
                 "Error: `x.entail` does not say whether it holds definitions or requirements",
                 "╭─[ specs/x.entail:1:1 ]",
             ],
@@ -1552,19 +1557,19 @@ pub(crate) mod tests {
             "clash",
             &[
                 TOML,
-                ("ontology/a.onto.entail", "class X\naction go"),
-                ("ontology/b.onto.entail", "import a\nclass X"),
+                ("ontology/a.onto.entail", "object X { go() }"),
+                ("ontology/b.onto.entail", "import a\nobject X {}"),
                 (
                     "specs/a.spec.entail",
-                    "import a\nrequirement A { the X shall not go }",
+                    "import a\nsubject X\nrequirement A { the X shall not go }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import a\nrequirement A { the X shall not go }",
+                    "import a\nsubject X\nrequirement A { the X shall not go }",
                 ),
             ],
         );
-        let clash = "`X` is already defined as a class";
+        let clash = "`X` is already defined as an object";
         let duplicate = "duplicate requirement ID `A`";
         let (_, all) = json(&dir, &[]);
         let expected = [
@@ -1598,10 +1603,10 @@ pub(crate) mod tests {
             "file-project",
             &[
                 ("p/entail.toml", TOML.1),
-                ("p/ontology/devices.onto.entail", "class Device\naction go"),
+                ("p/ontology/devices.onto.entail", "object Device { go() }"),
                 (
                     "p/specs/s.spec.entail",
-                    "import devices\nrequirement A { the Device shall not go }",
+                    "import devices\nsubject Device\nrequirement A { the Device shall not go }",
                 ),
                 ("p/specs/x.onto.entail", ""),
                 ("p/ontology/hvac.fan.onto.entail", ""),

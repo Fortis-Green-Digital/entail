@@ -56,7 +56,7 @@ pub enum Vacuity {
     /// where every requirement holds and this one applies: it can never
     /// be tested, which usually means a wrong state or event, a state its
     /// own trigger can never leave, or that the product lacks one of its
-    /// features. This rests on the solver's word alone.
+    /// components. This rests on the solver's word alone.
     Vacuous,
     /// The solver could not decide.
     Unknown,
@@ -69,7 +69,7 @@ pub enum Vacuity {
 /// Asks `solver` whether the requirement at `index` in `formals` can apply
 /// in a step that meets every one of `formals`, keeps their frame, starts
 /// with at most one event, and holds exactly one value of each of `groups`
-/// at each tick, in a product with `features`. The solver chooses
+/// at each tick, in a product with `components`. The solver chooses
 /// everything, the environment's facts and the system's alike, because the
 /// question is whether the requirement can ever be tested. It checks any
 /// step it gets with [`evaluate`], [`moved`], and [`applies`].
@@ -77,11 +77,11 @@ pub fn vacuity<S: Solver>(
     formals: &[Formal],
     index: usize,
     groups: &[Group],
-    features: &BTreeSet<String>,
+    components: &BTreeSet<String>,
     solver: &mut S,
 ) -> Result<Vacuity, S::Error> {
     let mut encoding = Encoding::step();
-    encoding.fix_features(features);
+    encoding.fix_components(components);
     let mut asserts = Vec::from([
         encoding.applies(&formals[index]),
         encoding.exclusive(groups),
@@ -96,7 +96,7 @@ pub fn vacuity<S: Solver>(
         Answer::Unknown => return Ok(Vacuity::Unknown),
     };
     let mut trace = encoding.trace(&values);
-    trace.features = features.clone();
+    trace.components = components.clone();
     let held = formals
         .iter()
         .all(|f| evaluate(f, groups, &trace) == Verdict::Holds);
@@ -304,12 +304,12 @@ pub(crate) mod tests {
     }
 
     /// Whether, by the evaluator alone, some step of `universe` in a
-    /// product with `features` meets every one of `formals`, keeps their
+    /// product with `components` meets every one of `formals`, keeps their
     /// frame, and lets the one at `index` apply.
-    fn can_apply(formals: &[Formal], index: usize, features: &BTreeSet<String>) -> bool {
+    fn can_apply(formals: &[Formal], index: usize, components: &BTreeSet<String>) -> bool {
         let groups = groups();
         universe().iter().any(|trace| {
-            trace.features == *features
+            trace.components == *components
                 && judged(&groups, trace)
                 && formals
                     .iter()
@@ -327,19 +327,19 @@ pub(crate) mod tests {
         for (i, a) in pool.iter().enumerate().step_by(7) {
             for b in pool[i..].iter().step_by(11) {
                 let formals = [a.clone(), b.clone()];
-                for features in [BTreeSet::new(), BTreeSet::from(["D".to_string()])] {
+                for components in [BTreeSet::new(), BTreeSet::from(["D".to_string()])] {
                     let mut brute = Brute {
                         downward: i % 2 == 0,
                     };
-                    let found = vacuity(&formals, 0, &groups, &features, &mut brute).unwrap();
-                    let expected = can_apply(&formals, 0, &features);
+                    let found = vacuity(&formals, 0, &groups, &components, &mut brute).unwrap();
+                    let expected = can_apply(&formals, 0, &components);
                     match found {
                         Vacuity::Applies { trace } => {
                             assert!(expected, "{formals:?}");
                             assert!(applies(&formals[0], &trace));
                         }
                         Vacuity::Vacuous => {
-                            assert!(!expected, "{formals:?} {features:?}");
+                            assert!(!expected, "{formals:?} {components:?}");
                             vacuous += 1;
                         }
                         other => panic!("{other:?}"),
@@ -357,14 +357,14 @@ pub(crate) mod tests {
         // invariant that T is never On: it can apply, but never hold.
         let groups = groups();
         let change = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::from([state("Off")]),
             trigger: Some("E".to_string()),
             negated: false,
             response: state("On"),
         };
         let never_on = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: None,
             negated: true,
@@ -417,7 +417,7 @@ pub(crate) mod tests {
     fn passes_on_what_the_solver_cannot_do_and_flags_a_wrong_model() {
         let groups = groups();
         let formal = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: Some("E".to_string()),
             negated: false,

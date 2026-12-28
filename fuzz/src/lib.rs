@@ -5,7 +5,7 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Definition, Diagnostic, Response, Span, Spec, Text, Trigger};
+use entail_dsl::{Definition, Diagnostic, PropertyKind, Response, Span, Spec, Text};
 
 pub mod memory;
 
@@ -31,6 +31,7 @@ pub fn check_file(
     let (spec, _) = parse(src);
     imports_match_the_source(src, &spec)?;
     definitions_match_the_source(src, &spec)?;
+    lines_match_the_source(src, &spec)?;
     requirements_match_the_source(src, &spec)?;
     // Parsed directly, so a duplicate `FUZZ-OK` in `src` cannot hide it.
     let (spec, diagnostics) = parse(&format!("{src}{SENTINEL}"));
@@ -76,36 +77,71 @@ fn imports_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     Ok(())
 }
 
-/// Each definition's names are the source text at their spans, a class's
-/// note is the text at its span without the quotes, and each part lies
-/// inside the definition's span.
+/// Each definition's names are the source text at their spans and lie
+/// inside the definition's span, a property's inside the property's too,
+/// and each description is the text at its span with its quotes: a
+/// property's inside the property, a definition's before it.
 fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for d in &spec.definitions {
-        let (span, names, doc) = match d {
-            Definition::Class(c) => (
-                &c.span,
-                vec![Some(&c.name), c.superclass.as_ref()],
-                c.doc.as_ref(),
-            ),
-            Definition::Action(a) => (&a.span, vec![Some(&a.name), a.object.as_ref()], None),
-            Definition::State(g) => {
-                let mut names = vec![Some(&g.name), Some(&g.owner)];
-                names.extend(g.values.iter().map(Some));
-                (&g.span, names, None)
+        // Each name, with the spans that must hold it.
+        let mut names: Vec<(&Text, Vec<&Span>)> = Vec::new();
+        let mut descriptions: Vec<(&Text, &Span)> = Vec::new();
+        let (span, description) = match d {
+            Definition::Object(o) => {
+                names.push((&o.name, vec![&o.span]));
+                for p in &o.properties {
+                    let within = vec![&o.span, &p.span];
+                    names.push((&p.name, within.clone()));
+                    let types: Vec<&Text> = match &p.kind {
+                        PropertyKind::Values(values) => values.iter().collect(),
+                        PropertyKind::Typed(t) | PropertyKind::Component { object: t, .. } => {
+                            vec![t]
+                        }
+                        PropertyKind::Action(argument) => argument.iter().collect(),
+                        PropertyKind::Event => Vec::new(),
+                    };
+                    names.extend(types.into_iter().map(|t| (t, within.clone())));
+                    descriptions.extend(p.description.iter().map(|t| (t, &p.span)));
+                }
+                (&o.span, o.description.as_ref())
             }
-            Definition::Event(t) | Definition::Feature(t) => (&t.span, vec![Some(&t.name)], None),
+            Definition::Enum(e) => {
+                names.push((&e.name, vec![&e.span]));
+                names.extend(e.values.iter().map(|v| (v, vec![&e.span])));
+                (&e.span, e.description.as_ref())
+            }
         };
-        let mut texts: Vec<(&Span, String)> = names
-            .into_iter()
-            .flatten()
-            .map(|t| (&t.span, t.text.clone()))
-            .collect();
-        texts.extend(doc.map(|t| (&t.span, format!("\"{}\"", t.text))));
-        for (part, text) in texts {
-            let inside = span.start <= part.start && part.end <= span.end;
-            if !inside || src.get(part.clone()) != Some(text.as_str()) {
-                return Err(format!("this definition does not match its source: {d:?}"));
+        let bad = || Err(format!("this definition does not match its source: {d:?}"));
+        for (name, within) in names {
+            let inside = within
+                .iter()
+                .all(|s| s.start <= name.span.start && name.span.end <= s.end);
+            if !inside || src.get(name.span.clone()) != Some(name.text.as_str()) {
+                return bad();
             }
+        }
+        for (text, within) in descriptions {
+            let inside = within.start <= text.span.start && text.span.end <= within.end;
+            if !inside || src.get(text.span.clone()) != Some(format!("\"{}\"", text.text).as_str())
+            {
+                return bad();
+            }
+        }
+        if let Some(text) = description
+            && (text.span.end > span.start
+                || src.get(text.span.clone()) != Some(format!("\"{}\"", text.text).as_str()))
+        {
+            return bad();
+        }
+    }
+    Ok(())
+}
+
+/// Each `subject` and `object` line's name is the source text at its span.
+fn lines_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
+    for name in spec.subjects.iter().chain(&spec.named) {
+        if src.get(name.span.clone()) != Some(name.text.as_str()) {
+            return Err(format!("this line does not match its source: {name:?}"));
         }
     }
     Ok(())
@@ -117,11 +153,12 @@ fn definitions_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
 fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
     for r in &spec.requirements {
         let mut terms: Vec<&Text> = vec![&r.id, &r.system];
-        terms.extend(&r.features);
+        terms.extend(&r.components);
         terms.extend(r.states.iter().flat_map(|s| [&s.subject, &s.value]));
-        terms.extend(r.trigger.iter().map(|t| match t {
-            Trigger::When(event) | Trigger::If(event) => event,
-        }));
+        if let Some(trigger) = &r.trigger {
+            let event = trigger.event();
+            terms.extend(event.owner.iter().chain([&event.name]));
+        }
         match &r.response {
             Response::Action { action, object } => {
                 terms.extend(Some(action).into_iter().chain(object))
@@ -173,9 +210,7 @@ fn recovery_reaches_the_sentinel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entail_dsl::{
-        Action, Class, Import, Related, Requirement, StateCondition, StateGroup, Term,
-    };
+    use entail_dsl::{EventName, Import, Related, Requirement, StateCondition, Trigger};
 
     fn diagnostic(span: Span) -> Diagnostic {
         Diagnostic {
@@ -218,12 +253,15 @@ mod tests {
         Requirement {
             invariant: false,
             id: term("A-1"),
-            features: vec![term("F")],
+            components: vec![term("F")],
             states: vec![StateCondition {
                 subject: term("S"),
                 value: term("X"),
             }],
-            trigger: Some(Trigger::When(term("E"))),
+            trigger: Some(Trigger::When(EventName {
+                owner: Some(term("O")),
+                name: term("E"),
+            })),
             system: term("H"),
             negated: false,
             response: Response::Action {
@@ -237,7 +275,7 @@ mod tests {
     }
 
     const SRC: &str = "#[note = \"on\", description = \"d\"]\n\
-                       requirement A-1 { where F while S is X when E the H shall log R }";
+                       requirement A-1 { where F while S is X when O.E the H shall log R }";
 
     #[test]
     fn spans_must_slice_the_source_on_character_boundaries() {
@@ -276,6 +314,8 @@ mod tests {
         let matches = |i: Import| {
             let spec = Spec {
                 imports: vec![import(), i],
+                subjects: vec![],
+                named: vec![],
                 definitions: vec![],
                 requirements: vec![],
             };
@@ -296,85 +336,126 @@ mod tests {
         assert!(!matches(i), "module ends after the import");
     }
 
-    const DEFINITIONS: &str =
-        "class A : B \"n\"\naction a(A)\nstate S of A = X | Y\nevent E\nfeature F";
+    const DEFINITIONS: &str = "#[description = \"n\"]\nobject A {\n  #[description = \"p\"]\n  \
+                               s = X | Y\n  t: E\n  a(E)\n  b()\n  on e()\n  has c?: C\n}\n\
+                               #[description = \"m\"]\nenum E = V | W";
 
-    /// The definitions of `DEFINITIONS`, parsed at byte 0.
-    fn definitions() -> Vec<Definition> {
-        vec![
-            Definition::Class(Class {
-                name: text("A", 6..7),
-                superclass: Some(text("B", 10..11)),
-                doc: Some(text("n", 12..15)),
-                span: 0..15,
-            }),
-            Definition::Action(Action {
-                name: text("a", 23..24),
-                object: Some(text("A", 25..26)),
-                span: 16..27,
-            }),
-            Definition::State(StateGroup {
-                name: text("S", 34..35),
-                owner: text("A", 39..40),
-                values: vec![text("X", 43..44), text("Y", 47..48)],
-                span: 28..48,
-            }),
-            Definition::Event(Term {
-                name: text("E", 55..56),
-                span: 49..56,
-            }),
-            Definition::Feature(Term {
-                name: text("F", 65..66),
-                span: 57..66,
-            }),
-        ]
+    /// A spec with `definitions` and nothing else.
+    fn holding(definitions: Vec<Definition>) -> Spec {
+        Spec {
+            imports: vec![],
+            subjects: vec![],
+            named: vec![],
+            definitions,
+            requirements: vec![],
+        }
     }
 
     #[test]
     fn definitions_must_match_their_source() {
-        assert_eq!(entail_dsl::parse(DEFINITIONS).0.definitions, definitions());
-        let matches = |src: &str, definitions: Vec<Definition>| {
-            let spec = Spec {
-                imports: vec![],
-                definitions,
-                requirements: vec![],
-            };
-            definitions_match_the_source(src, &spec).is_ok()
-        };
+        let (parsed, diagnostics) = entail_dsl::parse(DEFINITIONS);
+        assert_eq!(diagnostics, []);
+        let definitions = || parsed.definitions.clone();
+        let matches =
+            |src: &str, d: Vec<Definition>| definitions_match_the_source(src, &holding(d)).is_ok();
         assert!(matches(DEFINITIONS, definitions()));
         // Each part, in a source that differs only there.
         for (from, to) in [
-            ("class A", "class Z"),
-            (": B", ": C"),
-            ("\"n\"", "(n)"),
-            ("a(A)", "a(B)"),
-            ("S of", "T of"),
-            ("of A", "of B"),
+            ("\"n\"", "\"o\""),
+            ("object A", "object Z"),
+            ("\"p\"", "\"q\""),
+            ("s =", "r ="),
             ("X |", "Z |"),
             ("| Y", "| Z"),
-            ("event E", "event G"),
-            ("feature F", "feature G"),
+            ("t: E", "u: E"),
+            (": E\n", ": F\n"),
+            ("a(E)", "g(E)"),
+            ("(E)", "(F)"),
+            ("on e", "on f"),
+            ("c?: C", "d?: C"),
+            (": C", ": D"),
+            ("\"m\"", "\"k\""),
+            ("enum E", "enum F"),
+            ("V |", "Q |"),
+            ("| W", "| Q"),
         ] {
-            let src = DEFINITIONS.replace(from, to);
+            assert!(DEFINITIONS.contains(from), "{from}");
+            let src = DEFINITIONS.replacen(from, to, 1);
             assert!(!matches(&src, definitions()), "{to}");
         }
-        // A definition's span that ends before its last part or starts
-        // after its first.
+        // A part outside the span that must hold it.
+        let object = |d: &mut Vec<Definition>| match &mut d[0] {
+            Definition::Object(o) => o.clone(),
+            Definition::Enum(_) => panic!(),
+        };
         let mut d = definitions();
-        if let Definition::Class(c) = &mut d[0] {
-            c.span.end = 14;
-        }
-        assert!(!matches(DEFINITIONS, d), "note ends after the class");
+        let mut o = object(&mut d);
+        o.span.start = o.description.as_ref().unwrap().span.end - 1;
+        d[0] = Definition::Object(o);
+        assert!(!matches(DEFINITIONS, d), "description inside the object");
+        // Ending where the object starts is still before it.
         let mut d = definitions();
-        if let Definition::Action(a) = &mut d[1] {
-            a.span.start = 24;
-        }
-        assert!(!matches(DEFINITIONS, d), "name starts before the action");
+        let mut o = object(&mut d);
+        o.span.start = o.description.as_ref().unwrap().span.end;
+        d[0] = Definition::Object(o);
+        assert!(
+            matches(DEFINITIONS, d),
+            "description just before the object"
+        );
         let mut d = definitions();
-        if let Definition::State(g) = &mut d[2] {
-            g.span.end = 47;
+        let mut o = object(&mut d);
+        o.span.end = o.properties.last().unwrap().span.end - 1;
+        d[0] = Definition::Object(o);
+        assert!(!matches(DEFINITIONS, d), "a property ends after the object");
+        let mut d = definitions();
+        let mut o = object(&mut d);
+        o.span.start = o.name.span.start + 1;
+        d[0] = Definition::Object(o);
+        assert!(!matches(DEFINITIONS, d), "name starts before the object");
+        // Properties that end with a name end there; the others start
+        // with their name.
+        for k in 0..6 {
+            let mut d = definitions();
+            let mut o = object(&mut d);
+            let p = &mut o.properties[k];
+            if [0, 1, 5].contains(&k) {
+                p.span.end -= 1;
+            } else {
+                p.span.start = p.name.span.start + 1;
+            }
+            d[0] = Definition::Object(o);
+            assert!(!matches(DEFINITIONS, d), "property {k} outside its span");
         }
-        assert!(!matches(DEFINITIONS, d), "last value ends after the group");
+        let mut d = definitions();
+        let mut o = object(&mut d);
+        let p = &mut o.properties[0];
+        p.span.start = p.description.as_ref().unwrap().span.start + 1;
+        d[0] = Definition::Object(o);
+        assert!(
+            !matches(DEFINITIONS, d),
+            "description starts before its property"
+        );
+        let mut d = definitions();
+        if let Definition::Enum(e) = &mut d[1] {
+            e.span.end -= 1;
+        }
+        assert!(!matches(DEFINITIONS, d), "a value ends after the enum");
+        let mut d = definitions();
+        if let Definition::Enum(e) = &mut d[1] {
+            e.span.start = e.description.as_ref().unwrap().span.end - 1;
+        }
+        assert!(!matches(DEFINITIONS, d), "description inside the enum");
+    }
+
+    #[test]
+    fn subject_and_object_lines_must_match_their_source() {
+        let src = "subject A\nobject B";
+        let (spec, _) = entail_dsl::parse(src);
+        assert_eq!(lines_match_the_source(src, &spec), Ok(()));
+        for (from, to) in [("subject A", "subject Z"), ("object B", "object Z")] {
+            let shifted = src.replace(from, to);
+            assert!(lines_match_the_source(&shifted, &spec).is_err(), "{to}");
+        }
     }
 
     #[test]
@@ -389,6 +470,8 @@ mod tests {
     fn requirements_must_match_their_source() {
         let spec = |r: Requirement| Spec {
             imports: vec![],
+            subjects: vec![],
+            named: vec![],
             definitions: vec![],
             requirements: vec![requirement(), r],
         };
@@ -425,18 +508,25 @@ mod tests {
         r.response = Response::State(text("log", 0..3));
         assert!(!matches(r), "state response span");
         let mut r = requirement();
-        shift(&mut r.features[0]);
-        assert!(!matches(r), "feature span");
+        shift(&mut r.components[0]);
+        assert!(!matches(r), "component span");
         let mut r = requirement();
         r.states[0].subject.text = "T".into();
         assert!(!matches(r), "state subject text");
         let mut r = requirement();
         shift(&mut r.states[0].value);
         assert!(!matches(r), "state value span");
-        for trigger in [Trigger::When(text("E", 0..1)), Trigger::If(text("E", 0..1))] {
-            let mut r = requirement();
-            r.trigger = Some(trigger);
-            assert!(!matches(r), "trigger span");
+        let event = || requirement().trigger.unwrap().event().clone();
+        let mut owner = event();
+        owner.owner.as_mut().map(shift);
+        let mut name = event();
+        shift(&mut name.name);
+        for event in [owner, name] {
+            for trigger in [Trigger::When(event.clone()), Trigger::If(event)] {
+                let mut r = requirement();
+                r.trigger = Some(trigger);
+                assert!(!matches(r), "trigger span");
+            }
         }
         let mut r = requirement();
         let note = r.note.as_mut().unwrap();
@@ -469,6 +559,8 @@ mod tests {
         last.span.start = start;
         Spec {
             imports: vec![],
+            subjects: vec![],
+            named: vec![],
             definitions: vec![],
             requirements: vec![requirement(), last],
         }
@@ -494,6 +586,8 @@ mod tests {
             !reached(
                 &Spec {
                     imports: vec![],
+                    subjects: vec![],
+                    named: vec![],
                     definitions: vec![],
                     requirements: vec![]
                 },
@@ -535,6 +629,8 @@ mod tests {
             (
                 Spec {
                     imports: vec![],
+                    subjects: vec![],
+                    named: vec![],
                     definitions: vec![],
                     requirements: vec![],
                 },
@@ -550,7 +646,13 @@ mod tests {
         };
         let wrong_definition = |src: &str| {
             let mut spec = entail_dsl::parse(src).0;
-            spec.definitions.extend(definitions());
+            spec.definitions
+                .extend(entail_dsl::parse(DEFINITIONS).0.definitions);
+            (spec, vec![])
+        };
+        let wrong_line = |src: &str| {
+            let mut spec = entail_dsl::parse(src).0;
+            spec.subjects.push(text("A", 0..1));
             (spec, vec![])
         };
         let wrong_id = |src: &str| {
@@ -564,6 +666,7 @@ mod tests {
         assert!(check_file(b"ab", parse, backwards).is_err());
         assert!(check_file(b"ab", wrong_import, check).is_err());
         assert!(check_file(b"ab", wrong_definition, check).is_err());
+        assert!(check_file(b"ab", wrong_line, check).is_err());
         assert!(check_file(b"ab", wrong_id, check).is_err());
         assert!(check_file(b"ab", no_spec, check).is_err());
         assert_eq!(check_file(&[0xff], no_spec, bad_span), Ok(()));

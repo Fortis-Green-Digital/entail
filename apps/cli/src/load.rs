@@ -41,7 +41,7 @@ pub struct Group {
     /// The files to report on, as `(shown path, path)`, sorted.
     pub given: Vec<(String, PathBuf)>,
     /// The products the project's `entail.toml` lists, when the group is
-    /// the whole project, so that every feature they name is loaded.
+    /// the whole project, so that every component they name is loaded.
     pub products: Option<Listed>,
 }
 

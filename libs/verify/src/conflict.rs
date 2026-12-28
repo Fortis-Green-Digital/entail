@@ -63,7 +63,7 @@ pub enum Conflict {
 }
 
 /// Checks whether some pre-state that meets the invariants of `formals`
-/// leaves the system no answer to `event`, in a product with `features`,
+/// leaves the system no answer to `event`, in a product with `components`,
 /// in which each of `groups` holds exactly one value at each tick. On a
 /// conflict it drops each requirement in turn, keeping it only if the
 /// system could then answer the same step, or if that check cannot
@@ -72,17 +72,17 @@ pub enum Conflict {
 pub fn conflict<S: Solver>(
     formals: &[Formal],
     groups: &[Group],
-    features: &BTreeSet<String>,
+    components: &BTreeSet<String>,
     event: &str,
     solver: &mut S,
 ) -> Result<Conflict, S::Error> {
     let check = Check {
         formals,
         groups,
-        features,
+        components,
     };
     let mut env = Encoding::step();
-    env.fix_features(features);
+    env.fix_components(components);
     let mut asserts = Vec::from([env.exclusive_at(groups, PRE)]);
     asserts.extend(formals.iter().map(|f| env.holds_before(f)));
     // The step's one event is `event`.
@@ -101,7 +101,7 @@ pub fn conflict<S: Solver>(
         Answer::Unsat => return Ok(Conflict::None),
         Answer::Unknown => return Ok(Conflict::Unknown),
     };
-    witness.features = features.clone();
+    witness.components = components.clone();
     let events: Vec<&Fact> = witness.ticks[POST].iter().collect();
     let valid = mixed(groups, &witness, PRE).is_none()
         && formals.iter().all(|f| holds_before(f, &witness))
@@ -168,7 +168,7 @@ enum Reply {
 struct Check<'a> {
     formals: &'a [Formal],
     groups: &'a [Group],
-    features: &'a BTreeSet<String>,
+    components: &'a BTreeSet<String>,
 }
 
 impl Check<'_> {
@@ -186,7 +186,7 @@ impl Check<'_> {
     /// pre-state and the event, pinned to `witness`'s.
     fn pinned(&self, witness: &Trace) -> Encoding {
         let mut sys = Encoding::step();
-        sys.fix_features(self.features);
+        sys.fix_components(self.components);
         let ticks = witness.ticks.iter().enumerate();
         let truths = ticks
             .flat_map(|(t, facts)| facts.iter().map(move |fact| (fact.clone(), t)))
@@ -224,7 +224,7 @@ impl Check<'_> {
             Answer::Unknown => Reply::Unknown,
             Answer::Sat(values) => {
                 let mut run = sys.trace(&values);
-                run.features = self.features.clone();
+                run.components = self.components.clone();
                 for (facts, environment) in run.ticks.iter_mut().zip(&witness.ticks) {
                     facts.extend(environment.iter().cloned());
                 }
@@ -256,18 +256,18 @@ pub enum Contradiction {
 }
 
 /// Checks whether some state meets every invariant of `formals` in a
-/// product with `features`, in which each of `groups` holds exactly one
+/// product with `components`, in which each of `groups` holds exactly one
 /// value. It asks for a step that no event starts, which leaves every
 /// state as it was, so only the invariants constrain it. With none, it
 /// drops each requirement in turn as [`conflict`] does.
 pub fn contradiction<S: Solver>(
     formals: &[Formal],
     groups: &[Group],
-    features: &BTreeSet<String>,
+    components: &BTreeSet<String>,
     solver: &mut S,
 ) -> Result<Contradiction, S::Error> {
     let everyone: Vec<usize> = (0..formals.len()).collect();
-    match still(formals, &everyone, groups, features, solver)? {
+    match still(formals, &everyone, groups, components, solver)? {
         Still::Unknown => return Ok(Contradiction::Unknown),
         Still::Step(trace) => {
             let held = formals
@@ -293,7 +293,7 @@ pub fn contradiction<S: Solver>(
             kept = rest;
             continue;
         }
-        match still(formals, &rest, groups, features, solver)? {
+        match still(formals, &rest, groups, components, solver)? {
             Still::None => kept = rest,
             Still::Unknown => undecided.push(dropped),
             Still::Step(_) => {}
@@ -319,11 +319,11 @@ fn still<S: Solver>(
     formals: &[Formal],
     chosen: &[usize],
     groups: &[Group],
-    features: &BTreeSet<String>,
+    components: &BTreeSet<String>,
     solver: &mut S,
 ) -> Result<Still, S::Error> {
     let mut encoding = Encoding::step();
-    encoding.fix_features(features);
+    encoding.fix_components(components);
     let mut asserts = Vec::from([encoding.exclusive(groups), encoding.frame(formals, groups)]);
     for event in events(formals) {
         let fired = encoding.event(&event);
@@ -334,7 +334,7 @@ fn still<S: Solver>(
     Ok(match solver.check(&script, &encoding.constants())? {
         Answer::Sat(values) => {
             let mut trace = encoding.trace(&values);
-            trace.features = features.clone();
+            trace.components = components.clone();
             Still::Step(trace)
         }
         Answer::Unsat => Still::None,
@@ -375,7 +375,7 @@ mod tests {
             events.cloned().collect()
         };
         steps.iter().any(|trace| {
-            trace.features == witness.features
+            trace.components == witness.components
                 && trace.ticks[PRE] == witness.ticks[PRE]
                 && event(trace) == event(witness)
                 && chosen
@@ -393,7 +393,7 @@ mod tests {
         steps: &[Trace],
         formals: &[Formal],
         event_name: &str,
-        features: &BTreeSet<String>,
+        components: &BTreeSet<String>,
     ) -> Vec<Trace> {
         let groups = groups();
         let all: Vec<&Formal> = formals.iter().collect();
@@ -401,7 +401,7 @@ mod tests {
         universe
             .iter()
             .filter(|trace| {
-                trace.features == *features
+                trace.components == *components
                     && trace.ticks[POST] == BTreeSet::from([fact.clone()])
                     && mixed(&groups, trace, PRE).is_none()
                     && formals.iter().all(|f| holds_before(f, trace))
@@ -426,12 +426,12 @@ mod tests {
         for (i, a) in pool.iter().enumerate().step_by(3) {
             for b in pool[i..].iter().step_by(7) {
                 let formals = [a.clone(), b.clone()];
-                for features in [BTreeSet::new(), BTreeSet::from(["D".to_string()])] {
+                for components in [BTreeSet::new(), BTreeSet::from(["D".to_string()])] {
                     let mut brute = Brute {
                         downward: found % 2 == 0,
                     };
-                    let result = conflict(&formals, &groups, &features, "E", &mut brute).unwrap();
-                    let defeated = defeats(&universe, &steps, &formals, "E", &features);
+                    let result = conflict(&formals, &groups, &components, "E", &mut brute).unwrap();
+                    let defeated = defeats(&universe, &steps, &formals, "E", &components);
                     let Conflict::Found {
                         requirements,
                         undecided,
@@ -475,7 +475,7 @@ mod tests {
 
     fn formal(trigger: Option<&str>, scope: &[Fact], negated: bool, response: Fact) -> Formal {
         Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: scope.to_vec(),
             trigger: trigger.map(s),
             negated,
@@ -747,10 +747,10 @@ mod tests {
                 undecided: Vec::new(),
             })
         );
-        // Only in a product with the feature.
-        let mut featured = formal(None, &[], false, state("Off"));
-        featured.features = vec![s("D")];
-        let pair = [formal(None, &[], false, state("On")), featured];
+        // Only in a product with the component.
+        let mut present = formal(None, &[], false, state("Off"));
+        present.components = vec![s("D")];
+        let pair = [formal(None, &[], false, state("On")), present];
         let met = contradiction(&pair, &groups, &none, &mut Brute { downward: false });
         assert!(matches!(met, Ok(Contradiction::None { .. })), "{met:?}");
         let with = BTreeSet::from([s("D")]);

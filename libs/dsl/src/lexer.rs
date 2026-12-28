@@ -15,11 +15,6 @@ pub(crate) enum Token<'src> {
     /// Text the lexer does not recognise, such as `é` or `@`.
     Invalid(&'src str),
     #[token("import", |_| Keyword::Import)]
-    #[token("class", |_| Keyword::Class)]
-    #[token("action", |_| Keyword::Action)]
-    #[token("state", |_| Keyword::State)]
-    #[token("event", |_| Keyword::Event)]
-    #[token("feature", |_| Keyword::Feature)]
     #[token("the", |_| Keyword::The)]
     #[token("shall", |_| Keyword::Shall)]
     #[token("when", |_| Keyword::When)]
@@ -112,11 +107,6 @@ pub(crate) enum Token<'src> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keyword {
     Import,
-    Class,
-    Action,
-    State,
-    Event,
-    Feature,
     The,
     Shall,
     When,
@@ -140,16 +130,17 @@ pub(crate) enum Keyword {
     Eventually,
     Always,
     Be,
-    /// Reserved, so that the parser can report `input state …`: entail
-    /// has no state groups the environment sets.
+    /// Reserved, so that the parser can report `input` before a property:
+    /// entail has no state groups the environment sets.
     Input,
     /// Reserved for the states a run starts in.
     Initially,
-    /// Reserved for an ontology file's `object` blocks.
+    /// Starts an object, with a block in an ontology file or without one
+    /// in a spec file.
     Object,
-    /// Reserved for the object a spec file's requirements are about.
+    /// Names the object a spec file's requirements are about.
     Subject,
-    /// Reserved for a named set of values.
+    /// Starts a named set of values.
     Enum,
     /// Reserved for a choice between objects.
     Union,
@@ -157,9 +148,9 @@ pub(crate) enum Keyword {
     Requirement,
     /// Starts an invariant, a rule that holds in every state.
     Invariant,
-    /// Reserved to mark a component or an owning list.
+    /// Marks a component, and later an owning list.
     Has,
-    /// Reserved to mark an event an object receives.
+    /// Marks an event an object receives.
     On,
     /// Reserved for a state group a product may pin.
     Const,
@@ -191,27 +182,19 @@ pub(crate) enum Keyword {
 
 impl Keyword {
     /// Keywords that start a top-level item, where recovery stops. None
-    /// appears inside an item, except `state` straight after `input`.
-    pub(crate) const ITEM_STARTS: [Keyword; 9] = [
+    /// appears inside an item.
+    pub(crate) const ITEM_STARTS: [Keyword; 6] = [
         Keyword::Requirement,
         Keyword::Invariant,
         Keyword::Import,
-        Keyword::Class,
-        Keyword::Action,
-        Keyword::State,
-        Keyword::Event,
-        Keyword::Feature,
-        Keyword::Input,
+        Keyword::Object,
+        Keyword::Enum,
+        Keyword::Subject,
     ];
 
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Import => "import",
-            Self::Class => "class",
-            Self::Action => "action",
-            Self::State => "state",
-            Self::Event => "event",
-            Self::Feature => "feature",
             Self::The => "the",
             Self::Shall => "shall",
             Self::When => "when",
@@ -299,7 +282,7 @@ mod tests {
 
     #[test]
     fn every_keyword_lexes_as_itself_and_prints_its_text() {
-        let src = "import class action state event feature the shall when while \
+        let src = "import the shall when while \
                    if then where and or not is of within every after before for \
                    until immediately eventually always be initially object subject \
                    enum union requirement invariant has on const each some one child \

@@ -1,0 +1,16 @@
+// The display is optional, so these requirements apply only in products
+// that ship it. The file's `subject Display` says so for each of them, as
+// `where Display` would. They answer the thermostat's events, so each
+// trigger names the object that receives it.
+import thermostat
+subject Display
+object Thermostat
+
+requirement THERM-008 { when Thermostat.reading the Display shall show Reading }
+
+// Complex: conditions go in the order `where`, `while`, then `when` or `if`
+requirement THERM-009 {
+  while Thermostat is Heating and Thermostat is Healthy
+  when Thermostat.sensorFault
+  the Display shall show Error
+}

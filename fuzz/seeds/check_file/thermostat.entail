@@ -1,33 +1,35 @@
-// A valid file: checked alone, it defines every term its requirements use.
-class Device
-state Health of Device = Healthy | Faulted
-class Thermostat : Device "Wall-mounted controller"
-class Reading
-class Error
-state Mode of Thermostat = Idle | Heating
-event ReadingArrives
-event SensorFault
-event Reset
-feature Display
-action log(Reading)
-action show(Error)
-action shut-down
+// A valid file apart from its timings: checked alone, it defines every
+// term its requirements use.
+enum Health = Healthy | Faulted
+enum Message = Reading | Error
+#[description = "Wall-mounted controller"]
+object Thermostat {
+  health: Health
+  mode = Idle | Heating
+  on reading()
+  on sensorFault()
+  on reset()
+  log(Message)
+  shut-down()
+  has display?: Display
+}
+object Display { show(Message) }
+subject Thermostat
+object Display
 
-// Ubiquitous
-requirement THERM-001 { the Thermostat shall log Reading every 10 s }
+// Event-driven, with a note and a timing
+#[note = "x"]
+requirement THERM-002 { when reading the Thermostat shall log Reading within 1 s }
 
-// Event-driven, with an unchecked note
-requirement THERM-002 { when ReadingArrives the Thermostat shall log Reading within 1 s "x" }
-
-// State-driven, with a state of the superclass
-requirement THERM-003 { while the Thermostat is Heating for 5 min and Thermostat is Healthy the Thermostat shall log Reading every 1 s }
+// State-driven
+requirement THERM-003 { while the Thermostat is Heating for 5 min and Thermostat is Healthy when reading the Thermostat shall log Reading every 1 s }
 
 // Unwanted behaviour
-requirement THERM-004 { if SensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if sensorFault then the Thermostat shall shut-down }
 
-// Optional feature
-requirement THERM-005 { where Display when SensorFault the Thermostat shall show Error immediately }
+// An optional component's state needs `where`
+requirement THERM-005 { where Display when Display.press the Thermostat shall log Error immediately }
 
 // State responses
-requirement THERM-006 { if SensorFault then the Thermostat shall be Idle until Reset }
+requirement THERM-006 { if sensorFault then the Thermostat shall be Idle until reset }
 invariant THERM-007 { while Thermostat is Faulted the Thermostat shall not be Heating }

@@ -3,7 +3,7 @@
 //! An [`Encoding`] covers one step: each state a requirement names becomes
 //! one Boolean constant at its pre-state, tick 0, and one at its
 //! post-state, tick 1; each event and action one constant at tick 1; and
-//! each feature one constant. [`Encoding::holds`] builds the formula that
+//! each component one constant. [`Encoding::holds`] builds the formula that
 //! the step satisfies a requirement, as [`evaluate`] judges it.
 //! [`Encoding::exclusive`] is the formula that each state group holds
 //! exactly one value at each tick, [`Encoding::single_event`] that at most
@@ -53,8 +53,8 @@ impl Term {
 enum Atom {
     /// The fact is true at the tick, [`PRE`] or [`POST`].
     At(Fact, usize),
-    /// The product has the feature.
-    Feature(String),
+    /// The product has the component.
+    Component(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,8 +78,8 @@ pub struct Encoding {
     nodes: Vec<Node>,
     /// Where each node is, so that an equal one is never built twice.
     shared: BTreeMap<Node, usize>,
-    /// The features of the one product the step is of, if fixed: each
-    /// feature is then a constant rather than the solver's choice.
+    /// The components of the one product the step is of, if fixed: each
+    /// component is then a constant rather than the solver's choice.
     product: Option<BTreeSet<String>>,
     /// One side's facts, fixed to known values for the formulas built
     /// while it is set.
@@ -134,10 +134,10 @@ impl Encoding {
         }
     }
 
-    /// Makes every feature, in formulas built from now on, true exactly
-    /// when `features` has it.
-    pub(crate) fn fix_features(&mut self, features: &BTreeSet<String>) {
-        self.product = Some(features.clone());
+    /// Makes every component, in formulas built from now on, true exactly
+    /// when `components` has it.
+    pub(crate) fn fix_components(&mut self, components: &BTreeSet<String>) {
+        self.product = Some(components.clone());
     }
 
     /// Fixes one side's facts, in formulas built from now on, or with
@@ -177,7 +177,7 @@ impl Encoding {
     /// The value `atom` is fixed to, if it is.
     fn fixed(&self, atom: &Atom) -> Option<bool> {
         match atom {
-            Atom::Feature(name) => self.product.as_ref().map(|p| p.contains(name)),
+            Atom::Component(name) => self.product.as_ref().map(|p| p.contains(name)),
             Atom::At(fact, t) => {
                 let pin = self.pin.as_ref()?;
                 let fixed = side(fact, *t) == pin.side;
@@ -265,14 +265,14 @@ impl Encoding {
         Term(self.negate(term.0))
     }
 
-    /// The conjunction of the features `formal` needs.
-    fn featured(&mut self, formal: &Formal) -> usize {
-        let features = formal
-            .features
+    /// The conjunction of the components `formal` needs.
+    fn present(&mut self, formal: &Formal) -> usize {
+        let components = formal
+            .components
             .iter()
-            .map(|f| self.atom(Atom::Feature(f.clone())))
+            .map(|f| self.atom(Atom::Component(f.clone())))
             .collect();
-        self.and(features)
+        self.and(components)
     }
 
     /// That every state of `formal`'s `while` clause holds at tick `t`.
@@ -323,8 +323,8 @@ impl Encoding {
             let then = self.met(formal, POST);
             self.implies(when, then)
         };
-        let features = self.featured(formal);
-        Term(self.implies(features, body))
+        let components = self.present(formal);
+        Term(self.implies(components, body))
     }
 
     /// That the pre-state meets `formal` if it is an invariant; true for
@@ -336,8 +336,8 @@ impl Encoding {
         let when = self.scoped(formal, PRE);
         let then = self.met(formal, PRE);
         let body = self.implies(when, then);
-        let features = self.featured(formal);
-        Term(self.implies(features, body))
+        let components = self.present(formal);
+        Term(self.implies(components, body))
     }
 
     /// That `formal` applies on the step, as [`crate::applies`] judges it.
@@ -350,8 +350,8 @@ impl Encoding {
         } else {
             self.scoped(formal, PRE)
         };
-        let features = self.featured(formal);
-        Term(self.and(Vec::from([features, body])))
+        let components = self.present(formal);
+        Term(self.and(Vec::from([components, body])))
     }
 
     /// That `event` starts the step.
@@ -385,7 +385,7 @@ impl Encoding {
         for group in groups {
             let mut setters = Vec::new();
             for formal in formals.iter().filter(|f| sets(f, group)) {
-                let both = Vec::from([self.featured(formal), self.triggered(formal)]);
+                let both = Vec::from([self.present(formal), self.triggered(formal)]);
                 setters.push(self.and(both));
             }
             let released = self.or(setters);
@@ -455,13 +455,13 @@ impl Encoding {
     /// value in `values`. A constant without a value is false.
     pub(crate) fn trace(&self, values: &[bool]) -> Trace {
         let mut trace = Trace {
-            features: BTreeSet::new(),
+            components: BTreeSet::new(),
             ticks: vec![BTreeSet::new(); 2],
         };
         for (atom, _) in self.free().zip(values).filter(|&(_, &value)| value) {
             match atom {
                 Atom::At(fact, t) => trace.ticks[*t].insert(fact.clone()),
-                Atom::Feature(name) => trace.features.insert(name.clone()),
+                Atom::Component(name) => trace.components.insert(name.clone()),
             };
         }
         trace
@@ -477,7 +477,7 @@ impl Encoding {
                     .ticks
                     .get(*t)
                     .is_some_and(|facts| facts.contains(fact)),
-                Node::Atom(Atom::Feature(name)) => trace.features.contains(name),
+                Node::Atom(Atom::Component(name)) => trace.components.contains(name),
                 Node::Not(part) => !values[*part],
                 Node::And(parts) => parts.iter().all(|&p| values[p]),
                 Node::Or(parts) => parts.iter().any(|&p| values[p]),
@@ -490,7 +490,7 @@ impl Encoding {
     /// The encoding as an SMT-LIB script that asserts each of `asserts`
     /// and checks whether they can all hold. Facts are named for what they
     /// say, as `|E@1|` for event `E` at tick 1, `|T.x(Reading)@1|` for an
-    /// action, `|T=On@0|` for a state, and `|feature Display|`; formulas
+    /// action, `|T=On@0|` for a state, and `|component Display|`; formulas
     /// are named `|#n|`. The lexer keeps `@`, `=`, `.`, `(`, `)`, `#`,
     /// `|`, and spaces out of entail names, so the names cannot clash.
     /// Nothing checks a [`Formal`] built by hand, and a name with one of
@@ -649,7 +649,7 @@ impl Encoding {
 /// The SMT-LIB symbol for `atom`.
 fn symbol(atom: &Atom) -> String {
     match atom {
-        Atom::Feature(name) => format!("|feature {name}|"),
+        Atom::Component(name) => format!("|component {name}|"),
         Atom::At(fact, t) => match fact {
             Fact::Event(name) => format!("|{name}@{t}|"),
             Fact::Action {
@@ -707,7 +707,7 @@ pub(crate) mod tests {
     }
 
     /// Every step over `T`'s four states at each tick, events `E` and `F`,
-    /// action `x`, and feature `D`, judged or not.
+    /// action `x`, and component `D`, judged or not.
     pub(crate) fn universe() -> Vec<Trace> {
         let states = ["On", "Off", "Hot", "Cold"].map(state);
         let after = [event("E"), event("F"), x()];
@@ -716,7 +716,7 @@ pub(crate) mod tests {
             .map(|mask| {
                 let bit = |i: usize| mask >> i & 1 == 1;
                 let mut trace = Trace {
-                    features: BTreeSet::new(),
+                    components: BTreeSet::new(),
                     ticks: vec![BTreeSet::new(); 2],
                 };
                 for (i, fact) in states.iter().enumerate() {
@@ -733,7 +733,7 @@ pub(crate) mod tests {
                     }
                 }
                 if bit(bits - 1) {
-                    trace.features.insert(s("D"));
+                    trace.components.insert(s("D"));
                 }
                 trace
             })
@@ -755,9 +755,9 @@ pub(crate) mod tests {
                         if trigger.is_none() && !negated && response == x() {
                             continue;
                         }
-                        for features in [Vec::new(), Vec::from([s("D")])] {
+                        for components in [Vec::new(), Vec::from([s("D")])] {
                             pool.push(Formal {
-                                features,
+                                components,
                                 scope: scope.clone(),
                                 trigger: trigger.map(s),
                                 negated,
@@ -775,7 +775,7 @@ pub(crate) mod tests {
     /// rejecting it.
     pub(crate) fn judged(groups: &[Group], trace: &Trace) -> bool {
         let any = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: None,
             negated: true,
@@ -827,13 +827,13 @@ pub(crate) mod tests {
                     .filter(|(fact, t)| crate::smt::side(fact, *t) == side)
                     .collect();
                 let mut encoding = Encoding::step();
-                encoding.fix_features(&pinned.features);
+                encoding.fix_components(&pinned.components);
                 encoding.pin(Some(Pin { side, truths }));
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let formal = &pool[(seed >> 33) as usize % pool.len()];
                 let holds = encoding.holds(formal);
                 let shares = |trace: &Trace| {
-                    trace.features == pinned.features
+                    trace.components == pinned.components
                         && [PRE, POST].into_iter().all(|t| {
                             let mine = |facts: &BTreeSet<Fact>| -> BTreeSet<Fact> {
                                 facts
@@ -864,7 +864,7 @@ pub(crate) mod tests {
         let exclusive = encoding.exclusive(&groups);
         let pre = encoding.exclusive_at(&groups, PRE);
         let two = [event("E"), event("F")].map(|e| Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: match e {
                 Fact::Event(name) => Some(name),
@@ -919,7 +919,7 @@ pub(crate) mod tests {
     #[test]
     fn prints_an_smt_lib_script() {
         let formal = Formal {
-            features: Vec::from([s("D")]),
+            components: Vec::from([s("D")]),
             scope: Vec::from([state("On")]),
             trigger: Some(s("E")),
             negated: false,
@@ -941,8 +941,8 @@ pub(crate) mod tests {
 (declare-const |T.log(Reading)@1| Bool)
 (define-fun |#6| () Bool (not |#4|))
 (define-fun |#7| () Bool (or |T.log(Reading)@1| |#6|))
-(declare-const |feature D| Bool)
-(define-fun |#9| () Bool (not |feature D|))
+(declare-const |component D| Bool)
+(define-fun |#9| () Bool (not |component D|))
 (define-fun |#10| () Bool (or |#7| |#9|))
 (define-fun |#11| () Bool (not |#10|))
 (assert |#11|)
@@ -981,7 +981,7 @@ pub(crate) mod tests {
         // With the system pinned to do nothing, a triggered action leaves
         // only that no `E` comes.
         let formal = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::new(),
             trigger: Some(s("E")),
             negated: false,
@@ -1014,7 +1014,7 @@ pub(crate) mod tests {
     #[test]
     fn binds_one_side_by_forall() {
         let formal = Formal {
-            features: Vec::new(),
+            components: Vec::new(),
             scope: Vec::from([state("On")]),
             trigger: Some(s("E")),
             negated: false,
@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
         };
         assert_eq!(symbol(&Atom::At(object, 1)), "|T.log(Reading)@1|");
         assert_eq!(symbol(&Atom::At(event("E"), 1)), "|E@1|");
-        assert_eq!(symbol(&Atom::Feature(s("D"))), "|feature D|");
+        assert_eq!(symbol(&Atom::Component(s("D"))), "|component D|");
     }
 
     #[test]

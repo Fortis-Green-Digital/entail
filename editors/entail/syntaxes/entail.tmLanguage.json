@@ -9,10 +9,9 @@
     { "include": "#string" },
     { "include": "#import" },
     { "include": "#requirement" },
-    { "include": "#class" },
-    { "include": "#state" },
-    { "include": "#action" },
-    { "include": "#event-or-feature" },
+    { "include": "#object" },
+    { "include": "#definition" },
+    { "include": "#trigger" },
     { "include": "#response" },
     { "include": "#state-value" },
     { "include": "#duration" },
@@ -68,40 +67,91 @@
         "2": { "name": "entity.name.tag.requirement.entail" }
       }
     },
-    "class": {
-      "match": "(?<![A-Za-z0-9_-])(class)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s*(:)\\s*([A-Za-z][A-Za-z0-9_-]*))?)?",
-      "captures": {
-        "1": { "name": "storage.type.class.entail" },
-        "2": { "name": "entity.name.type.class.entail" },
-        "3": { "name": "punctuation.separator.inheritance.entail" },
-        "4": { "name": "entity.other.inherited-class.entail" }
-      }
+    "object": {
+      "comment": "`object Name { … }`: a block of properties, one level deep.",
+      "begin": "(?<![A-Za-z0-9_-])(object)(?![A-Za-z0-9_-])\\s+([A-Za-z][A-Za-z0-9_-]*)\\s*(\\{)",
+      "beginCaptures": {
+        "1": { "name": "storage.type.object.entail" },
+        "2": { "name": "entity.name.type.object.entail" },
+        "3": { "name": "punctuation.section.block.begin.entail" }
+      },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.section.block.end.entail" } },
+      "name": "meta.object.entail",
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#attribute" },
+        { "include": "#string" },
+        { "include": "#property" },
+        { "include": "#state-value" },
+        { "include": "#keyword" },
+        { "include": "#name" },
+        { "include": "#punctuation" }
+      ]
     },
-    "state": {
-      "match": "(?<![A-Za-z0-9_-])(?:(input)\\s+)?(state)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s+(of)\\s+([A-Za-z][A-Za-z0-9_-]*))?)?",
-      "captures": {
-        "1": { "name": "storage.modifier.input.entail" },
-        "2": { "name": "storage.type.state.entail" },
-        "3": { "name": "entity.name.type.enum.entail" },
-        "4": { "name": "keyword.other.word.entail" },
-        "5": { "name": "entity.name.type.class.entail" }
-      }
+    "property": {
+      "patterns": [
+        {
+          "comment": "`on reading()`: an event the object receives.",
+          "match": "(?<![A-Za-z0-9_-])(on)(?![A-Za-z0-9_-])\\s+([A-Za-z][A-Za-z0-9_-]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.on.entail" },
+            "2": { "name": "entity.name.function.event.entail" }
+          }
+        },
+        {
+          "comment": "`has display?: Display`: a component.",
+          "match": "(?<![A-Za-z0-9_-])(has)(?![A-Za-z0-9_-])\\s+([A-Za-z][A-Za-z0-9_-]*)\\s*(\\?)?\\s*(:)\\s*([A-Za-z][A-Za-z0-9_-]*)?",
+          "captures": {
+            "1": { "name": "storage.modifier.has.entail" },
+            "2": { "name": "variable.other.property.entail" },
+            "3": { "name": "keyword.operator.optional.entail" },
+            "4": { "name": "punctuation.separator.entail" },
+            "5": { "name": "entity.name.type.object.entail" }
+          }
+        },
+        {
+          "comment": "`log(Message)` or `heat()`: an action, with the enum it takes.",
+          "match": "([A-Za-z][A-Za-z0-9_-]*)\\s*(\\()\\s*([A-Za-z][A-Za-z0-9_-]*)?\\s*(\\))?",
+          "captures": {
+            "1": { "name": "entity.name.function.action.entail" },
+            "2": { "name": "punctuation.definition.parameters.begin.entail" },
+            "3": { "name": "entity.name.type.enum.entail" },
+            "4": { "name": "punctuation.definition.parameters.end.entail" }
+          }
+        },
+        {
+          "comment": "`health: Health`: a state group typed by an enum.",
+          "match": "([A-Za-z][A-Za-z0-9_-]*)\\s*(:)\\s*([A-Za-z][A-Za-z0-9_-]*)?",
+          "captures": {
+            "1": { "name": "variable.other.property.entail" },
+            "2": { "name": "punctuation.separator.entail" },
+            "3": { "name": "entity.name.type.enum.entail" }
+          }
+        },
+        {
+          "comment": "`mode = Idle | Heating`: a state group with its own values.",
+          "match": "([A-Za-z][A-Za-z0-9_-]*)(?=\\s*=)",
+          "captures": { "1": { "name": "variable.other.property.entail" } }
+        }
+      ]
     },
-    "action": {
-      "match": "(?<![A-Za-z0-9_-])(action)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*)(?:\\s*(\\()\\s*([A-Za-z][A-Za-z0-9_-]*)\\s*(\\)))?)?",
-      "captures": {
-        "1": { "name": "storage.type.action.entail" },
-        "2": { "name": "entity.name.function.action.entail" },
-        "3": { "name": "punctuation.definition.parameters.begin.entail" },
-        "4": { "name": "entity.name.type.class.entail" },
-        "5": { "name": "punctuation.definition.parameters.end.entail" }
-      }
-    },
-    "event-or-feature": {
-      "match": "(?<![A-Za-z0-9_-])(event|feature)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
+    "definition": {
+      "comment": "`enum Name = …`, and a spec's `subject Name` and `object Name` lines.",
+      "match": "(?<![A-Za-z0-9_-])(enum|union|subject|object)(?![A-Za-z0-9_-])(?:\\s+([A-Za-z][A-Za-z0-9_-]*))?",
       "captures": {
         "1": { "name": "storage.type.$1.entail" },
         "2": { "name": "entity.name.type.$1.entail" }
+      }
+    },
+    "trigger": {
+      "comment": "`when reading`, or `if Thermostat.sensorFault then`: the event, and the object that receives it.",
+      "match": "(?<![A-Za-z0-9_-])(when|if)(?![A-Za-z0-9_-])\\s+(?:([A-Za-z][A-Za-z0-9_-]*)\\s*(\\.)\\s*)?(?!(?:the|is)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*)",
+      "captures": {
+        "1": { "name": "keyword.control.conditional.entail" },
+        "2": { "name": "entity.name.type.object.entail" },
+        "3": { "name": "punctuation.separator.entail" },
+        "4": { "name": "entity.name.function.event.entail" }
       }
     },
     "response": {
@@ -152,7 +202,7 @@
         },
         {
           "name": "storage.type.entail",
-          "match": "(?<![A-Za-z0-9_-])(?:requirement|invariant|import|object|subject|enum|union|class|action|state|event|feature|input)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:requirement|invariant|import|object|subject|enum|union|input)(?![A-Za-z0-9_-])"
         },
         {
           "name": "storage.modifier.entail",

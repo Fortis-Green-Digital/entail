@@ -5,5 +5,5 @@ import late
 import when
 import hvac .x
 requirement A-2 { the Heater shall
-class Sensor
+object Sensor {}
 requirement A-3 { the Heater shall off }
