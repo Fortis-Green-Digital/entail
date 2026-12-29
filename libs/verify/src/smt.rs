@@ -34,7 +34,7 @@ use core::fmt::Write;
 
 use entail_dsl::Quantifier;
 
-use crate::eval::{Parent, Trace, instance, sets};
+use crate::eval::{Parent, Trace, instance};
 use crate::formal::{Fact, Formal, Of, POST, PRE, Reach, Relation, Trigger, events};
 use crate::groups::Group;
 use crate::slots::Slots;
@@ -882,9 +882,6 @@ impl Encoding {
     ) -> Term {
         let mut parts = Vec::new();
         for (g, group) in groups.iter().enumerate() {
-            // An item with no trigger is never triggered, so it releases
-            // nothing.
-            let setters: Vec<&Formal> = formals.iter().filter(|f| sets(f, group)).collect();
             for (when, holder) in self.holders(group) {
                 if free == Some((g, holder.as_str())) {
                     continue;
@@ -896,7 +893,9 @@ impl Encoding {
                     _ => false,
                 };
                 let mut released = Vec::new();
-                for &formal in &setters {
+                // An item with no trigger is never triggered, so
+                // `triggered` folds its release to false.
+                for formal in formals {
                     let present = self.present(formal);
                     for (bound, b) in self.bindings(formal) {
                         let triggered = self.triggered(formal, &b);

@@ -558,19 +558,6 @@ pub fn applies(formal: &Formal, trace: &Trace) -> bool {
     })
 }
 
-/// Whether `formal` sets `group`: it has a trigger, and its response is a
-/// state, `shall be` or `shall not be`, of the group's subject and one of
-/// its values, so any of them.
-pub(crate) fn sets(formal: &Formal, group: &Group) -> bool {
-    formal.trigger.is_some()
-        && formal.response.iter().any(|fact| match fact {
-            Fact::State { subject, value } => {
-                *subject == group.subject && group.values.contains(value)
-            }
-            _ => false,
-        })
-}
-
 /// Whether some requirement of `formals` that applies on `trace` sets
 /// `group` for `holder`, which frees it to change in the step: a
 /// triggered one whose response, from an instance it binds, is about
