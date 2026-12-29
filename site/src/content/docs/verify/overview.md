@@ -40,7 +40,7 @@ When lists hold instances, the proof covers every tree of up to `--slots` instan
 the product with every component: no conflict, for runs of any length with up to 3 `File` and 3 `Folder` instances
 ```
 
-A larger `--slots` covers larger trees and takes longer: the example drive takes about 4 seconds at 3 and about 100 at 4.
+A larger `--slots` covers larger trees and takes longer: the example drive takes about 4 seconds at 3 and about 2 minutes at 4. [Trees and slots](/verify/trees/) explains what the bound covers, how to choose it, and how to read findings about instances.
 
 ## Every conflict is real
 

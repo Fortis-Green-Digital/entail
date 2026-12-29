@@ -28,7 +28,7 @@ export default defineConfig({
 				shiki: { langs: [entail] },
 				defaultProps: { wrap: true, overridesByLang: { text: { wrap: false } } },
 			},
-			sidebar: [{ label: 'Overview', link: '/' }, 'architecture', 'internals', 'checks', 'sites'],
+			sidebar: [{ label: 'Overview', link: '/' }, 'architecture', 'internals', 'slots', 'checks', 'sites'],
 		}),
 	],
 });

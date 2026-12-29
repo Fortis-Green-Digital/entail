@@ -100,39 +100,13 @@ A state response over instances takes the bound instance or `each`, as in `when 
 
 ## Verify checks every tree up to a size
 
-`entail verify` cannot check every possible drive, so it checks every tree of up to three instances of each kind: every way three folders and three files can sit, and every state each can be in. `--slots` changes the size:
+`entail verify` cannot check every possible drive, so it checks every tree of up to three instances of each kind: every way three folders and three files can sit, none included, and every state each can be in. `--slots` changes the size, and the summary names it:
 
 ```text
 the product with every component: no conflict, for runs of any length with up to 3 `File` and 3 `Folder` instances
 ```
 
-The drive's `FS-011` sets everything below a locked folder ReadOnly. Without it, locking a folder breaks the invariant that a read-only folder's items are read-only, and the notes say which tree shows it and which instance received the event:
-
-```text
-Error: `FS-001` and `FS-010` conflict on `Folder.lock`
-   ╭─[ specs/folder.spec.entail:6:13 ]
-   │
- 6 │ requirement FS-001 { when lock the Folder shall be ReadOnly }
-   │             ───┬──
-   │                ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.lock`
-   │
-   ├─[ specs/item.spec.entail:6:11 ]
-   │
- 6 │ invariant FS-010 { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }
-   │           ───┬──
-   │              ╰──── conflicts with it
-   │
-   │ Note 1: from the state where File 2 is Writable, File 3 is ReadOnly, File 2 is Clean, File 3 is Clean, Folder 1 is Writable, Folder 2 is Writable and Folder 3 is Writable
-   │
-   │ Note 2: with `File 2` in `Folder 1`, `File 3` in `Folder 2`, `Folder 1` in `Drive`, `Folder 2` in `Drive` and `Folder 3` in `Folder 1`
-   │
-   │ Note 3: `Folder 1` receives the event
-   │
-   │ Note 4: in every product
-───╯
-```
-
-Instances are numbered `Folder 1` up. A state that meets the invariants counts as one a run can reach whatever the tree, so a proof over trees of three covers runs of any length over those trees.
+Findings number instances `Folder 1` up, and notes say where each sits and which one received the event. [Trees and slots](/verify/trees/) explains how to read them, how to choose `--slots`, and what a pass within the bound does not prove.
 
 ## Actions that take an instance
 

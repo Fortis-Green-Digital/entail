@@ -42,7 +42,7 @@ Verifies the whole project around the current folder, after checking it as `enta
 | `--format human` | yes | A readable report on standard error. |
 | `--format json` | | One JSON document on standard output. See [JSON output](/reference/json/#entail-verify). |
 | `--timeout SECONDS` | `60` | The most seconds Z3 may take over one query, after which the question counts as undecided. `0` means no limit. |
-| `--slots N` | `3` | The most instances of each kind, an object a list holds, that a check covers: every tree up to that many is checked. See [Trees up to a fixed size](/verify/overview/#trees-up-to-a-fixed-size). |
+| `--slots N` | `3` | The most instances of each kind, an object a list holds, that a check covers: every tree up to that many is checked. See [Trees and slots](/verify/trees/). |
 
 Exits 1 on a conflict, a contradiction, or a requirement that can never apply. If the project fails `entail check`, it prints the check's report instead and exits 1.
 

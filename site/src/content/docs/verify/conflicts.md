@@ -62,7 +62,7 @@ Error: `THERM-030` and `THERM-011` conflict on `Thermostat.reset`
 ────╯
 ```
 
-A conflict names its event as `Owner.name`. With lists, more notes say where each instance sits and which one receives the event, and a note names the value of a product setting the conflict starts from. [Lists and instances](/guides/instances/#verify-checks-every-tree-up-to-a-size) shows one.
+A conflict names its event as `Owner.name`. With lists, more notes say where each instance sits and which one receives the event, and a note names the value of a product setting the conflict starts from. [Trees and slots](/verify/trees/#reading-a-finding-about-instances) shows one.
 
 The first note is the state the conflict starts from. When a requirement only conflicts with another in some states, you can fix it by adding an invariant that rules that state out, instead of changing either requirement.
 

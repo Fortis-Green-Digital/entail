@@ -21,7 +21,7 @@ Recovery skips flat to the next `}`, item keyword, or `#`, never by balancing br
 
 - **Leaves.** Only the most specific values happen, so a value with kinds below it becomes the `or` of its leaves (`Kinds`, `kinds()`), and a response says how many it needs.
 - **Pins.** The CLI applies a product's pins before encoding: each pinned `const` group keeps only the leaves its value covers, and a requirement whose `where` keeps none is not in the product.
-- **Instances.** A kind's instances sit in numbered slots, `Folder 1` up, fixed for the step: each is absent, or present in a list of its parent. Every quantifier, scope, one-value check, and frame covers present slots only. A kind that holds itself numbers its slots parents first, so `Folder 2` may sit in `Folder 1` but not the other way round, which rules out cycles. `--slots` sets how many slots each kind gets.
+- **Instances.** A kind's instances sit in numbered slots, `Folder 1` up, fixed for the step: each is absent, or present in a list of its parent. Every quantifier, scope, one-value check, and frame covers present slots only. A kind that holds itself numbers its slots parents first, so `Folder 2` may sit in `Folder 1` but not the other way round, which rules out cycles. `--slots` sets how many slots each kind gets. [Slots and trees](/slots/) explains the layout and its encoding.
 - **Memberships.** A user's membership of a reference list is a state of the user, `in allowed of Door` or `not in allowed of Door`, with one two-valued group per list. The frame rule, the one-value check, binding, and quantifiers treat it as they treat any state. A scope over the list reads membership in the pre-state, or at each tick for an invariant.
 
 ## Verify shrinks each conflict

@@ -46,7 +46,7 @@ export default defineConfig({
 				},
 				{
 					label: 'Verifying',
-					items: ['verify/overview', 'verify/conflicts'],
+					items: ['verify/overview', 'verify/conflicts', 'verify/trees'],
 				},
 				{
 					label: 'Tools',
