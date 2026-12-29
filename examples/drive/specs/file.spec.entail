@@ -1,0 +1,7 @@
+// What a file does when it is edited and saved.
+import filesystem
+subject File
+
+requirement FS-020 { while File is Writable when edit the File shall be Dirty }
+requirement FS-021 { when save the File shall be Clean }
+requirement FS-022 { when save the File shall backup }

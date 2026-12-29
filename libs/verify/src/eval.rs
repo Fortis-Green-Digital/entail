@@ -33,7 +33,7 @@ pub struct Trace {
 
 /// Where a present instance sits: in `list` of `owner`, an instance or a
 /// single object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Parent {
     pub owner: String,
     pub list: String,
@@ -398,9 +398,22 @@ fn received(trace: &Trace, event: Option<&String>) -> bool {
     }
 }
 
+/// Whether every present instance of `trace` hangs from a single object
+/// through present ones, and the step's event has the receiver it needs:
+/// the steps [`evaluate`] judges rather than calling
+/// [`Verdict::NotATree`] or [`Verdict::NoReceiver`].
+pub(crate) fn rooted(trace: &Trace) -> bool {
+    let post = trace.ticks.get(POST).into_iter().flatten();
+    let event = post.filter_map(|fact| match fact {
+        Fact::Event(name) => Some(name),
+        _ => None,
+    });
+    untied(trace).is_none() && received(trace, event.clone().next())
+}
+
 /// Each subject a group of `group` is about in `trace`: every present
 /// instance when its subject is a kind, or else the subject itself.
-fn holders(group: &Group, trace: &Trace) -> Vec<String> {
+pub(crate) fn holders(group: &Group, trace: &Trace) -> Vec<String> {
     match trace.slots.get(&group.subject) {
         None => Vec::from([group.subject.clone()]),
         Some(slots) => (0..slots.len())
@@ -502,7 +515,7 @@ pub(crate) fn sets(formal: &Formal, group: &Group) -> bool {
 /// `group` for `holder`, which frees it to change in the step: a
 /// triggered one whose response, from an instance it binds, is about
 /// `holder` and names a value of the group.
-fn released(formals: &[Formal], group: &Group, holder: &str, trace: &Trace) -> bool {
+pub(crate) fn released(formals: &[Formal], group: &Group, holder: &str, trace: &Trace) -> bool {
     let names = |fact: &Fact| match fact {
         Fact::State { subject, value } => *subject == holder && group.values.contains(value),
         _ => false,

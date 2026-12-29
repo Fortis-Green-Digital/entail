@@ -1,0 +1,16 @@
+// What a folder does when it is locked and unlocked.
+import filesystem
+subject Folder
+object File
+
+requirement FS-001 { when lock the Folder shall be ReadOnly }
+
+// A folder inside a read-only one stays read-only.
+requirement FS-002 {
+  while each ancestor Folder of the Folder is Writable
+  when unlock
+  the Folder shall be Writable
+}
+
+#[note = "unsaved changes"]
+requirement FS-003 { while some descendant File of the Folder is Dirty when lock the Folder shall warn }

@@ -44,6 +44,7 @@ mod eval;
 mod formal;
 mod groups;
 mod kinds;
+mod slots;
 mod smt;
 mod solve;
 
@@ -54,5 +55,6 @@ pub use eval::{Parent, Trace, Verdict, applies, evaluate, instance, moved};
 pub use formal::{Fact, Formal, Of, Reach, Reaches, Relation, Scope, events, formalize};
 pub use groups::{Group, Optional, groups, optional, restrict, restrict_groups, ruled_out};
 pub use kinds::{Kinds, kinds};
+pub use slots::{Slots, slots};
 pub use smt::{Encoding, Term};
 pub use solve::{Answer, Solver, Vacuity, vacuity};

@@ -1,0 +1,28 @@
+// The module `filesystem`. `has items: Item[]` owns any number of items,
+// each a folder or a file, so a folder may hold folders to any depth.
+enum Access = Writable | ReadOnly
+enum Changes = Clean | Dirty
+
+union Item = Folder | File
+
+#[description = "A shared drive"]
+object Drive {
+  #[description = "Top-level files and folders"]
+  has items: Item[]
+}
+
+object Folder {
+  access: Access
+  has items: Item[]
+  on lock()
+  on unlock()
+  warn()
+}
+
+object File {
+  access: Access
+  changes: Changes
+  on edit()
+  on save()
+  backup()
+}

@@ -5,16 +5,18 @@
 //! none, it asks whether some state meets every invariant, whether the
 //! system can answer each event from every such state, and whether each
 //! requirement can ever apply. The first two together prove the product's
-//! requirements can be met in runs of any length. What it finds comes back
-//! as [`Finding`]s at requirement IDs, which the caller prints.
+//! requirements can be met in runs of any length. A kind's instances sit
+//! in a fixed number of slots, so for a project with lists that proof
+//! covers every tree up to that many instances of each kind. What it finds
+//! comes back as [`Finding`]s at requirement IDs, which the caller prints.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use entail_check::Role;
-use entail_dsl::{Definition, Diagnostic, PropertyKind, Related, Requirement, Text};
-use entail_verify::{Conflict, Contradiction, Fact, Formal, Group, Solver, Trace, Vacuity};
+use entail_dsl::{Definition, Diagnostic, Related, Requirement, Text};
+use entail_verify::{Conflict, Contradiction, Fact, Formal, Group, Slots, Solver, Trace, Vacuity};
 
 use crate::config::Project;
 use crate::load::File;
@@ -72,6 +74,8 @@ pub struct Checked {
 /// Everything verification found.
 #[derive(Debug, Clone)]
 pub struct Verified {
+    /// Each kind, sorted, with the most instances of it each check covers.
+    pub slots: Vec<(String, usize)>,
     /// Each product checked, in order.
     pub products: Vec<Checked>,
     /// Sorted by file and then by place.
@@ -106,6 +110,10 @@ struct Found {
     /// The state the step starts from, written out, or empty for invariants
     /// no state meets.
     state: String,
+    /// Notes on the instances the step has and where they sit, and on the
+    /// one that receives the event; or, for invariants that only an empty
+    /// tree meets, on the kinds an instance of each rules them out.
+    tree: Vec<String>,
     /// The value of each `const` group the step starts from, as notes.
     settings: Vec<String>,
     /// A note for each group that keeps its value, because no requirement
@@ -119,11 +127,14 @@ struct Found {
 }
 
 /// Verifies `files`, a project that `entail check` passes, with `project`
-/// its settings, asking `solver`. Fails with a message when it fails or
-/// gives an answer that the evaluator rejects.
+/// its settings, asking `solver`, with up to `bound` instances of each
+/// kind. Fails with a message when it fails or gives an answer that the
+/// evaluator rejects, or when two kinds hold each other through lists,
+/// which the slots cannot number yet.
 pub fn verify<S: Solver>(
     files: &[File],
     project: &Project,
+    bound: usize,
     solver: &mut S,
 ) -> Result<Verified, String>
 where
@@ -148,20 +159,19 @@ where
             None => {}
         }
     }
-    // Lists and unions have instances, which `verify` cannot hold yet.
-    let instances = definitions.iter().any(|d| match d {
-        Definition::Union(_) => true,
-        Definition::Object(o) => o
-            .properties
-            .iter()
-            .any(|p| matches!(p.kind, PropertyKind::List { .. })),
-        Definition::Enum(_) => false,
-    });
-    if instances {
-        return Err("cannot verify lists or unions yet; `entail check` checks them".to_string());
-    }
     let optional = entail_verify::optional(&definitions);
     let kinds = entail_verify::kinds(&definitions, &refinements);
+    // Each product lays out its own slots; with every component, the
+    // layout has every kind, and finds a cycle of kinds if there is one.
+    let layout = |components: &BTreeSet<String>| {
+        entail_verify::slots(&kinds, &optional, components, bound).map_err(|(a, b)| {
+            format!(
+                "cannot verify `{a}` and `{b}` yet: each holds the other through a cycle of \
+                 lists, and `verify` numbers the slots of a kind that holds itself only"
+            )
+        })
+    };
+    let every = layout(&optional.components())?;
     let mut kept = Vec::new();
     for (file, subject, requirement) in &requirements {
         // `entail check` flags every requirement this cannot formalize.
@@ -188,12 +198,11 @@ where
     let mut conflicts: BTreeMap<Key, Found> = BTreeMap::new();
     // What each product's requirements, by their indices in `kept`, were
     // found to do, with the conflicts found and the requirements a
-    // conflict kept from being asked. Products with the same requirements
-    // share one check, because components that no requirement names change
-    // nothing.
-    // Products with the same requirements and pins share one check, so the
-    // cache is keyed on the facts the pins rule out as well.
-    type Shared = (Vec<usize>, BTreeSet<Fact>);
+    // conflict kept from being asked. Products share one check when they
+    // have the same requirements, rule out the same facts by their pins,
+    // and lay out the same slots, since components that none of these
+    // depend on change nothing.
+    type Shared = (Vec<usize>, BTreeSet<Fact>, Slots);
     let mut done: BTreeMap<Shared, (Outcome, Vec<Key>, Vec<usize>)> = BTreeMap::new();
     // For each kept requirement, whether it applied in some product,
     // whether a product had it, whether a check could not decide, whether
@@ -234,7 +243,8 @@ where
             .into_iter()
             .map(|(o, g, v)| (format!("{o}.{g}"), v))
             .collect();
-        let shared = (members.clone(), ruled_out);
+        let slots = layout(&components)?;
+        let shared = (members.clone(), ruled_out, slots.clone());
         for &i in &members {
             included[i] = true;
         }
@@ -263,7 +273,7 @@ where
             // The checks the solver could not decide: `None` for whether the
             // invariants hold, or the event whose conflict check it was.
             let mut doubts: BTreeSet<Option<String>> = BTreeSet::new();
-            let found = entail_verify::contradiction(&chosen, &groups, &components, solver)
+            let found = entail_verify::contradiction(&chosen, &groups, &components, &slots, solver)
                 .map_err(fail)?;
             match found {
                 Contradiction::None { .. } => {
@@ -295,6 +305,7 @@ where
                                 &local,
                                 &narrowed,
                                 &components,
+                                &slots,
                                 solver,
                             )
                             .map_err(fail)?;
@@ -311,6 +322,7 @@ where
                                 Contradiction::Found {
                                     requirements,
                                     undecided,
+                                    populated,
                                 } => {
                                     let key = (back(&requirements), None);
                                     let setting = format!(
@@ -319,6 +331,7 @@ where
                                     );
                                     let found = Found {
                                         state: String::new(),
+                                        tree: empty_only(&populated),
                                         settings: Vec::from([setting]),
                                         frames: Vec::new(),
                                         undecided: back(&undecided),
@@ -338,10 +351,12 @@ where
                 Contradiction::Found {
                     requirements,
                     undecided,
+                    populated,
                 } => {
                     let key = (global(&requirements), None);
                     let found = Found {
                         state: String::new(),
+                        tree: empty_only(&populated),
                         settings: Vec::new(),
                         frames: Vec::new(),
                         undecided: global(&undecided),
@@ -360,8 +375,9 @@ where
                 entail_verify::events(&chosen)
             };
             for event in events {
-                let found = entail_verify::conflict(&chosen, &groups, &components, &event, solver)
-                    .map_err(fail)?;
+                let found =
+                    entail_verify::conflict(&chosen, &groups, &components, &slots, &event, solver)
+                        .map_err(fail)?;
                 match found {
                     Conflict::None => {}
                     Conflict::Unknown => {
@@ -378,12 +394,14 @@ where
                         // its frame would ask for a fix the checker forbids.
                         let frames = framed
                             .iter()
-                            .filter(|&&g| !groups[g].constant)
-                            .map(|&g| kept_note(&groups[g], &witness, &event))
+                            .filter(|(g, _)| !groups[*g].constant)
+                            .map(|(g, holder)| kept_note(&groups[*g], holder, &witness, &event))
                             .collect();
+                        let tree = tree(&witness, &slots, &kinds);
                         let key = (global(&requirements), Some(event));
                         let found = Found {
                             state: state(&witness, &groups),
+                            tree,
                             settings: settings(&witness, &groups),
                             frames,
                             undecided: global(&undecided),
@@ -415,8 +433,9 @@ where
                     blocked.push(i);
                     continue;
                 }
-                let found = entail_verify::vacuity(&chosen, position, &groups, &components, solver)
-                    .map_err(fail)?;
+                let found =
+                    entail_verify::vacuity(&chosen, position, &groups, &components, &slots, solver)
+                        .map_err(fail)?;
                 match found {
                     // The step meets every requirement here, so each that
                     // applies on it can apply beside the others.
@@ -504,7 +523,9 @@ where
         findings.push(finding);
     }
     findings.sort_by_key(|f| (f.file, f.diagnostic.span.start));
+    let slots = every.kinds().map(|(kind, n)| (kind.clone(), n)).collect();
     Ok(Verified {
+        slots,
         products: checked,
         findings,
     })
@@ -576,12 +597,86 @@ fn listed(items: &[String]) -> String {
 }
 
 /// The values of `witness`'s pre-state of `groups` that are not `const`,
-/// as `T is Cold and T is Off`.
+/// as `T is Cold and T is Off`, for each present instance of a kind.
 fn state(witness: &Trace, groups: &[Group]) -> String {
     let states: Vec<String> = values(witness, groups, false)
-        .map(|(group, value)| format!("{} is {value}", group.subject))
+        .map(|(subject, value)| format!("{subject} is {value}"))
         .collect();
     listed(&states)
+}
+
+/// Each subject `group` is about in `witness`: each present instance of
+/// its kind, or its single object.
+fn subjects(group: &Group, witness: &Trace) -> Vec<String> {
+    match witness.slots.get(&group.subject) {
+        None => Vec::from([group.subject.clone()]),
+        Some(slots) => (0..slots.len())
+            .filter(|&i| slots[i].is_some())
+            .map(|i| entail_verify::instance(&group.subject, i))
+            .collect(),
+    }
+}
+
+/// Notes on the instances `witness` has, as `slots` lays them out: where
+/// each sits, which kinds have none, and the one that receives its event.
+/// A list is named only where its owner has more than one. None for a
+/// project with no kinds.
+fn tree(witness: &Trace, slots: &Slots, kinds: &entail_verify::Kinds) -> Vec<String> {
+    let mut placed = Vec::new();
+    let mut none = Vec::new();
+    for (kind, list) in &witness.slots {
+        let mut any = false;
+        for (i, slot) in list.iter().enumerate() {
+            let Some(parent) = slot else {
+                continue;
+            };
+            any = true;
+            let owner = slots
+                .slot(&parent.owner)
+                .map_or(parent.owner.as_str(), |(k, _)| k);
+            let lists = kinds.lists().iter().filter(|(o, _, _)| o == owner).count();
+            let name = entail_verify::instance(kind, i);
+            let at = &parent.owner;
+            placed.push(if lists > 1 {
+                format!("`{name}` in `{}` of `{at}`", parent.list)
+            } else {
+                format!("`{name}` in `{at}`")
+            });
+        }
+        // A kind the product cannot hold has no instances to mention.
+        if !any && slots.holdable(kind) {
+            none.push(format!("`{kind}`"));
+        }
+    }
+    let mut notes = Vec::new();
+    if !placed.is_empty() {
+        notes.push(format!("with {}", listed(&placed)));
+    }
+    if !none.is_empty() {
+        let none = none.join(" or ");
+        notes.push(format!("with no {none}"));
+    }
+    let receiver = witness.ticks[1].iter().find_map(|fact| match fact {
+        Fact::Receives(instance) => Some(instance),
+        _ => None,
+    });
+    if let Some(receiver) = receiver {
+        notes.push(format!("`{receiver}` receives the event"));
+    }
+    notes
+}
+
+/// The note for invariants that only an empty tree meets, with no
+/// instance of the kinds `populated`; none when they lists none.
+fn empty_only(populated: &[String]) -> Vec<String> {
+    if populated.is_empty() {
+        return Vec::new();
+    }
+    let kinds: Vec<String> = populated.iter().map(|k| format!("`{k}`")).collect();
+    let kinds = kinds.join(" and ");
+    Vec::from([format!(
+        "only a state with no instances meets them: none with some {kinds} does"
+    )])
 }
 
 /// Records `found` in `conflicts` under `key` as found in product `name`.
@@ -604,42 +699,48 @@ fn record(conflicts: &mut BTreeMap<Key, Found>, key: &Key, found: Found, name: &
 /// A note for the value of each `const` group in `witness`'s pre-state, as
 /// "with `T.market` = EU".
 fn settings(witness: &Trace, groups: &[Group]) -> Vec<String> {
-    let notes = values(witness, groups, true)
-        .map(|(group, value)| format!("with `{}.{}` = {value}", group.subject, group.name));
+    // Only a single object has a `const` group.
+    let constant = groups.iter().filter(|g| g.constant);
+    let notes = constant.filter_map(|group| {
+        let value = value_of(group, &group.subject, witness)?;
+        Some(format!("with `{}.{}` = {value}", group.subject, group.name))
+    });
     notes.collect()
 }
 
-/// Each of `groups` that is `const` exactly when `constant` is, with its
-/// value in `witness`'s pre-state.
+/// Each subject of each of `groups` that is `const` exactly when
+/// `constant` is, with its value in `witness`'s pre-state.
 fn values<'a>(
     witness: &'a Trace,
     groups: &'a [Group],
     constant: bool,
-) -> impl Iterator<Item = (&'a Group, &'a String)> {
+) -> impl Iterator<Item = (String, &'a String)> {
     let chosen = groups.iter().filter(move |g| g.constant == constant);
-    chosen.filter_map(|group| {
-        let value = group.values.iter().find(|value| {
-            witness.ticks[0].contains(&Fact::State {
-                subject: group.subject.clone(),
-                value: (*value).clone(),
-            })
-        });
-        value.map(|value| (group, value))
+    chosen.flat_map(move |group| {
+        let each = subjects(group, witness).into_iter();
+        each.filter_map(move |subject| {
+            let value = value_of(group, &subject, witness)?;
+            Some((subject, value))
+        })
     })
 }
 
-/// The note for `group`, which keeps its value in `witness` through a step
-/// that `event` starts, because no requirement that applies there sets it.
-fn kept_note(group: &Group, witness: &Trace, event: &str) -> String {
-    let value = group.values.iter().find(|value| {
+/// The value of `group` that `subject` has in `witness`'s pre-state.
+fn value_of<'a>(group: &'a Group, subject: &str, witness: &Trace) -> Option<&'a String> {
+    group.values.iter().find(|value| {
         witness.ticks[0].contains(&Fact::State {
-            subject: group.subject.clone(),
+            subject: subject.to_string(),
             value: (*value).clone(),
         })
-    });
+    })
+}
+
+/// The note for `group` of `subject`, which keeps its value in `witness`
+/// through a step that `event` starts, because no requirement that applies
+/// there sets it.
+fn kept_note(group: &Group, subject: &str, witness: &Trace, event: &str) -> String {
     // `conflict` checks the witness holds one value of each group.
-    let value = value.map_or("", String::as_str);
-    let subject = &group.subject;
+    let value = value_of(group, subject, witness).map_or("", String::as_str);
     format!(
         "`{subject}` keeps `{value}`, because no requirement that applies from this state sets it on `{event}`"
     )
@@ -695,6 +796,7 @@ fn conflict(kept: &[Kept], set: &[usize], event: Option<&str>, found: &Found) ->
             format!("from the state where {state}")
         });
     }
+    notes.extend(found.tree.iter().cloned());
     notes.push(where_found(kept, set, &found.products));
     notes.extend(found.settings.iter().cloned());
     notes.extend(found.frames.iter().cloned());
@@ -806,7 +908,7 @@ mod tests {
     }
 
     fn run(reqs: &str, products: &[(&str, &[&str])]) -> Verified {
-        verify(&files(reqs), &project(products), &mut Z3::on_path()).unwrap()
+        verify(&files(reqs), &project(products), 3, &mut Z3::on_path()).unwrap()
     }
 
     /// Each finding as its severity, message, and notes.
@@ -999,21 +1101,202 @@ mod tests {
         assert_eq!(outcomes(&verified), [(None, Outcome::Conflict)]);
     }
 
+    /// A drive's files: an ontology of folders that nest, and a spec of
+    /// `reqs` about `Folder`.
+    fn drive(reqs: &str) -> Vec<File> {
+        let mut found = files("");
+        found[0].text = "enum Access = Writable | ReadOnly\n\
+                         object Drive { has items: Folder[] }\n\
+                         object Folder { access: Access\n has items: Folder[]\n on lock() }\n"
+            .to_string();
+        found[1].text = format!("import t\nsubject Folder\n{reqs}");
+        found
+    }
+
     #[test]
-    fn refuses_lists_and_unions_until_it_can_hold_instances() {
-        for ontology in [
-            "object D {\n  has items: F[]\n}\nobject F {}\n",
-            "union U = A | B\nobject A {}\nobject B {}\n",
-        ] {
-            let mut files = files("");
-            files[0].text = ontology.to_string();
-            let found = verify(&files, &project(&[]), &mut Z3::on_path());
-            assert_eq!(
-                found.err().as_deref(),
-                Some("cannot verify lists or unions yet; `entail check` checks them"),
-                "{ontology}"
-            );
+    fn verifies_every_tree_up_to_the_bound() {
+        // Locking sets only the folder, so a child keeps Writable inside a
+        // ReadOnly folder, which only a tree two deep shows.
+        let reqs = "requirement A { when lock the Folder shall be ReadOnly }\n\
+                    invariant B { while Folder is ReadOnly each child Folder of the Folder shall be ReadOnly }";
+        let verified = verify(&drive(reqs), &project(&[]), 2, &mut Z3::on_path()).unwrap();
+        assert_eq!(verified.slots, [("Folder".to_string(), 2)]);
+        let shown = shown(&verified);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let (severity, message, notes) = &shown[0];
+        assert_eq!(*severity, Severity::Error);
+        assert_eq!(message, "`A` and `B` conflict on `Folder.lock`");
+        assert!(
+            notes.contains(&"with `Folder 1` in `Drive` and `Folder 2` in `Folder 1`".to_string()),
+            "{notes:?}"
+        );
+        assert!(
+            notes.contains(&"`Folder 1` receives the event".to_string()),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("`Folder 2` keeps `Writable`")),
+            "{notes:?}"
+        );
+        // With one slot no folder sits in another, so nothing conflicts.
+        let verified = verify(&drive(reqs), &project(&[]), 1, &mut Z3::on_path()).unwrap();
+        assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
+        // Setting each descendant answers the lock at every depth.
+        let fixed = "requirement A { when lock each descendant Folder of the Folder shall be ReadOnly }\n\
+                     requirement C { when lock the Folder shall be ReadOnly }\n\
+                     invariant B { while Folder is ReadOnly each child Folder of the Folder shall be ReadOnly }";
+        let verified = verify(&drive(fixed), &project(&[]), 3, &mut Z3::on_path()).unwrap();
+        assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
+    }
+
+    #[test]
+    fn finds_invariants_only_an_empty_tree_meets() {
+        let reqs = "invariant A { each Folder shall be ReadOnly }\n\
+                    invariant B { each Folder shall be Writable }";
+        let verified = verify(&drive(reqs), &project(&[]), 2, &mut Z3::on_path()).unwrap();
+        let shown = shown(&verified);
+        assert_eq!(shown[0].1, "`A` and `B` contradict", "{shown:?}");
+        assert!(
+            shown[0].2.contains(
+                &"only a state with no instances meets them: none with some `Folder` does"
+                    .to_string()
+            ),
+            "{shown:?}"
+        );
+    }
+
+    /// An ontology `onto`, as module `t`, and one spec file for each of
+    /// `specs`, which import it.
+    fn spec_files(onto: &str, specs: &[&str]) -> Vec<File> {
+        let mut found = files("");
+        found[0].text = onto.to_string();
+        found.truncate(1);
+        for (i, spec) in specs.iter().enumerate() {
+            let mut file = files("").remove(1);
+            file.path = format!("{i}.spec.entail");
+            file.real = std::path::PathBuf::from(&file.path);
+            file.text = format!("import t\n{spec}");
+            found.push(file);
         }
+        found
+    }
+
+    #[test]
+    fn instances_sit_only_where_the_product_has_their_owner() {
+        // `Item`s may sit in the optional `Box` or in the `Shelf`. In a
+        // product without the box, every item is on the shelf, which `R2`
+        // makes `A` on `go`, so `I1` holds.
+        let onto = "enum Tint = A | B\nenum Power = On | Off\n\
+                    object T { power: Power\n has box?: Box\n has shelf: Shelf\n on go() }\n\
+                    object Box { has items: Item[] }\nobject Shelf { has items: Item[] }\n\
+                    object Item { tint: Tint }\n";
+        let specs = [
+            "subject Item\nobject T\nobject Shelf\n\
+             requirement R2 { when T.go each child Item of the Shelf shall be A }\n\
+             invariant I1 { while T is On each Item shall be A }",
+            "subject T\nrequirement R1 { when go the T shall be On }",
+        ];
+        let files = spec_files(onto, &specs);
+        let products = [("plain", &[][..]), ("boxed", &["Box"][..])];
+        let verified = verify(&files, &project(&products), 1, &mut Z3::on_path()).unwrap();
+        assert_eq!(
+            outcomes(&verified),
+            [
+                (Some("plain"), Outcome::Clear),
+                (Some("boxed"), Outcome::Conflict)
+            ]
+        );
+        let shown = shown(&verified);
+        assert_eq!(shown[0].1, "`I1` and `R1` conflict on `T.go`", "{shown:?}");
+        assert!(
+            shown[0].2.contains(&"with `Item 1` in `Box`".to_string()),
+            "{shown:?}"
+        );
+        assert!(
+            shown[0].2.contains(&"in product `boxed`".to_string()),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_kind_no_instance_of_which_can_sit_anywhere_is_never_asked_for() {
+        // A folder sits only in another folder, so none exists.
+        let onto = "enum Access = W | R\n\
+                    object Folder { access: Access\n has items: Folder[]\n on lock() }\n";
+        let specs = ["subject Folder\nrequirement A { when lock the Folder shall be R }"];
+        let files = spec_files(onto, &specs);
+        let verified = verify(&files, &project(&[]), 2, &mut Z3::on_path()).unwrap();
+        assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
+        assert_eq!(
+            shown(&verified),
+            [line(Severity::Error, "`A` can never apply", &[])]
+        );
+    }
+
+    #[test]
+    fn notes_where_each_instance_sits() {
+        let onto = "object Drive { has items: Folder[]\n has notes: Note[] }\n\
+                    object Folder { has items: Folder[]\n on lock() }\n\
+                    object Note { }\nobject Lone { has items: Lone[] }\n";
+        let (spec, _) = entail_dsl::parse(onto);
+        let kinds = entail_verify::kinds(&spec.definitions, &spec.refinements);
+        let optional = entail_verify::optional(&spec.definitions);
+        let slots = entail_verify::slots(&kinds, &optional, &BTreeSet::new(), 2).unwrap();
+        let at = |owner: &str, list: &str| {
+            Some(entail_verify::Parent {
+                owner: owner.to_string(),
+                list: list.to_string(),
+            })
+        };
+        let witness = Trace {
+            components: BTreeSet::new(),
+            slots: BTreeMap::from([
+                (
+                    "Folder".to_string(),
+                    vec![at("Drive", "items"), at("Folder 1", "items")],
+                ),
+                ("Note".to_string(), vec![None, None]),
+                ("Lone".to_string(), vec![None, None]),
+            ]),
+            ticks: vec![
+                BTreeSet::new(),
+                BTreeSet::from([Fact::Receives("Folder 2".to_string())]),
+            ],
+        };
+        // The Drive has two lists, so its is named; a Folder has one. A
+        // `Lone` can never exist, so its absence says nothing.
+        assert_eq!(
+            tree(&witness, &slots, &kinds),
+            [
+                "with `Folder 1` in `items` of `Drive` and `Folder 2` in `Folder 1`",
+                "with no `Note`",
+                "`Folder 2` receives the event",
+            ]
+        );
+        let bare = Trace {
+            components: BTreeSet::new(),
+            slots: BTreeMap::new(),
+            ticks: vec![BTreeSet::new(); 2],
+        };
+        assert_eq!(tree(&bare, &slots, &kinds), Vec::<String>::new());
+    }
+
+    #[test]
+    fn refuses_kinds_that_hold_each_other() {
+        let mut files = files("");
+        files[0].text =
+            "object D {\n  has a: A[]\n}\nobject A { has b: B[] }\nobject B { has a: A[] }\n"
+                .to_string();
+        let found = verify(&files, &project(&[]), 3, &mut Z3::on_path());
+        assert_eq!(
+            found.err().as_deref(),
+            Some(
+                "cannot verify `A` and `B` yet: each holds the other through a cycle of \
+                 lists, and `verify` numbers the slots of a kind that holds itself only"
+            )
+        );
     }
 
     #[test]
@@ -1266,7 +1549,7 @@ mod tests {
                          requirement C { the B shall not z }"
             .to_string();
         let products: &[(&str, &[&str])] = &[("d", &["D"]), ("db", &["D", "B"])];
-        let verified = verify(&files, &project(products), &mut Z3::on_path()).unwrap();
+        let verified = verify(&files, &project(products), 3, &mut Z3::on_path()).unwrap();
         assert_eq!(
             shown(&verified),
             [line(
@@ -1281,7 +1564,7 @@ mod tests {
         );
         // With no products listed, the one checked has every optional
         // component, and the finding names those it needs.
-        let verified = verify(&files, &project(&[]), &mut Z3::on_path()).unwrap();
+        let verified = verify(&files, &project(&[]), 3, &mut Z3::on_path()).unwrap();
         assert_eq!(
             verified.products[0].components,
             BTreeSet::from(["B".to_string(), "D".to_string()])
@@ -1304,7 +1587,7 @@ mod tests {
         let reqs = "requirement C { while T is On when e the T shall y }\ninvariant F { the T shall be Off }";
         let mut z3 = counted();
         let mut undecided = Undecided(&mut z3, None, 0);
-        let verified = verify(&files(reqs), &project(&[]), &mut undecided).unwrap();
+        let verified = verify(&files(reqs), &project(&[]), 3, &mut undecided).unwrap();
         assert_eq!(verified.products[0].outcome, Outcome::Unknown);
         let doubted = line(
             Severity::Error,
@@ -1323,7 +1606,7 @@ mod tests {
         let blamed = |position| {
             let mut z3 = counted();
             let mut undecided = Undecided(&mut z3, Some(position), 0);
-            let verified = verify(&files(reqs), &project(&[]), &mut undecided).unwrap();
+            let verified = verify(&files(reqs), &project(&[]), 3, &mut undecided).unwrap();
             (verified.products[0].outcome, shown(&verified))
         };
         let (outcome, found) = blamed(0);
@@ -1340,7 +1623,7 @@ mod tests {
         // product with no requirement asks nothing.
         let reqs = "requirement A { where D when e the T shall x }";
         let mut z3 = counted();
-        let verified = verify(&files(reqs), &project(&[("basic", &[])]), &mut z3).unwrap();
+        let verified = verify(&files(reqs), &project(&[("basic", &[])]), 3, &mut z3).unwrap();
         assert_eq!(
             shown(&verified),
             [line(Severity::Warning, "`A` is in no product", &[])]
@@ -1406,7 +1689,7 @@ mod tests {
     fn asks_whether_a_requirement_applies_only_while_it_matters() {
         let count = |reqs: &str, products: &[(&str, &[&str])]| {
             let mut z3 = counted();
-            verify(&files(reqs), &project(products), &mut z3).unwrap();
+            verify(&files(reqs), &project(products), 3, &mut z3).unwrap();
             z3.1
         };
         // Whether the invariants hold, whether `T.e` can be answered, and
@@ -1431,7 +1714,7 @@ mod tests {
         let reqs = "requirement A { when e the T shall x }";
         let spec = files(reqs);
         let project = project(&[]);
-        let verified = verify(&spec, &project, &mut Fixed(Ok(Answer::Unknown))).unwrap();
+        let verified = verify(&spec, &project, 3, &mut Fixed(Ok(Answer::Unknown))).unwrap();
         // No conflict found is not a failure, and the requirement is still
         // asked about.
         assert_eq!(verified.products[0].outcome, Outcome::Unknown);
@@ -1443,7 +1726,7 @@ mod tests {
         // The conflict checks take their two queries, and the next, whether
         // `A` can apply, is not decided: a warning, which does not fail.
         let mut z3 = Counted(Z3::on_path(), 0, 2, Answer::Unknown);
-        let verified = verify(&spec, &project, &mut z3).unwrap();
+        let verified = verify(&spec, &project, 3, &mut z3).unwrap();
         assert_eq!(verified.products[0].outcome, Outcome::Clear);
         assert_eq!(
             shown(&verified),
@@ -1455,7 +1738,7 @@ mod tests {
              let it"
         );
         assert!(!verified.failed());
-        let failed = verify(&spec, &project, &mut Fixed(Err("no z3"))).unwrap_err();
+        let failed = verify(&spec, &project, 3, &mut Fixed(Err("no z3"))).unwrap_err();
         assert_eq!(failed, "cannot verify: no z3");
         // A model that breaks what it should meet, from each check: no
         // state of `T` for whether the invariants hold, no event for the
@@ -1464,11 +1747,11 @@ mod tests {
                      bug in entail or the solver";
         let empty = || Answer::Sat(Vec::new());
         let on = files("invariant A { the T shall be On }");
-        let found = verify(&on, &project, &mut Fixed(Ok(empty())));
+        let found = verify(&on, &project, 3, &mut Fixed(Ok(empty())));
         assert_eq!(found.unwrap_err(), wrong);
         for asked in [1, 2] {
             let mut z3 = Counted(Z3::on_path(), 0, asked, empty());
-            let found = verify(&spec, &project, &mut z3);
+            let found = verify(&spec, &project, 3, &mut z3);
             assert_eq!(found.unwrap_err(), wrong, "{asked}");
         }
     }
@@ -1501,6 +1784,7 @@ mod tests {
         ];
         let found = Found {
             state: "T is On".to_string(),
+            tree: Vec::new(),
             settings: Vec::from(["with `T.market` = EU".to_string()]),
             frames: Vec::from(["kept".to_string()]),
             undecided: Vec::from([1]),

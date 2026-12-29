@@ -1,0 +1,5 @@
+# A shared drive of folders and files, which folders may nest. `entail
+# check` in this folder checks every file, and `entail verify` checks every
+# tree of up to three folders and three files, or as many as `--slots`.
+[project]
+base_iri = "https://example.com/drive#"

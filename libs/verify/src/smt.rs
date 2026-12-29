@@ -34,9 +34,10 @@ use core::fmt::Write;
 
 use entail_dsl::Quantifier;
 
-use crate::eval::{Trace, sets};
-use crate::formal::{Fact, Formal, POST, PRE, events};
+use crate::eval::{Parent, Trace, instance, sets};
+use crate::formal::{Fact, Formal, Of, POST, PRE, Reach, Relation, events};
 use crate::groups::Group;
+use crate::slots::Slots;
 
 /// A formula in an [`Encoding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,12 @@ enum Atom {
     At(Fact, usize),
     /// The product has the component.
     Component(String),
+    /// Slot `index` of `kind` sits in `parent`, for the whole run.
+    Slot {
+        kind: String,
+        index: usize,
+        parent: Parent,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,7 +96,15 @@ pub struct Encoding {
     /// The side whose facts [`Encoding::smt_lib`] binds by `forall`
     /// rather than declares, if any.
     bound: Option<Bound>,
+    /// Where each kind's instances may sit.
+    slots: Slots,
+    /// For each owner, by name, the formula that each slot sits below it,
+    /// by the slot's kind and index, built once while the pin stays.
+    below: BTreeMap<String, BTreeMap<(String, usize), usize>>,
 }
+
+/// The instance a formula is about, by kind and slot, or none.
+type Binding = Option<(String, usize)>;
 
 /// Who decides a fact: the environment chooses the pre-state and the
 /// event, and the system its actions and the post-state.
@@ -99,10 +114,11 @@ pub(crate) enum Side {
     System,
 }
 
-/// The side of `fact` at tick `t`.
+/// The side of `fact` at tick `t`. The environment also chooses which
+/// instance receives the event, and where each instance sits.
 pub(crate) fn side(fact: &Fact, t: usize) -> Side {
     match fact {
-        Fact::Event(_) => Side::Environment,
+        Fact::Event(_) | Fact::Receives(_) => Side::Environment,
         Fact::State { .. } if t == PRE => Side::Environment,
         _ => Side::System,
     }
@@ -117,22 +133,26 @@ pub(crate) struct Bound {
 }
 
 /// One side of a step fixed to known values: each of its facts is true at
-/// the ticks `truths` lists and false at every other.
+/// the ticks `truths` lists and false at every other. For the
+/// environment, each slot also sits where `slots` has it.
 #[derive(Debug, Clone)]
 pub(crate) struct Pin {
     pub side: Side,
     pub truths: BTreeSet<(Fact, usize)>,
+    pub slots: BTreeMap<String, Vec<Option<Parent>>>,
 }
 
 impl Encoding {
-    /// An encoding of one step.
-    pub fn step() -> Self {
+    /// An encoding of one step whose kinds' instances sit in `slots`.
+    pub fn step(slots: &Slots) -> Self {
         Encoding {
             nodes: Vec::from([Node::And(Vec::new()), Node::Or(Vec::new())]),
             shared: BTreeMap::new(),
             product: None,
             pin: None,
             bound: None,
+            slots: slots.clone(),
+            below: BTreeMap::new(),
         }
     }
 
@@ -146,6 +166,7 @@ impl Encoding {
     /// `None` makes them the solver's choice again.
     pub(crate) fn pin(&mut self, pin: Option<Pin>) {
         self.pin = pin;
+        self.below.clear();
     }
 
     /// Binds one side's facts by `forall` in the scripts printed from now
@@ -158,6 +179,7 @@ impl Encoding {
     fn is_bound(&self, atom: &Atom) -> bool {
         match (&self.bound, atom) {
             (Some(bound), Atom::At(fact, t)) => side(fact, *t) == bound.side,
+            (Some(bound), Atom::Slot { .. }) => bound.side == Side::Environment,
             _ => false,
         }
     }
@@ -184,6 +206,15 @@ impl Encoding {
                 let pin = self.pin.as_ref()?;
                 let fixed = side(fact, *t) == pin.side;
                 fixed.then(|| pin.truths.contains(&(fact.clone(), *t)))
+            }
+            Atom::Slot {
+                kind,
+                index,
+                parent,
+            } => {
+                let pin = self.pin.as_ref().filter(|p| p.side == Side::Environment)?;
+                let slot = pin.slots.get(kind).and_then(|slots| slots.get(*index));
+                Some(slot.is_some_and(|at| at.as_ref() == Some(parent)))
             }
         }
     }
@@ -277,32 +308,273 @@ impl Encoding {
         self.and(components)
     }
 
-    /// That every state of `formal`'s `while` clause holds at tick `t`:
-    /// for each, one of its leaves.
-    fn scoped(&mut self, formal: &Formal, t: usize) -> usize {
-        let mut parts = Vec::new();
-        for leaves in &formal.scope {
-            let any = leaves.iter().map(|fact| self.at(fact, t)).collect();
-            parts.push(self.or(any));
+    /// That slot `index` of `kind` sits in `parent`.
+    fn sits(&mut self, kind: &str, index: usize, parent: &Parent) -> usize {
+        self.atom(Atom::Slot {
+            kind: String::from(kind),
+            index,
+            parent: parent.clone(),
+        })
+    }
+
+    /// That slot `index` of `kind` is present: it sits somewhere.
+    fn placed(&mut self, kind: &str, index: usize) -> usize {
+        let parents = self.slots.parents(kind, index).to_vec();
+        let parts = parents.iter().map(|p| self.sits(kind, index, p)).collect();
+        self.or(parts)
+    }
+
+    /// Every slot, by kind and index.
+    fn every_slot(&self) -> Vec<(String, usize)> {
+        let kinds = self.slots.kinds();
+        kinds
+            .flat_map(|(kind, n)| (0..n).map(move |i| (kind.clone(), i)))
+            .collect()
+    }
+
+    /// For each slot, that it sits below `owner`, an instance or a single
+    /// object, at any depth.
+    fn below(&mut self, owner: &str) -> BTreeMap<(String, usize), usize> {
+        if let Some(found) = self.below.get(owner) {
+            return found.clone();
         }
+        let every = self.every_slot();
+        let mut found: BTreeMap<(String, usize), usize> =
+            every.iter().map(|slot| (slot.clone(), FALSE)).collect();
+        // A chain has at most as many links as there are slots, so as many
+        // rounds, each one link deeper, reach every depth.
+        for _ in 0..every.len() {
+            let mut deeper = BTreeMap::new();
+            for (kind, i) in &every {
+                let parents = self.slots.parents(kind, *i).to_vec();
+                let mut parts = Vec::new();
+                for parent in &parents {
+                    let sits = self.sits(kind, *i, parent);
+                    if parent.owner == owner {
+                        parts.push(sits);
+                    } else if let Some((k, j)) = self.slots.slot(&parent.owner) {
+                        let up = found[&(String::from(k), j)];
+                        parts.push(self.and(Vec::from([sits, up])));
+                    }
+                }
+                deeper.insert((kind.clone(), *i), self.or(parts));
+            }
+            found = deeper;
+        }
+        self.below.insert(String::from(owner), found.clone());
+        found
+    }
+
+    /// `facts` as they read for `binding`: those about its kind, about its
+    /// instance; those about a single object, as they are; and those about
+    /// another kind, dropped. With no binding, only the single objects'.
+    fn read(&self, facts: &[Fact], binding: &Binding) -> Vec<Fact> {
+        let mut found = Vec::new();
+        for fact in facts {
+            let mut fact = fact.clone();
+            let name = match &mut fact {
+                Fact::State { subject, .. } => subject,
+                Fact::Action { system, .. } => system,
+                Fact::Event(_) | Fact::Receives(_) => continue,
+            };
+            if !self.slots.is_kind(name) {
+                found.push(fact);
+            } else if let Some((kind, i)) = binding
+                && name == kind
+            {
+                *name = instance(kind, *i);
+                found.push(fact);
+            }
+        }
+        found
+    }
+
+    /// The instances `formal` binds, each with when it does: the receiver
+    /// of its trigger when that is a bound kind's event, or else each
+    /// present instance of the bound kinds; or none, always, when it binds
+    /// no kind.
+    fn bindings(&mut self, formal: &Formal) -> Vec<(usize, Binding)> {
+        let bound = &formal.reach.bound;
+        if bound.is_empty() {
+            return Vec::from([(TRUE, None)]);
+        }
+        let owner = formal.trigger.as_ref().and_then(|t| t.split_once('.'));
+        let owner = owner
+            .map(|(owner, _)| owner)
+            .filter(|o| bound.iter().any(|b| b == o));
+        let mut found = Vec::new();
+        for kind in bound.iter().filter(|kind| owner.is_none_or(|o| o == *kind)) {
+            for i in 0..self.slots.count(kind) {
+                let mut when = Vec::from([self.placed(kind, i)]);
+                if owner.is_some() {
+                    when.push(self.at(&Fact::Receives(instance(kind, i)), POST));
+                }
+                found.push((self.and(when), Some((kind.clone(), i))));
+            }
+        }
+        found
+    }
+
+    /// The instances `reach` names from `binding`, each with when it does.
+    fn reached(&mut self, reach: &Reach, binding: &Binding) -> Vec<(usize, Binding)> {
+        let start = reach.scope.as_ref().map(|scope| match &scope.of {
+            Of::Bound => binding.as_ref().map(|(kind, i)| instance(kind, *i)),
+            Of::Object(name) => Some(name.clone()),
+        });
+        let mut found = Vec::new();
+        for kind in &reach.kinds {
+            for i in 0..self.slots.count(kind) {
+                let placed = self.placed(kind, i);
+                let within = match (&reach.scope, &start) {
+                    (None, _) => TRUE,
+                    (Some(scope), Some(Some(from))) => self.within(&scope.relation, kind, i, from),
+                    (Some(_), _) => FALSE,
+                };
+                let when = self.and(Vec::from([placed, within]));
+                found.push((when, Some((kind.clone(), i))));
+            }
+        }
+        found
+    }
+
+    /// That slot `index` of `kind` sits as `relation` says from `from`, an
+    /// instance or a single object.
+    fn within(&mut self, relation: &Relation, kind: &str, index: usize, from: &str) -> usize {
+        let name = instance(kind, index);
+        let from_slot = self.slots.slot(from).map(|(k, j)| (String::from(k), j));
+        match relation {
+            Relation::Child(list) => {
+                let parents = self.slots.parents(kind, index).to_vec();
+                let fits =
+                    |p: &&Parent| p.owner == from && list.as_ref().is_none_or(|l| *l == p.list);
+                let parts = parents
+                    .iter()
+                    .filter(fits)
+                    .map(|p| self.sits(kind, index, p));
+                let parts = parts.collect();
+                self.or(parts)
+            }
+            Relation::Descendant => {
+                let below = self.below(from);
+                below
+                    .get(&(String::from(kind), index))
+                    .copied()
+                    .unwrap_or(FALSE)
+            }
+            Relation::Parent => {
+                let Some((k, j)) = from_slot else {
+                    return FALSE;
+                };
+                let parents = self.slots.parents(&k, j).to_vec();
+                let parts = parents.iter().filter(|p| p.owner == name);
+                let parts = parts.map(|p| self.sits(&k, j, p)).collect();
+                self.or(parts)
+            }
+            Relation::Ancestor => {
+                let Some(slot) = from_slot else {
+                    return FALSE;
+                };
+                self.below(&name).get(&slot).copied().unwrap_or(FALSE)
+            }
+        }
+    }
+
+    /// That `quantifier` holds of `parts`, each when an instance counts
+    /// and what must hold of it: for `some`, of at least one that counts;
+    /// for `one`, of exactly one; and for `each`, or none as for `the
+    /// parent`, of every one.
+    fn enough(&mut self, quantifier: Option<Quantifier>, parts: &[(usize, usize)]) -> usize {
+        match quantifier {
+            Some(Quantifier::Some) | Some(Quantifier::One) => {
+                let both: Vec<usize> = parts
+                    .iter()
+                    .map(|&(when, then)| self.and(Vec::from([when, then])))
+                    .collect();
+                let mut all = Vec::from([self.or(both.clone())]);
+                if quantifier == Some(Quantifier::One) {
+                    all.extend(self.at_most_one(&both));
+                }
+                self.and(all)
+            }
+            Some(Quantifier::Each) | None => {
+                let each = parts.iter().map(|&(when, then)| self.implies(when, then));
+                let each = each.collect();
+                self.and(each)
+            }
+        }
+    }
+
+    /// That one of `leaves` is true at tick `t`.
+    fn any(&mut self, leaves: &[Fact], t: usize) -> usize {
+        let any = leaves.iter().map(|fact| self.at(fact, t)).collect();
+        self.or(any)
+    }
+
+    /// That the `index`th state of `formal`'s scope holds at tick `t` from
+    /// `binding`: one of its leaves, for as many of the instances it
+    /// reaches as its quantifier needs. `the parent` of an instance with
+    /// none never holds.
+    fn clause(&mut self, formal: &Formal, index: usize, binding: &Binding, t: usize) -> usize {
+        let leaves = &formal.scope[index];
+        let Some(Some(reach)) = formal.reach.scope.get(index) else {
+            let read = self.read(leaves, binding);
+            return self.any(&read, t);
+        };
+        let mut parts = Vec::new();
+        for (when, instance) in self.reached(reach, binding) {
+            let read = self.read(leaves, &instance);
+            parts.push((when, self.any(&read, t)));
+        }
+        let enough = self.enough(reach.quantifier, &parts);
+        if reach.quantifier.is_some() {
+            return enough;
+        }
+        let whens = parts.iter().map(|&(when, _)| when).collect();
+        let some = self.or(whens);
+        self.and(Vec::from([some, enough]))
+    }
+
+    /// That every state of `formal`'s `while` clause holds at tick `t`
+    /// from `binding`.
+    fn scoped(&mut self, formal: &Formal, binding: &Binding, t: usize) -> usize {
+        let parts = (0..formal.scope.len())
+            .map(|i| self.clause(formal, i, binding, t))
+            .collect();
         self.and(parts)
     }
 
     /// That `formal`'s trigger starts the step while its `while` states
-    /// hold in the pre-state; false with no trigger.
-    fn triggered(&mut self, formal: &Formal) -> usize {
+    /// hold in the pre-state from `binding`; false with no trigger.
+    fn triggered(&mut self, formal: &Formal, binding: &Binding) -> usize {
         let Some(event) = &formal.trigger else {
             return FALSE;
         };
         let event = self.at(&Fact::Event(event.clone()), POST);
-        let scope = self.scoped(formal, PRE);
+        let scope = self.scoped(formal, binding, PRE);
         self.and(Vec::from([event, scope]))
     }
 
-    /// That `formal`'s response is as it demands at tick `t`: as many of
-    /// its leaves true as its quantifier needs, or for a `shall not`, none.
-    fn met(&mut self, formal: &Formal, t: usize) -> usize {
-        let leaves: Vec<usize> = formal.response.iter().map(|f| self.at(f, t)).collect();
+    /// The instances `formal`'s response is about from `binding`, each
+    /// with when it is and its response's leaves about it: one, always,
+    /// for the bound instance or a single object.
+    fn targets(&mut self, formal: &Formal, binding: &Binding) -> Vec<(usize, Vec<Fact>)> {
+        let leaves = &formal.response;
+        match &formal.reach.response {
+            None => Vec::from([(TRUE, self.read(leaves, binding))]),
+            Some(reach) => {
+                let reached = self.reached(reach, binding);
+                let targets = reached.into_iter();
+                targets
+                    .map(|(when, x)| (when, self.read(leaves, &x)))
+                    .collect()
+            }
+        }
+    }
+
+    /// That `leaves` are as `formal` demands at tick `t`: as many of them
+    /// true as its quantifier needs, or for a `shall not`, none.
+    fn met_by(&mut self, formal: &Formal, leaves: &[Fact], t: usize) -> usize {
+        let leaves: Vec<usize> = leaves.iter().map(|f| self.at(f, t)).collect();
         let some = self.or(leaves.clone());
         if formal.negated {
             return self.negate(some);
@@ -318,6 +590,18 @@ impl Encoding {
         }
     }
 
+    /// That `formal`'s response is as it demands at tick `t` from
+    /// `binding`, for as many of the instances it is about as the
+    /// response's quantifier needs.
+    fn met(&mut self, formal: &Formal, binding: &Binding, t: usize) -> usize {
+        let mut parts = Vec::new();
+        for (when, leaves) in self.targets(formal, binding) {
+            parts.push((when, self.met_by(formal, &leaves, t)));
+        }
+        let quantifier = formal.reach.response.as_ref().and_then(|r| r.quantifier);
+        self.enough(quantifier, &parts)
+    }
+
     /// For each two of `terms`, that not both hold.
     fn at_most_one(&mut self, terms: &[usize]) -> Vec<usize> {
         let mut parts = Vec::new();
@@ -331,52 +615,69 @@ impl Encoding {
     }
 
     /// That the step satisfies `formal`, as [`crate::evaluate`] judges a
-    /// step with at most one event and one value of each state group.
+    /// step it judges: from every instance it binds.
     pub fn holds(&mut self, formal: &Formal) -> Term {
-        let body = if formal.trigger.is_some() {
-            let when = self.triggered(formal);
-            let then = self.met(formal, POST);
-            self.implies(when, then)
-        } else if formal.invariant() {
-            let mut parts = Vec::new();
-            for t in [PRE, POST] {
-                let when = self.scoped(formal, t);
-                let then = self.met(formal, t);
-                parts.push(self.implies(when, then));
-            }
-            self.and(parts)
-        } else {
-            let when = self.scoped(formal, PRE);
-            let then = self.met(formal, POST);
-            self.implies(when, then)
-        };
+        let mut each = Vec::new();
+        for (when, b) in self.bindings(formal) {
+            let body = if formal.trigger.is_some() {
+                let triggered = self.triggered(formal, &b);
+                let then = self.met(formal, &b, POST);
+                self.implies(triggered, then)
+            } else if formal.invariant() {
+                let mut parts = Vec::new();
+                for t in [PRE, POST] {
+                    let scoped = self.scoped(formal, &b, t);
+                    let then = self.met(formal, &b, t);
+                    parts.push(self.implies(scoped, then));
+                }
+                self.and(parts)
+            } else {
+                let scoped = self.scoped(formal, &b, PRE);
+                let then = self.met(formal, &b, POST);
+                self.implies(scoped, then)
+            };
+            each.push(self.implies(when, body));
+        }
+        let body = self.and(each);
         let components = self.present(formal);
         Term(self.implies(components, body))
     }
 
-    /// That the pre-state meets `formal` if it is an invariant; true for
-    /// any other requirement.
+    /// That the pre-state meets `formal` if it is an invariant, from every
+    /// instance it binds; true for any other requirement.
     pub fn holds_before(&mut self, formal: &Formal) -> Term {
         if !formal.invariant() {
             return Term(TRUE);
         }
-        let when = self.scoped(formal, PRE);
-        let then = self.met(formal, PRE);
-        let body = self.implies(when, then);
+        let mut each = Vec::new();
+        for (when, b) in self.bindings(formal) {
+            let scoped = self.scoped(formal, &b, PRE);
+            let then = self.met(formal, &b, PRE);
+            let body = self.implies(scoped, then);
+            each.push(self.implies(when, body));
+        }
+        let body = self.and(each);
         let components = self.present(formal);
         Term(self.implies(components, body))
     }
 
-    /// That `formal` applies on the step, as [`crate::applies`] judges it.
+    /// That `formal` applies on the step, from some instance it binds, as
+    /// [`crate::applies`] judges it.
     pub fn applies(&mut self, formal: &Formal) -> Term {
-        let body = if formal.trigger.is_some() {
-            self.triggered(formal)
-        } else if formal.invariant() {
-            let parts = Vec::from([self.scoped(formal, PRE), self.scoped(formal, POST)]);
-            self.or(parts)
-        } else {
-            self.scoped(formal, PRE)
-        };
+        let mut some = Vec::new();
+        for (when, b) in self.bindings(formal) {
+            let body = if formal.trigger.is_some() {
+                self.triggered(formal, &b)
+            } else if formal.invariant() {
+                let parts =
+                    Vec::from([self.scoped(formal, &b, PRE), self.scoped(formal, &b, POST)]);
+                self.or(parts)
+            } else {
+                self.scoped(formal, &b, PRE)
+            };
+            some.push(self.and(Vec::from([when, body])));
+        }
+        let body = self.or(some);
         let components = self.present(formal);
         Term(self.and(Vec::from([components, body])))
     }
@@ -398,61 +699,167 @@ impl Encoding {
         Term(self.and(parts))
     }
 
-    /// That each of `groups` keeps its value through the step unless one
-    /// of `formals` that applies sets it: the steps [`crate::moved`]
-    /// accepts.
-    pub fn frame(&mut self, formals: &[Formal], groups: &[Group]) -> Term {
+    /// That every present slot sits in one place, below a present parent,
+    /// and that the step's event, when it is a kind's, has one present
+    /// receiver of that kind, and otherwise none: the steps
+    /// [`crate::evaluate`] judges rather than calling
+    /// [`crate::Verdict::NotATree`] or [`crate::Verdict::NoReceiver`],
+    /// where every event is one of `events`. The numbering of slots rules
+    /// out cycles.
+    pub fn tree(&mut self, events: &[String]) -> Term {
+        let owner = |event: &str| event.split_once('.').map(|(owner, _)| String::from(owner));
         let mut parts = Vec::new();
-        for group in groups {
-            let mut setters = Vec::new();
-            for formal in formals.iter().filter(|f| sets(f, group)) {
-                let both = Vec::from([self.present(formal), self.triggered(formal)]);
-                setters.push(self.and(both));
+        let mut receivers = Vec::new();
+        for (kind, i) in self.every_slot() {
+            let parents = self.slots.parents(&kind, i).to_vec();
+            let sits: Vec<usize> = parents.iter().map(|p| self.sits(&kind, i, p)).collect();
+            parts.extend(self.at_most_one(&sits));
+            for (parent, &sits) in parents.iter().zip(&sits) {
+                if let Some((k, j)) = self.slots.slot(&parent.owner) {
+                    let k = String::from(k);
+                    let up = self.placed(&k, j);
+                    parts.push(self.implies(sits, up));
+                }
             }
-            let released = self.or(setters);
-            let mut keeps = Vec::new();
-            for value in &group.values {
-                let fact = Fact::State {
-                    subject: group.subject.clone(),
-                    value: value.clone(),
+            let receives = self.at(&Fact::Receives(instance(&kind, i)), POST);
+            let own = events.iter().filter(|e| owner(e).as_ref() == Some(&kind));
+            let own: Vec<usize> = own
+                .map(|e| self.at(&Fact::Event(e.clone()), POST))
+                .collect();
+            let fired = self.or(own);
+            let placed = self.placed(&kind, i);
+            let fits = self.and(Vec::from([placed, fired]));
+            parts.push(self.implies(receives, fits));
+            receivers.push(receives);
+        }
+        parts.extend(self.at_most_one(&receivers));
+        for event in events {
+            let Some(kind) = owner(event).filter(|o| self.slots.is_kind(o)) else {
+                continue;
+            };
+            let fired = self.at(&Fact::Event(event.clone()), POST);
+            let n = self.slots.count(&kind);
+            let one = (0..n)
+                .map(|i| self.at(&Fact::Receives(instance(&kind, i)), POST))
+                .collect();
+            let received = self.or(one);
+            parts.push(self.implies(fired, received));
+        }
+        Term(self.and(parts))
+    }
+
+    /// That some slot of `kind` is present.
+    pub(crate) fn inhabited(&mut self, kind: &str) -> Term {
+        let n = self.slots.count(kind);
+        let some = (0..n).map(|i| self.placed(kind, i)).collect();
+        Term(self.or(some))
+    }
+
+    /// Each subject `group` is about, with when it is: each slot of its
+    /// kind while present, or its single object always.
+    fn holders(&mut self, group: &Group) -> Vec<(usize, String)> {
+        let n = self.slots.count(&group.subject);
+        if !self.slots.is_kind(&group.subject) {
+            return Vec::from([(TRUE, group.subject.clone())]);
+        }
+        (0..n)
+            .map(|i| (self.placed(&group.subject, i), instance(&group.subject, i)))
+            .collect()
+    }
+
+    /// That each of `groups` keeps its value through the step, for each
+    /// subject it is about, unless one of `formals` that applies sets it
+    /// there: the steps [`crate::moved`] accepts.
+    pub fn frame(&mut self, formals: &[Formal], groups: &[Group]) -> Term {
+        self.frame_but(formals, groups, None)
+    }
+
+    /// [`Encoding::frame`], but with no frame for `free`, if given: the
+    /// index of a group in `groups` and the subject it is about.
+    pub(crate) fn frame_but(
+        &mut self,
+        formals: &[Formal],
+        groups: &[Group],
+        free: Option<(usize, &str)>,
+    ) -> Term {
+        let mut parts = Vec::new();
+        for (g, group) in groups.iter().enumerate() {
+            // An item with no trigger is never triggered, so it releases
+            // nothing.
+            let setters: Vec<&Formal> = formals.iter().filter(|f| sets(f, group)).collect();
+            for (when, holder) in self.holders(group) {
+                if free == Some((g, holder.as_str())) {
+                    continue;
+                }
+                let names = |fact: &Fact| match fact {
+                    Fact::State { subject, value } => {
+                        *subject == holder && group.values.contains(value)
+                    }
+                    _ => false,
                 };
-                let (before, after) = (self.at(&fact, PRE), self.at(&fact, POST));
-                keeps.push(self.implies(before, after));
-                keeps.push(self.implies(after, before));
+                let mut released = Vec::new();
+                for &formal in &setters {
+                    let present = self.present(formal);
+                    for (bound, b) in self.bindings(formal) {
+                        let triggered = self.triggered(formal, &b);
+                        for (target, facts) in self.targets(formal, &b) {
+                            if facts.iter().any(names) {
+                                let all = Vec::from([present, bound, triggered, target]);
+                                released.push(self.and(all));
+                            }
+                        }
+                    }
+                }
+                let mut keeps = Vec::from([self.or(released)]);
+                let mut kept = Vec::new();
+                for value in &group.values {
+                    let fact = Fact::State {
+                        subject: holder.clone(),
+                        value: value.clone(),
+                    };
+                    let (before, after) = (self.at(&fact, PRE), self.at(&fact, POST));
+                    kept.push(self.implies(before, after));
+                    kept.push(self.implies(after, before));
+                }
+                keeps.push(self.and(kept));
+                let keeps = self.or(keeps);
+                parts.push(self.implies(when, keeps));
             }
-            let kept = self.and(keeps);
-            parts.push(self.or(Vec::from([released, kept])));
         }
         Term(self.and(parts))
     }
 
     /// That at tick `t` each of `groups` holds exactly one of its values
-    /// for its subject. A value listed twice in one group makes this false
-    /// on every step, so pass groups from [`crate::groups`], which lists
-    /// each value once.
+    /// for each subject it is about. A value listed twice in one group
+    /// makes this false on every step, so pass groups from
+    /// [`crate::groups`], which lists each value once.
     pub(crate) fn exclusive_at(&mut self, groups: &[Group], t: usize) -> Term {
         let mut parts = Vec::new();
         for group in groups {
-            let values: Vec<usize> = group
-                .values
-                .iter()
-                .map(|value| {
-                    let fact = Fact::State {
-                        subject: group.subject.clone(),
-                        value: value.clone(),
-                    };
-                    self.at(&fact, t)
-                })
-                .collect();
-            parts.push(self.or(values.clone()));
-            parts.extend(self.at_most_one(&values));
+            for (when, holder) in self.holders(group) {
+                let values: Vec<usize> = group
+                    .values
+                    .iter()
+                    .map(|value| {
+                        let fact = Fact::State {
+                            subject: holder.clone(),
+                            value: value.clone(),
+                        };
+                        self.at(&fact, t)
+                    })
+                    .collect();
+                let mut one = Vec::from([self.or(values.clone())]);
+                one.extend(self.at_most_one(&values));
+                let one = self.and(one);
+                parts.push(self.implies(when, one));
+            }
         }
         Term(self.and(parts))
     }
 
     /// That at both ticks each of `groups` holds exactly one of its values
-    /// for its subject: the steps [`crate::evaluate`] judges rather than
-    /// calling [`crate::Verdict::NotOneValue`].
+    /// for each subject it is about: the steps [`crate::evaluate`] judges
+    /// rather than calling [`crate::Verdict::NotOneValue`].
     pub fn exclusive(&mut self, groups: &[Group]) -> Term {
         let both = Vec::from([
             self.exclusive_at(groups, PRE).0,
@@ -470,16 +877,33 @@ impl Encoding {
     /// The step that gives each of [`Encoding::constants`], in order, its
     /// value in `values`. A constant without a value is false.
     pub(crate) fn trace(&self, values: &[bool]) -> Trace {
+        let slots = self.slots.kinds();
         let mut trace = Trace {
             components: BTreeSet::new(),
-            slots: BTreeMap::new(),
+            slots: slots
+                .map(|(kind, n)| (kind.clone(), vec![None; n]))
+                .collect(),
             ticks: vec![BTreeSet::new(); 2],
         };
         for (atom, _) in self.free().zip(values).filter(|&(_, &value)| value) {
             match atom {
-                Atom::At(fact, t) => trace.ticks[*t].insert(fact.clone()),
-                Atom::Component(name) => trace.components.insert(name.clone()),
-            };
+                Atom::At(fact, t) => {
+                    trace.ticks[*t].insert(fact.clone());
+                }
+                Atom::Component(name) => {
+                    trace.components.insert(name.clone());
+                }
+                Atom::Slot {
+                    kind,
+                    index,
+                    parent,
+                } => {
+                    let slot = trace.slots.get_mut(kind).and_then(|s| s.get_mut(*index));
+                    if let Some(slot) = slot {
+                        *slot = Some(parent.clone());
+                    }
+                }
+            }
         }
         trace
     }
@@ -495,6 +919,14 @@ impl Encoding {
                     .get(*t)
                     .is_some_and(|facts| facts.contains(fact)),
                 Node::Atom(Atom::Component(name)) => trace.components.contains(name),
+                Node::Atom(Atom::Slot {
+                    kind,
+                    index,
+                    parent,
+                }) => {
+                    let slot = trace.slots.get(kind).and_then(|s| s.get(*index));
+                    slot.is_some_and(|at| at.as_ref() == Some(parent))
+                }
                 Node::Not(part) => !values[*part],
                 Node::And(parts) => parts.iter().all(|&p| values[p]),
                 Node::Or(parts) => parts.iter().any(|&p| values[p]),
@@ -667,6 +1099,15 @@ impl Encoding {
 fn symbol(atom: &Atom) -> String {
     match atom {
         Atom::Component(name) => format!("|component {name}|"),
+        Atom::Slot {
+            kind,
+            index,
+            parent,
+        } => {
+            let Parent { owner, list } = parent;
+            let slot = instance(kind, *index);
+            format!("|{slot} in {owner}.{list}|")
+        }
         Atom::At(fact, t) => match fact {
             Fact::Event(name) => format!("|{name}@{t}|"),
             Fact::Action {
@@ -688,7 +1129,8 @@ fn symbol(atom: &Atom) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::eval::{Verdict, applies, evaluate, holds_before, mixed, moved};
+    use crate::eval::{Parent, Verdict, applies, evaluate, holds_before, mixed, moved};
+    use crate::formal::{Of, Reach, Relation};
     use alloc::string::ToString;
     use entail_dsl::Quantifier;
 
@@ -813,8 +1255,263 @@ pub(crate) mod tests {
         };
         !matches!(
             evaluate(&any, groups, trace),
-            Verdict::TwoEvents { .. } | Verdict::NotOneValue { .. }
+            Verdict::TwoEvents { .. }
+                | Verdict::NotOneValue { .. }
+                | Verdict::NotATree { .. }
+                | Verdict::NoReceiver
         )
+    }
+    /// Two folder slots of a drive: `Folder 1` may sit in the `Drive`,
+    /// and `Folder 2` in the `Drive` or in either list of `Folder 1`,
+    /// `items` or `archived`.
+    pub(crate) fn tree_slots() -> Slots {
+        let src = "object Drive { has items: Folder[] }\n\
+                   object Folder { has items: Folder[]\n has archived: Folder[] }";
+        let (spec, _) = entail_dsl::parse(src);
+        let kinds = crate::kinds(&spec.definitions, &spec.refinements);
+        let optional = crate::optional(&spec.definitions);
+        crate::slots(&kinds, &optional, &BTreeSet::new(), 2).unwrap()
+    }
+
+    /// The folders' one group, `access`: `W` or `R`.
+    pub(crate) fn tree_groups() -> Vec<Group> {
+        Vec::from([Group {
+            subject: s("Folder"),
+            name: s("access"),
+            values: Vec::from([s("W"), s("R")]),
+            constant: false,
+        }])
+    }
+
+    /// `subject`, a folder slot or the kind, is in `value`.
+    pub(crate) fn of(subject: &str, value: &str) -> Fact {
+        Fact::State {
+            subject: s(subject),
+            value: s(value),
+        }
+    }
+
+    /// `system`, a folder slot or the kind, does `x`.
+    pub(crate) fn x_of(system: &str) -> Fact {
+        Fact::Action {
+            system: s(system),
+            action: s("x"),
+            object: None,
+        }
+    }
+
+    /// Every step over [`tree_slots`]: each slot absent or where it may
+    /// sit, or `Folder 2` in an absent `Folder 1`; each slot's access, `W`
+    /// or `R`, at each tick; the event `Folder.lock`, `Drive.sync`, or
+    /// none; which slots receive it; and which do `x`. That is 7 trees and
+    /// 8 bits, 1,792 steps for each of three events, judged or not.
+    pub(crate) fn tree_universe() -> Vec<Trace> {
+        let at = |owner: &str| {
+            Some(Parent {
+                owner: s(owner),
+                list: s("items"),
+            })
+        };
+        let archived = Some(Parent {
+            owner: s("Folder 1"),
+            list: s("archived"),
+        });
+        let trees = [
+            [None, None],
+            [at("Drive"), None],
+            [None, at("Drive")],
+            [at("Drive"), at("Drive")],
+            [at("Drive"), at("Folder 1")],
+            [at("Drive"), archived],
+            [None, at("Folder 1")],
+        ];
+        let names = ["Folder 1", "Folder 2"];
+        let mut universe = Vec::new();
+        for tree in &trees {
+            for event in [None, Some("Folder.lock"), Some("Drive.sync")] {
+                for mask in 0u32..1 << 8 {
+                    let bit = |i: usize| mask >> i & 1 == 1;
+                    let value = |i: usize| if bit(i) { "R" } else { "W" };
+                    let mut trace = Trace {
+                        components: BTreeSet::new(),
+                        slots: BTreeMap::from([(s("Folder"), tree.to_vec())]),
+                        ticks: vec![BTreeSet::new(); 2],
+                    };
+                    for (i, name) in names.iter().enumerate() {
+                        trace.ticks[PRE].insert(of(name, value(i)));
+                        trace.ticks[POST].insert(of(name, value(2 + i)));
+                        if bit(4 + i) {
+                            trace.ticks[POST].insert(Fact::Receives(s(name)));
+                        }
+                        if bit(6 + i) {
+                            trace.ticks[POST].insert(x_of(name));
+                        }
+                    }
+                    if let Some(event) = event {
+                        trace.ticks[POST].insert(Fact::Event(s(event)));
+                    }
+                    universe.push(trace);
+                }
+            }
+        }
+        universe
+    }
+
+    /// Every requirement over [`tree_universe`] that `formalize` could
+    /// give, near enough: each trigger, a `while` state of the bound
+    /// folder or of folders a quantifier and scope reach, `not`, and a
+    /// response of the bound folder or of folders a quantifier and scope
+    /// reach, from it or from the `Drive`.
+    pub(crate) fn tree_pool() -> Vec<Formal> {
+        let reach = |quantifier, scope: Option<(Relation, Of)>| {
+            Some(Reach {
+                kinds: Vec::from([s("Folder")]),
+                quantifier,
+                scope: scope.map(|(relation, of)| crate::formal::Scope { relation, of }),
+            })
+        };
+        let (each, some, one) = (
+            Some(Quantifier::Each),
+            Some(Quantifier::Some),
+            Some(Quantifier::One),
+        );
+        let w = || Vec::from([of("Folder", "W")]);
+        let r = || Vec::from([of("Folder", "R")]);
+        let scopes = [
+            (Vec::new(), Vec::new()),
+            (Vec::from([w()]), Vec::from([None])),
+            (
+                Vec::from([w()]),
+                Vec::from([reach(some, Some((Relation::Child(None), Of::Bound)))]),
+            ),
+            (
+                Vec::from([r()]),
+                Vec::from([reach(each, Some((Relation::Ancestor, Of::Bound)))]),
+            ),
+            (
+                Vec::from([w()]),
+                Vec::from([reach(None, Some((Relation::Parent, Of::Bound)))]),
+            ),
+            (Vec::from([r()]), Vec::from([reach(one, None)])),
+        ];
+        let drive = (Relation::Child(Some(s("items"))), Of::Object(s("Drive")));
+        let responses = [
+            (of("Folder", "R"), None),
+            (of("Folder", "W"), None),
+            (x_of("Folder"), None),
+            (
+                of("Folder", "R"),
+                reach(each, Some((Relation::Descendant, Of::Bound))),
+            ),
+            (of("Folder", "W"), reach(each, Some(drive))),
+            // Two links down from the Drive, and one list of two.
+            (
+                of("Folder", "R"),
+                reach(each, Some((Relation::Descendant, Of::Object(s("Drive"))))),
+            ),
+            (
+                of("Folder", "R"),
+                reach(
+                    each,
+                    Some((Relation::Child(Some(s("archived"))), Of::Bound)),
+                ),
+            ),
+            (x_of("Folder"), reach(one, None)),
+            (
+                x_of("Folder"),
+                reach(some, Some((Relation::Child(None), Of::Bound))),
+            ),
+        ];
+        let mut pool = Vec::new();
+        for trigger in [None, Some("Folder.lock"), Some("Drive.sync")] {
+            for (scope, scope_reach) in &scopes {
+                for (response, response_reach) in &responses {
+                    for negated in [false, true] {
+                        let action = matches!(response, Fact::Action { .. });
+                        if trigger.is_none() && action && !negated {
+                            continue;
+                        }
+                        // It binds a folder when it names one bare or a
+                        // scope starts from the bound one.
+                        let reaches = scope_reach.iter().chain([response_reach]);
+                        let binds = reaches.clone().any(|r| {
+                            r.as_ref()
+                                .is_none_or(|r| r.scope.as_ref().is_some_and(|s| s.of == Of::Bound))
+                        });
+                        pool.push(Formal {
+                            components: Vec::new(),
+                            scope: scope.clone(),
+                            trigger: trigger.map(s),
+                            negated,
+                            response: Vec::from([response.clone()]),
+                            quantifier: Quantifier::Some,
+                            reach: crate::formal::Reaches {
+                                bound: if binds {
+                                    Vec::from([s("Folder")])
+                                } else {
+                                    Vec::new()
+                                },
+                                scope: scope_reach.clone(),
+                                response: response_reach.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        pool
+    }
+
+    #[test]
+    fn the_encoding_agrees_with_the_evaluator_on_trees() {
+        let pool = tree_pool();
+        assert!(pool.iter().any(|f| f.reach.bound.is_empty()));
+        assert!(pool.len() > 200, "{}", pool.len());
+        agrees(&tree_groups(), &tree_universe(), &pool, &tree_slots());
+    }
+
+    #[test]
+    fn the_tree_assumptions_agree_with_the_evaluator() {
+        let slots = tree_slots();
+        let groups = tree_groups();
+        let mut encoding = Encoding::step(&slots);
+        let triggers: Vec<Formal> = tree_pool()
+            .into_iter()
+            .filter(|f| f.trigger.is_some())
+            .collect();
+        let tree = encoding.tree(&events(&triggers));
+        let single = encoding.single_event(&triggers);
+        let pre = encoding.exclusive_at(&groups, PRE);
+        let mut rooted_some = false;
+        for trace in tree_universe() {
+            let rooted = crate::eval::rooted(&trace);
+            rooted_some |= rooted;
+            assert_eq!(encoding.value(tree, &trace), rooted, "{trace:?}");
+            assert!(encoding.value(single, &trace));
+            // Each present folder holds one value, whichever value an
+            // absent one holds; here every slot holds one.
+            assert!(encoding.value(pre, &trace));
+            for drop in ["W", "R"] {
+                for name in ["Folder 1", "Folder 2"] {
+                    let mut gap = trace.clone();
+                    gap.ticks[PRE].remove(&of(name, drop));
+                    gap.ticks[PRE].remove(&of(name, if drop == "W" { "R" } else { "W" }));
+                    let one = mixed(&groups, &gap, PRE).is_none();
+                    assert_eq!(encoding.value(pre, &gap), one, "{gap:?}");
+                    let mut both = trace.clone();
+                    both.ticks[PRE].insert(of(name, drop));
+                    both.ticks[PRE].insert(of(name, if drop == "W" { "R" } else { "W" }));
+                    let one = mixed(&groups, &both, PRE).is_none();
+                    assert_eq!(encoding.value(pre, &both), one, "{both:?}");
+                }
+            }
+        }
+        assert!(rooted_some);
+    }
+
+    #[test]
+    fn the_frame_agrees_with_the_evaluator_on_trees() {
+        frames_agree(&tree_groups(), tree_universe(), tree_pool(), &tree_slots());
     }
 
     /// `T`'s groups where a value has kinds: `Mode`, whose value `On` has
@@ -900,20 +1597,26 @@ pub(crate) mod tests {
 
     #[test]
     fn the_encoding_agrees_with_the_evaluator() {
-        agrees(&groups(), &universe(), &pool());
+        agrees(&groups(), &universe(), &pool(), &Slots::default());
     }
 
     #[test]
     fn the_encoding_agrees_with_the_evaluator_on_values_with_kinds() {
-        agrees(&kind_groups(), &kind_universe(), &kind_pool());
+        agrees(
+            &kind_groups(),
+            &kind_universe(),
+            &kind_pool(),
+            &Slots::default(),
+        );
     }
 
     /// That `holds`, `holds_before`, and `applies` agree with the
-    /// evaluator for each of `pool` on each step of `universe` it judges.
-    fn agrees(groups: &[Group], universe: &[Trace], pool: &[Formal]) {
+    /// evaluator for each of `pool` on each step of `universe` it judges,
+    /// whose kinds' instances sit in `slots`.
+    fn agrees(groups: &[Group], universe: &[Trace], pool: &[Formal], slots: &Slots) {
         let steps: Vec<&Trace> = universe.iter().filter(|t| judged(groups, t)).collect();
         for formal in pool {
-            let mut encoding = Encoding::step();
+            let mut encoding = Encoding::step(slots);
             let holds = encoding.holds(formal);
             let before = encoding.holds_before(formal);
             let applied = encoding.applies(formal);
@@ -947,9 +1650,13 @@ pub(crate) mod tests {
                     .flat_map(|(t, facts)| facts.iter().map(move |fact| (fact.clone(), t)))
                     .filter(|(fact, t)| crate::smt::side(fact, *t) == side)
                     .collect();
-                let mut encoding = Encoding::step();
+                let mut encoding = Encoding::step(&Slots::default());
                 encoding.fix_components(&pinned.components);
-                encoding.pin(Some(Pin { side, truths }));
+                encoding.pin(Some(Pin {
+                    side,
+                    truths,
+                    slots: BTreeMap::new(),
+                }));
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let formal = &pool[(seed >> 33) as usize % pool.len()];
                 let holds = encoding.holds(formal);
@@ -981,7 +1688,7 @@ pub(crate) mod tests {
     #[test]
     fn the_step_assumptions_agree_with_the_evaluator() {
         let groups = groups();
-        let mut encoding = Encoding::step();
+        let mut encoding = Encoding::step(&Slots::default());
         let exclusive = encoding.exclusive(&groups);
         let pre = encoding.exclusive_at(&groups, PRE);
         let two = [event("E"), event("F")].map(|e| Formal {
@@ -1014,17 +1721,23 @@ pub(crate) mod tests {
 
     #[test]
     fn the_frame_agrees_with_the_evaluator() {
-        frames_agree(&groups(), universe(), pool());
+        frames_agree(&groups(), universe(), pool(), &Slots::default());
     }
 
     #[test]
     fn the_frame_agrees_with_the_evaluator_on_values_with_kinds() {
-        frames_agree(&kind_groups(), kind_universe(), kind_pool());
+        frames_agree(
+            &kind_groups(),
+            kind_universe(),
+            kind_pool(),
+            &Slots::default(),
+        );
     }
 
     /// That `frame` agrees with `moved` for a spread of `pool`, alone and
-    /// in pairs, on each step of `universe` the evaluator judges.
-    fn frames_agree(groups: &[Group], universe: Vec<Trace>, pool: Vec<Formal>) {
+    /// in pairs, on each step of `universe` the evaluator judges, whose
+    /// kinds' instances sit in `slots`.
+    fn frames_agree(groups: &[Group], universe: Vec<Trace>, pool: Vec<Formal>, slots: &Slots) {
         let universe: Vec<Trace> = universe.into_iter().filter(|t| judged(groups, t)).collect();
         // Only triggered state responses set a group; take a spread of
         // them and of the rest, alone and in pairs.
@@ -1037,7 +1750,7 @@ pub(crate) mod tests {
             }
         }
         for formals in sets {
-            let mut encoding = Encoding::step();
+            let mut encoding = Encoding::step(slots);
             let frame = encoding.frame(&formals, groups);
             for trace in &universe {
                 let kept = moved(&formals, groups, trace).is_none();
@@ -1061,7 +1774,7 @@ pub(crate) mod tests {
             quantifier: Quantifier::Some,
             reach: Default::default(),
         };
-        let mut encoding = Encoding::step();
+        let mut encoding = Encoding::step(&Slots::default());
         let holds = encoding.holds(&formal);
         let broken = encoding.not(holds);
         let script = encoding.smt_lib(&[broken]);
@@ -1085,7 +1798,7 @@ pub(crate) mod tests {
 
     #[test]
     fn folds_constants_and_builds_each_node_once() {
-        let mut encoding = Encoding::step();
+        let mut encoding = Encoding::step(&Slots::default());
         let (a, b) = (
             encoding.at(&state("On"), PRE),
             encoding.at(&event("E"), POST),
@@ -1124,6 +1837,7 @@ pub(crate) mod tests {
         encoding.pin(Some(Pin {
             side: Side::System,
             truths: BTreeSet::new(),
+            slots: BTreeMap::new(),
         }));
         let holds = encoding.holds(&formal);
         assert_eq!(holds.0, encoding.negate(b));
@@ -1156,7 +1870,7 @@ pub(crate) mod tests {
             quantifier: Quantifier::Some,
             reach: Default::default(),
         };
-        let mut encoding = Encoding::step();
+        let mut encoding = Encoding::step(&Slots::default());
         let fired = encoding.event("E");
         let holds = encoding.holds(&formal);
         let broken = encoding.not(holds);
@@ -1177,6 +1891,24 @@ pub(crate) mod tests {
 (check-sat-using (then qe-light smt))
 ";
         assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn binds_slots_with_the_environment() {
+        // Where each slot sits is the environment's, so binding that side
+        // binds the slots too, and binding the system's leaves them free.
+        let mut encoding = Encoding::step(&tree_slots());
+        let _ = encoding.tree(&[]);
+        let slots = |encoding: &Encoding| {
+            let constants = encoding.constants();
+            constants.iter().filter(|c| c.contains(" in ")).count()
+        };
+        encoding.bind(Some(Bound { side: Side::System }));
+        assert_eq!(slots(&encoding), 4);
+        encoding.bind(Some(Bound {
+            side: Side::Environment,
+        }));
+        assert_eq!(slots(&encoding), 0);
     }
 
     #[test]

@@ -34,15 +34,18 @@ libs/verify/    formalize() a checked requirement into what it reads in
                 conflict() whether some such state leaves the system no
                 answer to an event, and the smallest set of
                 requirements to blame; vacuity() whether a requirement
-                can apply beside the others in a product
-adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line;
+                can apply beside the others in a product; slots() lays
+                out each kind's instance slots and where each may sit
+adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line,
+                with z3's cap on quantifier rounds lifted;
                 its tests run the real z3 and stand-in scripts in fixtures/
 xtask/          `cargo xtask`: the mutation ratchet, its guard, the architecture
                 check, and coverage
 fuzz/           `check_file` fuzz target: properties of check_source on one
                 file, a counting allocator, committed seeds, a dictionary
 examples/       example projects, each with entail.toml, ontology/, specs/:
-                thermostat/ shows singletons and an optional component
+                thermostat/ shows singletons and an optional component;
+                drive/ shows folders and files that nest, through lists
 editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
                 VS Code extension that JetBrains IDEs load as a TextMate
                 bundle; keep its keywords in step with the lexer. The
@@ -189,7 +192,10 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   `entail verify` asks three questions per product. `contradiction` asks
   whether some state meets every invariant, with a step that no event
   starts; with none, it drops each requirement in turn to find a smallest
-  set. `conflict`, once per event that triggers a requirement, asks
+  set. With kinds it asks twice: over every tree, then with an instance
+  of each kind the product can hold, because no instances meet every
+  invariant about them; a set only an empty tree meets is a
+  contradiction (`Contradiction::Found.populated`). `conflict`, once per event that triggers a requirement, asks
   whether some pre-state that meets the invariants leaves every behaviour
   of the system breaking a requirement. The pre-state and the event are
   the environment's, and the post-state and actions the system's:
@@ -273,8 +279,23 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   archived File of the Drive`, which `child` needs when two owning lists
   hold the kind; `parent` takes no quantifier, and each scope must
   follow lists that connect its kinds. A state response over instances takes `each` or the
-  bound instance only. `entail verify` refuses a project with lists or
-  unions until it can hold instances.
+  bound instance only. `entail verify` gives each kind `--slots` slots,
+  3 by default, so a proof covers every tree up to that many instances
+  of each kind, and the summary says so. Slots are atoms that the
+  environment fixes with the pre-state (`Atom::Slot`, `Slots`): a kind
+  that holds itself numbers them parents first, so `Folder 2` may sit in
+  `Folder 1` and not the other way round, which rules out cycles; a kind
+  held by another kind may sit in any slot of it; and kinds that hold
+  each other through a cycle of lists are refused until they share one
+  numbering. The layout is each product's: a list of an optional
+  component the product lacks holds nothing, a kind with no slot that
+  can sit anywhere has no instances there (`Slots::holdable`), and
+  products share a check only when their layouts match too.
+  `Encoding::tree` asserts one place per present slot, present parents,
+  and one present receiver for a kind's event, and `conflict` lets the
+  environment choose that receiver in one query per `Owner.name`.
+  Ancestry is built once per owner, one link deeper per round, as many
+  rounds as there are slots.
   A spec file names one `subject`, an object or a union, the only one its requirements make
   do or be something, and `object` lines for the others they read;
   naming an object brings its values, so values need no import. A short
@@ -475,6 +496,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 (cd examples/thermostat && cargo run -p entail -- check --format json specs/thermostat.spec.entail)
 (cd examples/thermostat && cargo run --release -p entail -- verify)  # needs z3 on PATH
 (cd examples/thermostat && cargo run --release -p entail -- verify --format json --timeout 30)
+(cd examples/drive && cargo run --release -p entail -- verify --slots 2)  # every tree up to 2 of each
 (cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
@@ -501,7 +523,8 @@ that explain it, each with its own `path`, `label`, `span`, and the same line
 and column fields. When an `entail.toml` has a problem, it is the entry for every file
 in its project.
 
-`entail verify --format json` prints `{"products", "files"}`: each
+`entail verify --format json` prints `{"slots", "products", "files"}`:
+`slots` maps each kind to the most instances each check covers, and each
 product's `name` (null for the one with every optional component),
 sorted `components`, `pins` from `Owner.group` to value,
 `conflict` (`"none"`, `"found"`, `"unknown"` when none was found but
@@ -510,8 +533,9 @@ each file with findings as `{"path",
 "findings"}`, sorted by path. A finding is a diagnostic as above plus
 `severity` (`"error"` or `"warning"`) and `notes`, such as the value of
 each `const` group a conflict starts from, the state a
-conflict starts from and each state that keeps its value because no
-requirement that applies in the step sets it. A conflict's message names its event, as in "`A` and
+conflict starts from, where each instance sits and which one receives
+the event, and each state that keeps its value because no requirement
+that applies in the step sets it, per instance. A conflict's message names its event, as in "`A` and
 `B` conflict on `E`"; invariants no state meets "contradict". A
 requirement can never apply when it cannot in any product that has it;
 a requirement a conflict kept from being asked gets a warning unless it

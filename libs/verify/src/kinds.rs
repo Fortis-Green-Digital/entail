@@ -31,6 +31,9 @@ pub struct Kinds {
     unions: BTreeMap<String, Vec<String>>,
     /// Each object's events.
     events: BTreeSet<(String, String)>,
+    /// Each owning list, in source order: its owner, its name, and the
+    /// objects it holds.
+    lists: Vec<(String, String, Vec<String>)>,
 }
 
 impl Kinds {
@@ -92,6 +95,12 @@ impl Kinds {
     /// Whether `name` is a kind, which a list holds, or a union of kinds.
     pub fn held(&self, name: &str) -> bool {
         self.objects(name).iter().any(|o| self.held.contains(o))
+    }
+
+    /// Each owning list: its owner, its name, and the objects it holds,
+    /// in source order.
+    pub fn lists(&self) -> &[(String, String, Vec<String>)] {
+        &self.lists
     }
 
     /// The first of the objects `name` stands for that receives `event`,
@@ -170,7 +179,11 @@ pub fn kinds<'a>(
                         PropertyKind::List {
                             element,
                             owning: true,
-                        } => lists.push(element.text.clone()),
+                        } => lists.push((
+                            name.clone(),
+                            property.name.text.clone(),
+                            element.text.clone(),
+                        )),
                         _ => {}
                     }
                 }
@@ -184,9 +197,10 @@ pub fn kinds<'a>(
             }
         }
     }
-    for element in lists {
+    for (owner, list, element) in lists {
         let held = found.objects(&element);
-        found.held.extend(held);
+        found.held.extend(held.iter().cloned());
+        found.lists.push((owner, list, held));
     }
     for refinement in refinements {
         let key = (
@@ -272,6 +286,18 @@ mod tests {
         );
         assert_eq!(kinds.objects("Item"), s(&["Folder", "File"]));
         assert_eq!(kinds.objects("Drive"), s(&["Drive"]));
+        let lists: Vec<(&str, &str, Vec<String>)> = kinds
+            .lists()
+            .iter()
+            .map(|(o, l, held)| (o.as_str(), l.as_str(), held.clone()))
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                ("Drive", "items", s(&["Folder", "File"])),
+                ("Folder", "items", s(&["Folder", "File"])),
+            ]
+        );
         // An owning list's objects are kinds, through a union too; a
         // component's and a reference list's are not.
         for (name, held) in [

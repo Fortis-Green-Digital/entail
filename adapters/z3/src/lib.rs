@@ -3,7 +3,11 @@
 //! Each [`Solver::check`] starts `z3 -in`, writes the script and a
 //! `(get-value ...)` for its constants to z3's standard input, and reads
 //! the answer from its first line of output, as the port's docs describe
-//! for z3 5.5.0, the version `.agents/setup` installs. z3 exits with status
+//! for z3 5.5.0, the version `.agents/setup` installs. Before the script
+//! it lifts z3's cap on rounds of model-based quantifier instantiation,
+//! 1,000 by default, so a query with `forall` runs until it is decided or
+//! the timeout stops it, rather than giving up as `unknown` early. z3 exits
+//! with status
 //! 1 after `unsat` or `unknown`, because the `get-value` then has no model,
 //! so the status is ignored and the output decides.
 
@@ -100,7 +104,9 @@ impl Solver for Z3 {
             .stderr(Stdio::null())
             .spawn()
             .map_err(run)?;
-        let mut input = String::from(script);
+        // The cap is a `u32`, and its largest value lifts it.
+        let mut input = format!("(set-option :smt.mbqi.max_iterations {})\n", u32::MAX);
+        input.push_str(script);
         // `(get-value ())` is itself an error.
         if !constants.is_empty() {
             let names = constants.join(" ");
@@ -209,7 +215,7 @@ fn tokens(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use entail_verify::{
-        Conflict, Contradiction, Fact, Formal, Group, Quantifier, Vacuity, Verdict, applies,
+        Conflict, Contradiction, Fact, Formal, Group, Quantifier, Slots, Vacuity, Verdict, applies,
         conflict, contradiction, evaluate, vacuity,
     };
     use std::collections::BTreeSet;
@@ -339,7 +345,7 @@ mod tests {
             ..formal()
         };
         let formals = [on.clone(), never_x, off];
-        let found = conflict(&formals, &groups, &none, "E", &mut z3).unwrap();
+        let found = conflict(&formals, &groups, &none, &Slots::default(), "E", &mut z3).unwrap();
         let Conflict::Found {
             requirements,
             undecided,
@@ -352,9 +358,17 @@ mod tests {
         assert_eq!((requirements, undecided), (vec![0, 2], vec![]));
         assert!(witness.ticks[1].contains(&Fact::Event("E".to_string())));
         // Alone, either can be met, and so can an event nobody reacts to.
-        let alone = conflict(&formals[..1], &groups, &none, "E", &mut z3).unwrap();
+        let alone = conflict(
+            &formals[..1],
+            &groups,
+            &none,
+            &Slots::default(),
+            "E",
+            &mut z3,
+        )
+        .unwrap();
         assert_eq!(alone, Conflict::None);
-        let other = conflict(&formals, &groups, &none, "F", &mut z3).unwrap();
+        let other = conflict(&formals, &groups, &none, &Slots::default(), "F", &mut z3).unwrap();
         assert_eq!(other, Conflict::None);
     }
 
@@ -373,15 +387,17 @@ mod tests {
             reach: Default::default(),
         };
         let formals = [always("On"), formal(), always("Off")];
-        let found = contradiction(&formals, &groups, &none, &mut z3).unwrap();
+        let found = contradiction(&formals, &groups, &none, &Slots::default(), &mut z3).unwrap();
         assert_eq!(
             found,
             Contradiction::Found {
                 requirements: vec![0, 2],
                 undecided: vec![],
+                populated: vec![],
             }
         );
-        let found = contradiction(&formals[..2], &groups, &none, &mut z3).unwrap();
+        let found =
+            contradiction(&formals[..2], &groups, &none, &Slots::default(), &mut z3).unwrap();
         let Contradiction::None { trace } = found else {
             panic!("{found:?}");
         };
@@ -408,14 +424,22 @@ mod tests {
         let display = BTreeSet::from(["Display".to_string()]);
         let none = BTreeSet::new();
         let alone = [on_x.clone()];
-        let found = vacuity(&alone, 0, &groups, &none, &mut z3).unwrap();
+        let found = vacuity(&alone, 0, &groups, &none, &Slots::default(), &mut z3).unwrap();
         assert_eq!(found, Vacuity::Vacuous);
-        let found = vacuity(&alone, 0, &groups, &display, &mut z3).unwrap();
+        let found = vacuity(&alone, 0, &groups, &display, &Slots::default(), &mut z3).unwrap();
         let Vacuity::Applies { trace } = found else {
             panic!("{found:?}");
         };
         assert!(applies(&on_x, &trace));
-        let found = vacuity(&[on_x, off], 0, &groups, &display, &mut z3).unwrap();
+        let found = vacuity(
+            &[on_x, off],
+            0,
+            &groups,
+            &display,
+            &Slots::default(),
+            &mut z3,
+        )
+        .unwrap();
         assert_eq!(found, Vacuity::Vacuous);
     }
 
@@ -459,17 +483,19 @@ mod tests {
                 Err(Error::Output { output, .. }) => output,
                 other => panic!("{other:?}"),
             };
+        // First it lifts the cap on quantifier rounds.
+        let option = "(set-option :smt.mbqi.max_iterations 4294967295)\n";
         assert_eq!(
             sent(&mut echo, &["|a|", "|b c|"]),
-            "(check-sat)\n(get-value (|a| |b c|))\n"
+            format!("{option}(check-sat)\n(get-value (|a| |b c|))\n")
         );
-        assert_eq!(sent(&mut echo, &[]), "(check-sat)\n");
+        assert_eq!(sent(&mut echo, &[]), format!("{option}(check-sat)\n"));
         // A large script and reply cannot deadlock the pipes.
         let big = "x".repeat(1 << 20);
         let Err(Error::Output { output, .. }) = echo.check(&big, &[]) else {
             panic!();
         };
-        assert_eq!(output.len(), big.len());
+        assert_eq!(output.len(), option.len() + big.len());
     }
 
     #[test]
@@ -505,7 +531,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "z3 gave no answer (exit status: 1): \
-             (error \"line 1 column 13: unknown constant bad\"); entail wrote the script, \
+             (error \"line 2 column 12: unknown constant bad\"); entail wrote the script, \
              so this is a bug in entail or a z3 other than 5.5.0"
         );
         // A program that prints nothing, as a crashed z3 does.

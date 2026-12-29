@@ -79,6 +79,10 @@ enum Command {
         /// which its question counts as undecided; 0 means no limit.
         #[arg(long, default_value_t = 60)]
         timeout: u32,
+        /// The most instances of each kind, an object a list holds, that
+        /// a check covers: every tree up to that many is checked.
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+        slots: u16,
     },
     /// Run a language server on standard input and output, for editors.
     ///
@@ -112,6 +116,8 @@ enum Format {
 /// The JSON output of `entail verify --format json`.
 #[derive(Serialize)]
 struct JsonVerified {
+    /// The most instances of each kind that each check covers, by kind.
+    slots: BTreeMap<String, usize>,
     /// Each product checked, in order.
     products: Vec<JsonProduct>,
     /// Each file with a finding, sorted by path.
@@ -270,7 +276,11 @@ fn main() -> ExitCode {
             let color = stderr.is_terminal();
             check(&cwd, &files, format, &mut stdout, &mut stderr.lock(), color)
         }
-        Command::Verify { format, timeout } => {
+        Command::Verify {
+            format,
+            timeout,
+            slots,
+        } => {
             let cwd = match std::env::current_dir() {
                 Ok(cwd) => cwd,
                 Err(error) => {
@@ -289,7 +299,7 @@ fn main() -> ExitCode {
                 err: &mut err,
                 color,
             };
-            verify(&cwd, format, &mut io, &mut z3)
+            verify(&cwd, format, usize::from(slots), &mut io, &mut z3)
         }
         Command::Lsp => {
             let (connection, threads) = lsp_server::Connection::stdio();
@@ -326,6 +336,7 @@ struct Io<'a, O, E> {
 fn verify<S: Solver>(
     cwd: &Path,
     format: Format,
+    slots: usize,
     io: &mut Io<impl Write, impl Write>,
     solver: &mut S,
 ) -> ExitCode
@@ -371,7 +382,7 @@ where
             return ExitCode::FAILURE;
         }
     };
-    let verified = match verify::verify(&found.files, &project, solver) {
+    let verified = match verify::verify(&found.files, &project, slots, solver) {
         Ok(verified) => verified,
         Err(problem) => {
             let _ = writeln!(io.err, "error: {problem}");
@@ -409,13 +420,25 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
             .write(&mut sources, &mut *err)
             .ok();
     }
+    // What a proof covers: every tree up to the bound.
+    let kinds: Vec<String> = verified
+        .slots
+        .iter()
+        .map(|(kind, n)| format!("{n} `{kind}`"))
+        .collect();
+    let bound = if kinds.is_empty() {
+        String::new()
+    } else {
+        let kinds = kinds.join(" and ");
+        format!(" with up to {kinds} instances")
+    };
     for product in &verified.products {
         let name = match &product.name {
             Some(name) => format!("product `{name}`"),
             None => "the product with every component".to_string(),
         };
         let found = match product.outcome {
-            verify::Outcome::Clear => "no conflict, for runs of any length",
+            verify::Outcome::Clear => &format!("no conflict, for runs of any length{bound}"),
             verify::Outcome::Conflict => "a conflict",
             verify::Outcome::Unknown => "no conflict found, but none proven",
             verify::Outcome::Empty => {
@@ -863,6 +886,7 @@ fn json_verified(files: &[File], verified: &Verified) -> JsonVerified {
         },
     });
     JsonVerified {
+        slots: verified.slots.iter().cloned().collect(),
         products: products.collect(),
         files: by_path
             .into_iter()
@@ -981,7 +1005,7 @@ pub(crate) mod tests {
             err: &mut err,
             color: false,
         };
-        let code = verify(cwd, format, &mut io, solver);
+        let code = verify(cwd, format, 3, &mut io, solver);
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (code, text(out), text(err))
     }
@@ -1088,7 +1112,8 @@ pub(crate) mod tests {
             conflict["notes"],
             serde_json::json!(["from the state where T is Off", "in every product"])
         );
-        assert_eq!(json.as_object().unwrap().len(), 2);
+        assert_eq!(json.as_object().unwrap().len(), 3);
+        assert_eq!(json["slots"], serde_json::json!({}));
         // A warning alone does not fail, and a product with nothing to
         // check asks nothing of the solver.
         let toml = "[products]\nbasic = []\n";

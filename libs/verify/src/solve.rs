@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use crate::eval::{Trace, Verdict, applies, evaluate, moved};
 use crate::formal::Formal;
 use crate::groups::Group;
+use crate::slots::Slots;
 use crate::smt::Encoding;
 
 /// What a solver found for a script.
@@ -69,7 +70,8 @@ pub enum Vacuity {
 /// Asks `solver` whether the requirement at `index` in `formals` can apply
 /// in a step that meets every one of `formals`, keeps their frame, starts
 /// with at most one event, and holds exactly one value of each of `groups`
-/// at each tick, in a product with `components`. The solver chooses
+/// at each tick, in a product with `components` whose kinds' instances
+/// sit in `slots`. The solver chooses
 /// everything, the environment's facts and the system's alike, because the
 /// question is whether the requirement can ever be tested. It checks any
 /// step it gets with [`evaluate`], [`moved`], and [`applies`].
@@ -78,14 +80,16 @@ pub fn vacuity<S: Solver>(
     index: usize,
     groups: &[Group],
     components: &BTreeSet<String>,
+    slots: &Slots,
     solver: &mut S,
 ) -> Result<Vacuity, S::Error> {
-    let mut encoding = Encoding::step();
+    let mut encoding = Encoding::step(slots);
     encoding.fix_components(components);
     let mut asserts = Vec::from([
         encoding.applies(&formals[index]),
         encoding.exclusive(groups),
         encoding.single_event(formals),
+        encoding.tree(&crate::formal::events(formals)),
         encoding.frame(formals, groups),
     ]);
     asserts.extend(formals.iter().map(|f| encoding.holds(f)));
@@ -186,8 +190,9 @@ pub(crate) mod tests {
         }
 
         /// Its value with each name in `env` bound, trying every value of
-        /// the variables a `forall` binds.
-        fn value(&self, env: &BTreeMap<String, bool>) -> bool {
+        /// the variables a `forall` binds. Names it binds are added to
+        /// `env` while their body is read, and taken out after.
+        fn value(&self, env: &mut BTreeMap<String, bool>) -> bool {
             let items = match self {
                 Sexp::Word(word) => {
                     return match word.as_str() {
@@ -204,24 +209,38 @@ pub(crate) mod tests {
                 "and" => args.iter().all(|a| a.value(env)),
                 "or" => args.iter().any(|a| a.value(env)),
                 "let" => {
-                    let mut inner = env.clone();
-                    for bind in args[0].list() {
-                        let bind = bind.list();
-                        inner.insert(bind[0].word().to_string(), bind[1].value(env));
+                    // Every binding reads the names outside the `let`.
+                    let binds: Vec<(String, bool)> = args[0]
+                        .list()
+                        .iter()
+                        .map(|bind| {
+                            let bind = bind.list();
+                            (bind[0].word().to_string(), bind[1].value(env))
+                        })
+                        .collect();
+                    for (name, value) in &binds {
+                        assert!(env.insert(name.clone(), *value).is_none(), "{name}");
                     }
-                    args[1].value(&inner)
+                    let value = args[1].value(env);
+                    for (name, _) in &binds {
+                        env.remove(name);
+                    }
+                    value
                 }
                 "forall" => {
                     let vars: Vec<&str> =
                         args[0].list().iter().map(|v| v.list()[0].word()).collect();
                     assert!(vars.len() < 16, "{} bound", vars.len());
-                    (0u32..1 << vars.len()).all(|mask| {
-                        let mut inner = env.clone();
+                    let all = (0u32..1 << vars.len()).all(|mask| {
                         for (i, var) in vars.iter().enumerate() {
-                            inner.insert(var.to_string(), mask >> i & 1 == 1);
+                            env.insert(var.to_string(), mask >> i & 1 == 1);
                         }
-                        args[1].value(&inner)
-                    })
+                        args[1].value(env)
+                    });
+                    for var in &vars {
+                        env.remove(*var);
+                    }
+                    all
                 }
                 other => panic!("{other}"),
             }
@@ -242,6 +261,13 @@ pub(crate) mod tests {
         fn check(&mut self, script: &str, constants: &[String]) -> Result<Answer, ()> {
             let lines: Vec<Vec<String>> = script.lines().map(tokens).collect();
             assert!(lines.last().unwrap()[1].starts_with("check-sat"));
+            // Each `forall` assertion, read once, by its line.
+            let trees: BTreeMap<usize, Sexp> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line[1] == "assert" && line[2] == "(")
+                .map(|(n, line)| (n, Sexp::read(line, &mut 2)))
+                .collect();
             let k = constants.len();
             assert!(k < 20, "{k} constants");
             let masks = 0u32..1 << k;
@@ -251,8 +277,8 @@ pub(crate) mod tests {
                 masks.collect()
             };
             'masks: for mask in order {
-                let mut env: BTreeMap<&str, bool> = BTreeMap::new();
-                for line in &lines {
+                let mut env: BTreeMap<String, bool> = BTreeMap::new();
+                for (n, line) in lines.iter().enumerate() {
                     let value = |word: &String| match word.as_str() {
                         "true" => true,
                         "false" => false,
@@ -263,7 +289,7 @@ pub(crate) mod tests {
                         "declare-const" => {
                             let position = constants.iter().position(|c| *c == line[2]);
                             let i = position.expect("a constant the solver was not told of");
-                            env.insert(&line[2], mask >> i & 1 == 1);
+                            env.insert(line[2].clone(), mask >> i & 1 == 1);
                         }
                         "define-fun" => {
                             // `( define-fun name ( ) Bool body )`
@@ -281,14 +307,10 @@ pub(crate) mod tests {
                                 }
                                 other => panic!("{other:?}"),
                             };
-                            env.insert(&line[2], result);
+                            env.insert(line[2].clone(), result);
                         }
                         "assert" if line[2] == "(" => {
-                            let free: BTreeMap<String, bool> =
-                                env.iter().map(|(k, &v)| (k.to_string(), v)).collect();
-                            let mut at = 2;
-                            let tree = Sexp::read(line, &mut at);
-                            if !tree.value(&free) {
+                            if !trees[&n].value(&mut env) {
                                 continue 'masks;
                             }
                         }
@@ -332,7 +354,15 @@ pub(crate) mod tests {
                     let mut brute = Brute {
                         downward: i % 2 == 0,
                     };
-                    let found = vacuity(&formals, 0, &groups, &components, &mut brute).unwrap();
+                    let found = vacuity(
+                        &formals,
+                        0,
+                        &groups,
+                        &components,
+                        &Slots::default(),
+                        &mut brute,
+                    )
+                    .unwrap();
                     let expected = can_apply(&formals, 0, &components);
                     match found {
                         Vacuity::Applies { trace } => {
@@ -382,6 +412,7 @@ pub(crate) mod tests {
             0,
             &groups,
             &none,
+            &Slots::default(),
             &mut brute,
         )
         .unwrap();
@@ -391,7 +422,7 @@ pub(crate) mod tests {
         assert!(trace.ticks[0].contains(&state("Off")) && trace.ticks[1].contains(&state("On")));
         assert!(trace.ticks[1].contains(&event("E")));
         let both = [change, never_on];
-        let found = vacuity(&both, 0, &groups, &none, &mut brute).unwrap();
+        let found = vacuity(&both, 0, &groups, &none, &Slots::default(), &mut brute).unwrap();
         assert_eq!(found, Vacuity::Vacuous);
     }
 
@@ -434,12 +465,12 @@ pub(crate) mod tests {
         let none = BTreeSet::new();
         let mut unknown = Fixed(Ok(Answer::Unknown));
         assert_eq!(
-            vacuity(&formals, 0, &groups, &none, &mut unknown),
+            vacuity(&formals, 0, &groups, &none, &Slots::default(), &mut unknown),
             Ok(Vacuity::Unknown)
         );
         let mut broken = Fixed(Err("no z3"));
         assert_eq!(
-            vacuity(&formals, 0, &groups, &none, &mut broken),
+            vacuity(&formals, 0, &groups, &none, &Slots::default(), &mut broken),
             Err("no z3")
         );
         // A model with no states, or where it does not apply, or where it
@@ -457,7 +488,15 @@ pub(crate) mod tests {
                 "|T=Hot@1|",
             ],
         ] {
-            let found = vacuity(&formals, 0, &groups, &none, &mut Named(named)).unwrap();
+            let found = vacuity(
+                &formals,
+                0,
+                &groups,
+                &none,
+                &Slots::default(),
+                &mut Named(named),
+            )
+            .unwrap();
             assert!(matches!(found, Vacuity::Mismatch { .. }), "{named:?}");
         }
         let right = &[
@@ -468,7 +507,15 @@ pub(crate) mod tests {
             "|T=Hot@0|",
             "|T=Hot@1|",
         ];
-        let found = vacuity(&formals, 0, &groups, &none, &mut Named(right)).unwrap();
+        let found = vacuity(
+            &formals,
+            0,
+            &groups,
+            &none,
+            &Slots::default(),
+            &mut Named(right),
+        )
+        .unwrap();
         assert!(matches!(found, Vacuity::Applies { .. }), "{found:?}");
     }
 }
