@@ -462,12 +462,28 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   listed and on a listed line that no longer survives, so delete the line
   when your test kills it. It also fails unless cargo-mutants is exactly the
   pinned version and every tracked package is a workspace member, because
-  either change alters which mutants exist. The full run takes about 8
-  minutes, so the pre-push hook runs `cargo xtask mutants --in-diff
+  either change alters which mutants exist. The full run, about 1,660
+  mutants, takes about 2¼ hours on a 4-CPU orb, so the pre-push hook runs `cargo xtask mutants --in-diff
   origin/main`: only mutants in code changed since the merge base, which
   still fails on a new survivor but cannot see a stale baseline line or an
   untouched mutant that a removed test lets survive. The nightly check runs
-  the full set and catches those.
+  the full set and catches those. cargo-mutants builds with the `mutants`
+  profile in the root `Cargo.toml`, which builds `entail-verify` at
+  opt-level 1, because each of its mutants reruns that crate's
+  brute-force encoding tests.
+- **Wait for a long run inside the turn.** An orb pauses soon after its
+  thread goes idle, and a running service does not keep it awake, so a
+  full mutation run, or anything else that takes longer than a few
+  minutes, only makes progress while an agent's turn is open. Start it as
+  an orb service so it survives a CLI restart, and end the service's
+  command with `; exec sleep infinity`, because a service whose command
+  exits is started again, and the rerun overwrites `mutants.out` and the
+  log. Then keep the turn open
+  and wait on it with a blocking shell loop and `shell_command_status`
+  until it ends. Do not end the turn and schedule checks: each check
+  wakes a paused orb, finds the run barely moved, and lets it pause
+  again. Measure a run by the time cargo-mutants prints, never by the
+  wall clock across a pause.
 - **Each commit that loosens the gate says why.** `cargo xtask guard` compares
   every commit since the merge base on `origin/main` with its parent. A commit
   loosens the gate when `mutants-baseline.txt` gains a line, when it adds an
@@ -522,7 +538,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --check                       # cargo fmt to fix
 cargo clippy --all-targets -- -Dwarnings
-cargo xtask mutants                     # full mutation run + baseline check (~8 min)
+cargo xtask mutants                     # full mutation run + baseline check (~2¼ h)
 cargo xtask mutants --in-diff origin/main  # only changed code; what pre-push runs
 cargo xtask guard                       # commits since origin/main; --all for all history
 cargo xtask arch                        # hexagonal layers: crate graph + compiled core source
