@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use entail_dsl::{Definition, Object, PropertyKind};
 
-use crate::formal::{Fact, Formal};
+use crate::formal::{Fact, Formal, Relation, Scope, membership};
 use crate::kinds::Kinds;
 
 /// One state group of one subject. At every tick of a step, exactly one
@@ -29,7 +29,9 @@ pub struct Group {
 /// `formals` names for that subject. Subjects come sorted by name, and
 /// each group's values are in source order, each once. A group typed by
 /// an enum holds its leaves, as `kinds` gives them, since only leaves
-/// happen.
+/// happen. After them come its memberships: one group, `{list} of
+/// {owner}`, for each reference list that can hold the subject, with the
+/// values [`membership`] gives.
 ///
 /// A group with no named value constrains only facts no requirement reads,
 /// so it is left out.
@@ -53,11 +55,61 @@ pub fn groups<'a>(
             named.entry(subject).or_default().insert(value);
         }
     }
+    // A scope over a reference list reads each member's membership too,
+    // even when no fact names it.
+    let reaches = formals.iter().flat_map(|f| {
+        let reach = &f.reach;
+        let scope = reach.scope.iter().flatten();
+        scope.chain(&reach.response).chain(&reach.argument)
+    });
+    for reach in reaches {
+        if let Some(Scope {
+            relation: Relation::Member(value),
+            ..
+        }) = &reach.scope
+        {
+            for kind in &reach.kinds {
+                named.entry(kind).or_default().insert(value);
+            }
+        }
+    }
+    // Each object a reference list holds, with the list and its owner.
+    let mut referred: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
+    for (&owner, object) in &objects {
+        let mut properties = BTreeSet::new();
+        for property in &object.properties {
+            if !properties.insert(property.name.text.as_str()) {
+                continue;
+            }
+            if let PropertyKind::List {
+                element,
+                owning: false,
+            } = &property.kind
+            {
+                for member in kinds.objects(&element.text) {
+                    let lists = referred.entry(member).or_default();
+                    lists.push((&property.name.text, owner));
+                }
+            }
+        }
+    }
     let mut found = Vec::new();
     for (subject, values) in named {
         let Some(object) = objects.get(subject) else {
             continue;
         };
+        let memberships = referred.get(subject).into_iter().flatten();
+        let memberships = memberships.filter_map(|&(list, owner)| {
+            let held = [true, false].map(|held| membership(list, owner, held));
+            let named = held.iter().any(|v| values.contains(v.as_str()));
+            named.then(|| Group {
+                subject: String::from(subject),
+                name: alloc::format!("{list} of {owner}"),
+                values: Vec::from(held),
+                constant: false,
+            })
+        });
+        let memberships: Vec<Group> = memberships.collect();
         let mut properties = BTreeSet::new();
         for property in &object.properties {
             if !properties.insert(property.name.text.as_str()) {
@@ -84,6 +136,7 @@ pub fn groups<'a>(
                 constant: property.constant,
             });
         }
+        found.extend(memberships);
     }
     found
 }
@@ -345,6 +398,56 @@ mod tests {
         let formals = [formal(&[], state("Pump", "On"))];
         assert_eq!(shown(ONTOLOGY, &formals), Vec::<String>::new());
         assert_eq!(shown(ONTOLOGY, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_member_has_one_group_for_each_reference_list_that_can_hold_it() {
+        let src = "object Site { has users: User[]\nhas guests: Guest[] }\n\
+                   union Person = User | Guest\n\
+                   object Door { allowed: Person[]\ndenied: User[]\nhas keys: User[] }\n\
+                   object User { mode = On | Off }\nobject Guest {}";
+        let member = |subject: &str, value: &str| state(subject, value);
+        // A membership named for a subject gives it that list's group,
+        // after its own groups; a union's list holds each of its objects.
+        let formals = [formal(
+            &[member("User", "in denied of Door")],
+            member("Guest", "not in allowed of Door"),
+        )];
+        assert_eq!(
+            shown(src, &formals),
+            [
+                "Guest.allowed of Door=in allowed of Door|not in allowed of Door",
+                "User.denied of Door=in denied of Door|not in denied of Door",
+            ]
+        );
+        // A scope over a list reads membership that no fact names.
+        let mut scoped = formal(&[state("User", "On")], state("User", "Off"));
+        scoped.reach.scope = Vec::from([Some(crate::formal::Reach {
+            kinds: Vec::from(["User".to_string()]),
+            quantifier: Some(Quantifier::Some),
+            scope: Some(Scope {
+                relation: Relation::Member("in denied of Door".to_string()),
+                of: crate::formal::Of::Object("Door".to_string()),
+            }),
+        })]);
+        assert_eq!(
+            shown(src, &[scoped]),
+            [
+                "User.mode=On|Off",
+                "User.denied of Door=in denied of Door|not in denied of Door",
+            ]
+        );
+        let formals = [formal(
+            &[state("User", "On")],
+            member("User", "in allowed of Door"),
+        )];
+        assert_eq!(
+            shown(src, &formals),
+            [
+                "User.mode=On|Off",
+                "User.allowed of Door=in allowed of Door|not in allowed of Door",
+            ]
+        );
     }
 
     #[test]

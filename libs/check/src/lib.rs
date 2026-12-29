@@ -721,7 +721,7 @@ fn kind(requirement: &Requirement, found: &mut Vec<Diagnostic>) {
         return;
     }
     match &requirement.response {
-        Response::State(_) => flag(
+        Response::State(_) | Response::Member { .. } => flag(
             &requirement.id.span,
             format!("`{id}` has no trigger, so it holds in every state and is an invariant"),
             format!("write `invariant {id}`"),

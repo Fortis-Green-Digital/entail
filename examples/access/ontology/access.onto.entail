@@ -1,0 +1,18 @@
+#[description = "A building's users and its door"]
+object Site {
+  has users: User[]
+  has door: Door
+}
+
+#[description = "Opens for users it allows and does not deny"]
+object Door {
+  allowed: User[]
+  denied: User[]
+  open()
+}
+
+object User {
+  on grant()
+  on ban()
+  on badge()
+}

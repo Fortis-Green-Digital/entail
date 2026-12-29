@@ -400,7 +400,7 @@ impl Encoding {
         argument: Option<&Reach>,
         binding: &Binding,
     ) -> Vec<(usize, Fact)> {
-        let reached = argument.map_or(Vec::new(), |reach| self.reached(reach, binding));
+        let reached = argument.map_or(Vec::new(), |reach| self.reached(reach, binding, PRE));
         let mut found = Vec::new();
         for fact in facts {
             let Fact::Action {
@@ -463,8 +463,9 @@ impl Encoding {
         found
     }
 
-    /// The instances `reach` names from `binding`, each with when it does.
-    fn reached(&mut self, reach: &Reach, binding: &Binding) -> Vec<(usize, Binding)> {
+    /// The instances `reach` names from `binding`, each with when it does,
+    /// reading who is in a reference list at tick `t`.
+    fn reached(&mut self, reach: &Reach, binding: &Binding, t: usize) -> Vec<(usize, Binding)> {
         let start = reach.scope.as_ref().map(|scope| match &scope.of {
             Of::Bound => binding.as_ref().map(|(kind, i)| instance(kind, *i)),
             Of::Object(name) => Some(name.clone()),
@@ -475,7 +476,9 @@ impl Encoding {
                 let placed = self.placed(kind, i);
                 let within = match (&reach.scope, &start) {
                     (None, _) => TRUE,
-                    (Some(scope), Some(Some(from))) => self.within(&scope.relation, kind, i, from),
+                    (Some(scope), Some(Some(from))) => {
+                        self.within(&scope.relation, kind, i, from, t)
+                    }
                     (Some(_), _) => FALSE,
                 };
                 let when = self.and(Vec::from([placed, within]));
@@ -486,8 +489,16 @@ impl Encoding {
     }
 
     /// That slot `index` of `kind` sits as `relation` says from `from`, an
-    /// instance or a single object.
-    fn within(&mut self, relation: &Relation, kind: &str, index: usize, from: &str) -> usize {
+    /// instance or a single object, reading who is in a reference list at
+    /// tick `t`.
+    fn within(
+        &mut self,
+        relation: &Relation,
+        kind: &str,
+        index: usize,
+        from: &str,
+        t: usize,
+    ) -> usize {
         let name = instance(kind, index);
         let from_slot = self.slots.slot(from).map(|(k, j)| (String::from(k), j));
         match relation {
@@ -523,6 +534,13 @@ impl Encoding {
                     return FALSE;
                 };
                 self.below(&name).get(&slot).copied().unwrap_or(FALSE)
+            }
+            Relation::Member(value) => {
+                let fact = Fact::State {
+                    subject: name,
+                    value: value.clone(),
+                };
+                self.at(&fact, t)
             }
         }
     }
@@ -569,7 +587,7 @@ impl Encoding {
             return self.any(&read, t);
         };
         let mut parts = Vec::new();
-        for (when, instance) in self.reached(reach, binding) {
+        for (when, instance) in self.reached(reach, binding, t) {
             let read = self.read(leaves, &instance);
             parts.push((when, self.any(&read, t)));
         }
@@ -614,9 +632,14 @@ impl Encoding {
 
     /// The instances `formal`'s response is about from `binding`, each
     /// with when it is and its response's leaves about it: one, always,
-    /// for the bound instance or a single object.
-    /// Each leaf comes with when it counts.
-    fn targets(&mut self, formal: &Formal, binding: &Binding) -> Vec<(usize, Vec<(usize, Fact)>)> {
+    /// for the bound instance or a single object, when the response is
+    /// checked at tick `t`. Each leaf comes with when it counts.
+    fn targets(
+        &mut self,
+        formal: &Formal,
+        binding: &Binding,
+        t: usize,
+    ) -> Vec<(usize, Vec<(usize, Fact)>)> {
         let leaves = &formal.response;
         let argument = formal.reach.argument.as_ref();
         match &formal.reach.response {
@@ -625,7 +648,7 @@ impl Encoding {
                 Vec::from([(TRUE, self.argued(read, argument, binding))])
             }
             Some(reach) => {
-                let reached = self.reached(reach, binding);
+                let reached = self.reached(reach, binding, formal.listed_at(t));
                 let targets = reached.into_iter();
                 targets
                     .map(|(when, x)| {
@@ -670,7 +693,7 @@ impl Encoding {
     /// response's quantifier needs.
     fn met(&mut self, formal: &Formal, binding: &Binding, t: usize) -> usize {
         let mut parts = Vec::new();
-        for (when, leaves) in self.targets(formal, binding) {
+        for (when, leaves) in self.targets(formal, binding, t) {
             parts.push((when, self.met_by(formal, &leaves, t)));
         }
         let quantifier = formal.reach.response.as_ref().and_then(|r| r.quantifier);
@@ -877,7 +900,7 @@ impl Encoding {
                     let present = self.present(formal);
                     for (bound, b) in self.bindings(formal) {
                         let triggered = self.triggered(formal, &b);
-                        for (target, facts) in self.targets(formal, &b) {
+                        for (target, facts) in self.targets(formal, &b, POST) {
                             if facts.iter().any(|(_, fact)| names(fact)) {
                                 let all = Vec::from([present, bound, triggered, target]);
                                 released.push(self.and(all));
@@ -1804,6 +1827,226 @@ pub(crate) mod tests {
         }
         assert!(both * 4 > new.len() * 3, "{both} of {}", new.len());
         frames_agree(&car_groups(), universe, pool, &car_slots());
+    }
+
+    /// Two user slots of a site, each absent or in its `users`.
+    pub(crate) fn member_slots() -> Slots {
+        let src = "object Site { has users: User[]\n has door: Door }\n\
+                   object Door { allowed: User[]\n denied: User[]\n open()\n on reset() }\n\
+                   object User { on grant() }";
+        let (spec, _) = entail_dsl::parse(src);
+        let kinds = crate::kinds(&spec.definitions, &spec.refinements);
+        let optional = crate::optional(&spec.definitions);
+        crate::slots(&kinds, &optional, &BTreeSet::new(), 2).unwrap()
+    }
+
+    /// The users' memberships of `lists`, reference lists of the door.
+    pub(crate) fn member_groups(lists: &[&str]) -> Vec<Group> {
+        let group = |list: &&str| Group {
+            subject: s("User"),
+            name: alloc::format!("{list} of Door"),
+            values: Vec::from([in_list(list, true), in_list(list, false)]),
+            constant: false,
+        };
+        lists.iter().map(group).collect()
+    }
+
+    /// The membership value of `list` of the door, in it or not.
+    fn in_list(list: &str, held: bool) -> String {
+        crate::formal::membership(list, "Door", held)
+    }
+
+    /// `user`, an instance or the kind, is in `list` of the door or not.
+    pub(crate) fn member(user: &str, list: &str, held: bool) -> Fact {
+        Fact::State {
+            subject: s(user),
+            value: in_list(list, held),
+        }
+    }
+
+    /// The door opens.
+    pub(crate) fn open() -> Fact {
+        Fact::Action {
+            system: s("Door"),
+            action: s("open"),
+            object: None,
+        }
+    }
+
+    /// Every step of a site with up to two users: where each sits, whether
+    /// each is in each of `lists` of the door at both ticks, whether the
+    /// door opens, and the event, `User.grant` with the user that receives
+    /// it or `Door.reset`: 13 bits with `allowed` and `denied`, judged or
+    /// not. Each membership holds one of its values, so steps the
+    /// evaluator does not judge come from events and receivers.
+    pub(crate) fn member_universe(lists: &[&str]) -> Vec<Trace> {
+        let users = || {
+            Some(Parent {
+                owner: s("Site"),
+                list: s("users"),
+            })
+        };
+        let names = ["User 1", "User 2"];
+        let mut universe = Vec::new();
+        for tree in [
+            [None, None],
+            [users(), None],
+            [None, users()],
+            [users(), users()],
+        ] {
+            let held = 4 * lists.len();
+            for mask in 0u32..1 << (held + 5) {
+                let bit = |i: usize| mask >> i & 1 == 1;
+                let mut trace = Trace {
+                    components: BTreeSet::new(),
+                    slots: BTreeMap::from([(s("User"), tree.to_vec())]),
+                    ticks: vec![BTreeSet::new(); 2],
+                };
+                for (i, name) in names.iter().enumerate() {
+                    for (l, list) in lists.iter().enumerate() {
+                        for t in [PRE, POST] {
+                            let held = bit(2 * (lists.len() * i + l) + t);
+                            trace.ticks[t].insert(member(name, list, held));
+                        }
+                    }
+                    if bit(held + i) {
+                        trace.ticks[POST].insert(Fact::Receives(s(name)));
+                    }
+                }
+                let facts = [open(), event("User.grant"), event("Door.reset")];
+                for (i, fact) in facts.into_iter().enumerate() {
+                    if bit(held + 2 + i) {
+                        trace.ticks[POST].insert(fact);
+                    }
+                }
+                universe.push(trace);
+            }
+        }
+        universe
+    }
+
+    /// Requirements over [`member_universe`]: each that `formalize` could
+    /// give, triggered by an event the bound user receives or by the
+    /// door's, or an invariant; with a `while` membership of the bound
+    /// user or a scope over `allowed`; and adding or removing the bound
+    /// user or each user, or opening. One more response is over each
+    /// allowed user, as a response about users reads it, so the pool
+    /// reads a list's scope in a response too.
+    pub(crate) fn member_pool() -> Vec<Formal> {
+        let users = |quantifier, listed: bool| {
+            Some(Reach {
+                kinds: Vec::from([s("User")]),
+                quantifier: Some(quantifier),
+                scope: listed.then(|| crate::formal::Scope {
+                    relation: Relation::Member(in_list("allowed", true)),
+                    of: Of::Object(s("Door")),
+                }),
+            })
+        };
+        let triggers = [
+            (None, false),
+            (Some(Trigger::Event(s("User.grant"))), true),
+            (Some(Trigger::Event(s("Door.reset"))), false),
+        ];
+        // Each scope, whether it names the bound user, and its reach.
+        let scopes = [
+            (Vec::new(), false, Vec::new()),
+            (
+                Vec::from([Vec::from([member("User", "allowed", true)])]),
+                true,
+                Vec::from([None]),
+            ),
+            (
+                Vec::from([Vec::from([member("User", "denied", false)])]),
+                true,
+                Vec::from([None]),
+            ),
+            (
+                Vec::from([Vec::from([member("User", "denied", true)])]),
+                false,
+                Vec::from([users(Quantifier::Some, true)]),
+            ),
+            (
+                Vec::from([Vec::from([member("User", "denied", false)])]),
+                false,
+                Vec::from([users(Quantifier::Each, true)]),
+            ),
+        ];
+        // Each response, whether it names the bound user, and its reach.
+        let responses = [
+            (member("User", "allowed", true), true, None),
+            (member("User", "allowed", false), true, None),
+            (
+                member("User", "allowed", false),
+                false,
+                users(Quantifier::Each, false),
+            ),
+            (
+                member("User", "denied", false),
+                false,
+                users(Quantifier::Each, true),
+            ),
+            (open(), false, None),
+        ];
+        let mut pool = Vec::new();
+        for (trigger, by_trigger) in &triggers {
+            for (scope, scope_binds, scope_reach) in &scopes {
+                for (response, response_binds, response_reach) in &responses {
+                    for negated in [false, true] {
+                        let action = matches!(response, Fact::Action { .. });
+                        // Only an action takes `shall not`, and needs it
+                        // with no trigger.
+                        if negated != action && (trigger.is_none() || negated) {
+                            continue;
+                        }
+                        let binds = *by_trigger || *scope_binds || *response_binds;
+                        pool.push(Formal {
+                            components: Vec::new(),
+                            scope: scope.clone(),
+                            trigger: trigger.clone(),
+                            negated,
+                            response: Vec::from([response.clone()]),
+                            quantifier: Quantifier::Some,
+                            reach: crate::formal::Reaches {
+                                bound: if binds {
+                                    Vec::from([s("User")])
+                                } else {
+                                    Vec::new()
+                                },
+                                scope: scope_reach.clone(),
+                                response: response_reach.clone(),
+                                argument: None,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        pool
+    }
+
+    #[test]
+    fn the_encoding_agrees_with_the_evaluator_on_memberships() {
+        let pool = member_pool();
+        assert!(pool.len() > 60, "{}", pool.len());
+        let universe = member_universe(&["allowed", "denied"]);
+        let groups = member_groups(&["allowed", "denied"]);
+        agrees(&groups, &universe, &pool, &member_slots());
+        // Each requirement applies on some steps, and for most, some of
+        // those meet it and some break it, so the comparison is not trivial.
+        let judged: Vec<&Trace> = universe.iter().filter(|t| judged(&groups, t)).collect();
+        let mut both = 0;
+        for formal in &pool {
+            let verdicts: BTreeSet<bool> = judged
+                .iter()
+                .filter(|t| applies(formal, t))
+                .map(|t| evaluate(formal, &groups, t) == Verdict::Holds)
+                .collect();
+            assert!(!verdicts.is_empty(), "{formal:?}");
+            both += usize::from(verdicts.len() == 2);
+        }
+        assert!(both * 4 > pool.len() * 3, "{both} of {}", pool.len());
+        frames_agree(&groups, universe, pool, &member_slots());
     }
 
     /// `T`'s groups where a value has kinds: `Mode`, whose value `On` has

@@ -183,6 +183,15 @@ pub enum Response {
     Action { action: Text, object: Option<Value> },
     /// `be Value`: a state of the system that holds over time.
     State(Value),
+    /// `add Member to list` or `remove Member from list`: the member is in
+    /// the system's reference list after the step, or is not.
+    Member {
+        add: bool,
+        /// The `add` or `remove` keyword.
+        verb: Span,
+        member: Value,
+        list: Text,
+    },
 }
 
 /// A value a response names, such as `Reading` or `some Error`.
@@ -216,13 +225,25 @@ impl Quantifier {
 }
 
 /// `[the] Subject is Value`, in a `while` clause, or `some File is
-/// Dirty` with a reach before the subject.
+/// Dirty` with a reach before the subject; or, with `membership`, `the
+/// User is in allowed of the Door`, whose value is the list's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateCondition {
     pub subject: Text,
     /// How it reaches instances of `subject`.
     pub reach: Reach,
     pub value: Text,
+    /// For `is in` or `is not in`, the object whose list it is.
+    pub membership: Option<Membership>,
+}
+
+/// `is in list of Owner` or `is not in list of Owner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    /// Whether it says `is not in`.
+    pub negated: bool,
+    /// The object after `of`, whose reference list it is.
+    pub of: Text,
 }
 
 /// How a reference reaches instances of the kind it names: with no

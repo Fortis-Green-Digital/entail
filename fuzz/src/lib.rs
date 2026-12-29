@@ -178,6 +178,11 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
         terms.extend(&r.components);
         let states = r.configured.iter().chain(&r.states);
         terms.extend(states.clone().flat_map(|s| [&s.subject, &s.value]));
+        terms.extend(
+            states
+                .clone()
+                .filter_map(|s| s.membership.as_ref().map(|m| &m.of)),
+        );
         // Each reach's scope names its list, if any, and what it starts
         // from; the relation and quantifier words are checked below.
         let reaches = states.map(|s| &s.reach).chain([&r.reach]);
@@ -198,16 +203,27 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             let event = trigger.event();
             terms.extend(event.owner.iter().chain([&event.name]));
         }
+        let mut words = Vec::new();
         let value = match &r.response {
             Response::Action { action, object } => {
                 terms.push(action);
                 object.as_ref()
             }
             Response::State(value) => Some(value),
+            Response::Member {
+                add,
+                verb,
+                member,
+                list,
+            } => {
+                terms.push(list);
+                let word = if *add { "add" } else { "remove" };
+                words.push((verb, word.to_string(), true));
+                Some(member)
+            }
         };
         terms.extend(value.map(|v| &v.name));
         // A quantifier is its keyword, before the value it counts.
-        let mut words = Vec::new();
         if let Some(value) = value
             && let Some((quantifier, span)) = &value.quantifier
         {
@@ -313,6 +329,7 @@ mod tests {
                 subject: term("C"),
                 reach: Reach::default(),
                 value: term("Y"),
+                membership: None,
             }],
             states: vec![StateCondition {
                 subject: term("S"),
@@ -325,6 +342,7 @@ mod tests {
                     }),
                 },
                 value: term("X"),
+                membership: None,
             }],
             trigger: Some(Trigger::When(EventName {
                 owner: Some(term("O")),
@@ -617,7 +635,7 @@ mod tests {
         assert!(!matches(r), "reach quantifier word");
         let action = |r: &mut Requirement| match &mut r.response {
             Response::Action { action, object } => (action.clone(), object.clone()),
-            Response::State(_) => panic!(),
+            Response::State(_) | Response::Member { .. } => panic!(),
         };
         let mut r = requirement();
         let (mut name, object) = action(&mut r);

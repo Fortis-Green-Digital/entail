@@ -37,6 +37,8 @@ pub struct Kinds {
     /// Each owning list, in source order: its owner, its name, and the
     /// objects it holds.
     lists: Vec<(String, String, Vec<String>)>,
+    /// Each reference list, by its owner and name.
+    references: BTreeSet<(String, String)>,
 }
 
 impl Kinds {
@@ -104,6 +106,13 @@ impl Kinds {
     /// in source order.
     pub fn lists(&self) -> &[(String, String, Vec<String>)] {
         &self.lists
+    }
+
+    /// Whether `object`'s list `name` is a reference list, which picks
+    /// from instances that owning lists hold.
+    pub fn refers(&self, object: &str, name: &str) -> bool {
+        self.references
+            .contains(&(String::from(object), String::from(name)))
     }
 
     /// Whether `object`'s action `name` takes an object or a union, so
@@ -209,6 +218,10 @@ pub fn kinds<'a>(
                             property.name.text.clone(),
                             element.text.clone(),
                         )),
+                        PropertyKind::List { owning: false, .. } => {
+                            let key = (name.clone(), property.name.text.clone());
+                            found.references.insert(key);
+                        }
                         _ => {}
                     }
                 }

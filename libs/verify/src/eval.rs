@@ -156,7 +156,7 @@ fn argued(
     binding: &Binding,
     trace: &Trace,
 ) -> Vec<Fact> {
-    let reached = argument.map_or(Vec::new(), |reach| reached(reach, binding, trace));
+    let reached = argument.map_or(Vec::new(), |reach| reached(reach, binding, trace, PRE));
     let mut found = Vec::new();
     for fact in facts {
         let Fact::Action {
@@ -207,8 +207,9 @@ fn ancestors(placed: &BTreeMap<String, (&str, &Parent)>, instance: &str) -> Vec<
     found
 }
 
-/// The present instances `reach` names from `binding`, with their kinds.
-fn reached(reach: &Reach, binding: &Binding, trace: &Trace) -> Vec<(String, String)> {
+/// The present instances `reach` names from `binding`, with their kinds,
+/// reading who is in a reference list at tick `t`.
+fn reached(reach: &Reach, binding: &Binding, trace: &Trace, t: usize) -> Vec<(String, String)> {
     let placed = placed(trace);
     let start = reach.scope.as_ref().map(|scope| match &scope.of {
         Of::Bound => binding.as_ref().map(|(_, instance)| instance.clone()),
@@ -229,6 +230,13 @@ fn reached(reach: &Reach, binding: &Binding, trace: &Trace) -> Vec<(String, Stri
                 Relation::Descendant => ancestors(&placed, instance).contains(from),
                 Relation::Parent => parent(&placed, from).is_some_and(|p| p.owner == *instance),
                 Relation::Ancestor => ancestors(&placed, from).contains(instance),
+                Relation::Member(value) => {
+                    let fact = Fact::State {
+                        subject: instance.clone(),
+                        value: value.clone(),
+                    };
+                    self::at(trace, &fact, t)
+                }
             },
         };
         if within {
@@ -259,7 +267,7 @@ fn clause(formal: &Formal, i: usize, binding: &Binding, trace: &Trace, t: usize)
     let Some(Some(reach)) = formal.reach.scope.get(i) else {
         return true_of(read(leaves, trace, on));
     };
-    let instances = reached(reach, binding, trace);
+    let instances = reached(reach, binding, trace, t);
     let count = instances
         .iter()
         .filter(|(kind, instance)| true_of(read(leaves, trace, Some((kind, instance)))))
@@ -291,8 +299,8 @@ fn triggered(formal: &Formal, binding: &Binding, trace: &Trace) -> bool {
 
 /// The instances `formal`'s response is about from `binding`, each with
 /// its response's leaves about it: one entry for the bound instance or a
-/// single object.
-fn targets(formal: &Formal, binding: &Binding, trace: &Trace) -> Vec<Vec<Fact>> {
+/// single object. The response is checked at tick `t`.
+fn targets(formal: &Formal, binding: &Binding, trace: &Trace, t: usize) -> Vec<Vec<Fact>> {
     let leaves = &formal.response;
     let argument = formal.reach.argument.as_ref();
     match &formal.reach.response {
@@ -300,7 +308,7 @@ fn targets(formal: &Formal, binding: &Binding, trace: &Trace) -> Vec<Vec<Fact>> 
             let on = binding.as_ref().map(|(k, x)| (k.as_str(), x.as_str()));
             Vec::from([argued(read(leaves, trace, on), argument, binding, trace)])
         }
-        Some(reach) => reached(reach, binding, trace)
+        Some(reach) => reached(reach, binding, trace, formal.listed_at(t))
             .iter()
             .map(|(kind, instance)| {
                 let facts = read(leaves, trace, Some((kind, instance)));
@@ -328,7 +336,7 @@ fn met_by(formal: &Formal, leaves: &[Fact], trace: &Trace, t: usize) -> bool {
 /// `binding`, for as many of the instances it is about as the response's
 /// quantifier needs.
 fn met(formal: &Formal, binding: &Binding, trace: &Trace, t: usize) -> bool {
-    let targets = targets(formal, binding, trace);
+    let targets = targets(formal, binding, trace, t);
     let count = targets
         .iter()
         .filter(|leaves| met_by(formal, leaves, trace, t))
@@ -575,9 +583,10 @@ pub(crate) fn released(formals: &[Formal], group: &Group, holder: &str, trace: &
     formals.iter().any(|f| {
         f.trigger.is_some()
             && present(f, trace)
-            && bindings(f, trace)
-                .iter()
-                .any(|b| triggered(f, b, trace) && targets(f, b, trace).iter().flatten().any(names))
+            && bindings(f, trace).iter().any(|b| {
+                let targets = targets(f, b, trace, POST);
+                triggered(f, b, trace) && targets.iter().flatten().any(names)
+            })
     })
 }
 
@@ -1271,6 +1280,157 @@ mod tests {
         let file_3 = slotted(W4, ["W", "W", "W", "R"], &at_2);
         assert_eq!(moved(formals, &files, &file_1), None);
         assert_eq!(moved(formals, &files, &file_3), Some(&files[0]));
+    }
+
+    #[test]
+    fn a_requirement_frees_only_the_memberships_it_names() {
+        let member = |user: &str, value: &str| state(user, value);
+        let groups = Vec::from(["allowed", "denied"].map(|list| Group {
+            subject: s("User"),
+            name: format!("{list} of Door"),
+            values: Vec::from([
+                format!("in {list} of Door"),
+                format!("not in {list} of Door"),
+            ]),
+            constant: false,
+        }));
+        // On `User.ban`, the user that receives it is added to `denied`.
+        let ban = Formal {
+            components: Vec::new(),
+            scope: Vec::new(),
+            trigger: Some(Trigger::Event(s("User.ban"))),
+            negated: false,
+            response: Vec::from([member("User", "in denied of Door")]),
+            quantifier: Quantifier::Some,
+            reach: crate::formal::Reaches {
+                bound: Vec::from([s("User")]),
+                ..Default::default()
+            },
+        };
+        let users = Some(Parent {
+            owner: s("Site"),
+            list: s("users"),
+        });
+        let step = |pre: [&str; 4], post: [&str; 4]| Trace {
+            components: BTreeSet::new(),
+            slots: BTreeMap::from([(s("User"), vec![users.clone(), users.clone()])]),
+            ticks: Vec::from([
+                pre.iter()
+                    .zip(["User 1", "User 1", "User 2", "User 2"])
+                    .map(|(v, u)| member(u, v))
+                    .collect(),
+                post.iter()
+                    .zip(["User 1", "User 1", "User 2", "User 2"])
+                    .map(|(v, u)| member(u, v))
+                    .chain([event("User.ban"), receives("User 1")])
+                    .collect(),
+            ]),
+        };
+        let (allowed, out_allowed) = ("in allowed of Door", "not in allowed of Door");
+        let (denied, out_denied) = ("in denied of Door", "not in denied of Door");
+        // User 1 joins `denied`, which the requirement names for them.
+        let joined = step(
+            [allowed, out_denied, out_allowed, out_denied],
+            [allowed, denied, out_allowed, out_denied],
+        );
+        assert_eq!(evaluate(&ban, &groups, &joined), Verdict::Holds);
+        assert_eq!(moved(core::slice::from_ref(&ban), &groups, &joined), None);
+        // Leaving `allowed`, or User 2 joining `denied`, is not named.
+        let left = step(
+            [allowed, out_denied, out_allowed, out_denied],
+            [out_allowed, denied, out_allowed, out_denied],
+        );
+        assert_eq!(
+            moved(core::slice::from_ref(&ban), &groups, &left),
+            Some(&groups[0])
+        );
+        let other = step(
+            [allowed, out_denied, out_allowed, out_denied],
+            [allowed, denied, out_allowed, denied],
+        );
+        assert_eq!(
+            moved(core::slice::from_ref(&ban), &groups, &other),
+            Some(&groups[1])
+        );
+    }
+
+    #[test]
+    fn a_scope_over_a_list_reads_membership_when_its_requirement_does() {
+        let member = |user: &str, value: &str| state(user, value);
+        let groups = Vec::from(["allowed", "denied"].map(|list| Group {
+            subject: s("User"),
+            name: format!("{list} of Door"),
+            values: Vec::from([
+                format!("in {list} of Door"),
+                format!("not in {list} of Door"),
+            ]),
+            constant: false,
+        }));
+        // Each allowed user is not denied: as an invariant, and on `reset`.
+        let allowed = Reach {
+            kinds: Vec::from([s("User")]),
+            quantifier: Some(Quantifier::Each),
+            scope: Some(crate::formal::Scope {
+                relation: Relation::Member(s("in allowed of Door")),
+                of: Of::Object(s("Door")),
+            }),
+        };
+        let rule = |trigger: Option<&str>| Formal {
+            components: Vec::new(),
+            scope: Vec::new(),
+            trigger: trigger.map(|t| Trigger::Event(s(t))),
+            negated: false,
+            response: Vec::from([member("User", "not in denied of Door")]),
+            quantifier: Quantifier::Some,
+            reach: crate::formal::Reaches {
+                response: Some(allowed.clone()),
+                ..Default::default()
+            },
+        };
+        let users = Some(Parent {
+            owner: s("Site"),
+            list: s("users"),
+        });
+        let step = |pre: [&str; 2], post: [&str; 2], event: &[Fact]| Trace {
+            components: BTreeSet::new(),
+            slots: BTreeMap::from([(s("User"), vec![users.clone()])]),
+            ticks: Vec::from([
+                pre.iter().map(|v| member("User 1", v)).collect(),
+                post.iter()
+                    .map(|v| member("User 1", v))
+                    .chain(event.iter().cloned())
+                    .collect(),
+            ]),
+        };
+        // An invariant reads the list at each tick: allowed only after the
+        // step, and denied throughout, User 1 breaks it there.
+        let joined = step(
+            ["not in allowed of Door", "in denied of Door"],
+            ["in allowed of Door", "in denied of Door"],
+            &[],
+        );
+        assert_eq!(evaluate(&rule(None), &groups, &joined), Verdict::Fails);
+        // A triggered response reads it before the step, as its `while`
+        // does: allowed only before, and denied after, User 1 breaks it.
+        let reset = [event("Door.reset")];
+        let left = step(
+            ["in allowed of Door", "not in denied of Door"],
+            ["not in allowed of Door", "in denied of Door"],
+            &reset,
+        );
+        assert_eq!(
+            evaluate(&rule(Some("Door.reset")), &groups, &left),
+            Verdict::Fails
+        );
+        let joined = step(
+            ["not in allowed of Door", "not in denied of Door"],
+            ["in allowed of Door", "in denied of Door"],
+            &reset,
+        );
+        assert_eq!(
+            evaluate(&rule(Some("Door.reset")), &groups, &joined),
+            Verdict::Holds
+        );
     }
 
     #[test]

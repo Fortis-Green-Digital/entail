@@ -33,8 +33,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Definition, Diagnostic, Enum, Object, Property, PropertyKind, Quantifier, Reach, Refinement,
-    Related, Relation, Requirement, Response, Text, Union, Value,
+    Definition, Diagnostic, Enum, Membership, Object, Property, PropertyKind, Quantifier, Reach,
+    Refinement, Related, Relation, Requirement, Response, StateCondition, Text, Union, Value,
 };
 
 use crate::Link;
@@ -279,6 +279,8 @@ struct Ontology<'a> {
     /// Each object's lists: the property, what its type names, and
     /// whether it owns its instances.
     lists: Vec<Vec<(&'a Property, Target, bool)>>,
+    /// What each object's lists hold, by the object and the list's name.
+    listed: BTreeMap<(usize, &'a str), Target>,
     /// For each kind, an object that an owning list holds, the type at
     /// the first such list, with its source.
     held: Vec<Option<(usize, &'a Text)>>,
@@ -404,21 +406,9 @@ impl<'a> Ontology<'a> {
                 } => {
                     let label = "a list holds an object, or a union of objects";
                     let target = names.target(source, reference, label, self);
-                    if !owning {
-                        let message = format!(
-                            "`{}` is a reference list, which entail does not check yet",
-                            name.text
-                        );
-                        let label = format!(
-                            "write `has {}: {}[]` if this object owns what it holds",
-                            name.text, reference.text
-                        );
-                        names
-                            .found
-                            .push((source, at(name, message, &label, Vec::new())));
-                    }
                     if let Some(target) = target {
                         self.lists[object].push((property, target, *owning));
+                        self.listed.insert((object, &name.text), target);
                         if *owning {
                             for held in self.objects_of(target).to_vec() {
                                 self.held[held].get_or_insert((source, reference));
@@ -584,6 +574,7 @@ impl<'a> Ontology<'a> {
                 }
             }
         }
+        self.reference_lists(names);
         for (u, &(source, union)) in self.unions.iter().enumerate() {
             let members = &self.members[u];
             let kinds = members.iter().filter(|&&o| self.held[o].is_some()).count();
@@ -596,6 +587,50 @@ impl<'a> Ontology<'a> {
                 names
                     .found
                     .push((source, at(&union.name, message, label, Vec::new())));
+            }
+        }
+    }
+
+    /// Flags each reference list that holds no kind, since it picks from
+    /// instances an owning list holds, and each that a kind has, which
+    /// the verifier cannot number yet.
+    fn reference_lists(&self, names: &mut Names<'a>) {
+        for (object, lists) in self.lists.iter().enumerate() {
+            let source = self.objects[object].0;
+            for &(property, target, owning) in lists {
+                let PropertyKind::List { element, .. } = &property.kind else {
+                    continue;
+                };
+                if owning {
+                    continue;
+                }
+                let name = &property.name.text;
+                let unowned = self
+                    .objects_of(target)
+                    .iter()
+                    .find(|&&o| self.held[o].is_none());
+                if unowned.is_some() {
+                    let message = format!(
+                        "no list owns `{}`, so `{name}` has nothing to refer to",
+                        element.text
+                    );
+                    let label = format!(
+                        "write `has {name}: {}[]` if this object owns them, or add an owning \
+                         list to the object that does",
+                        element.text
+                    );
+                    names
+                        .found
+                        .push((source, at(element, message, &label, Vec::new())));
+                } else if self.held[object].is_some() {
+                    let message = format!(
+                        "`{name}` is a reference list of a kind, which entail does not check yet"
+                    );
+                    let label = "move it to a single object, one that no list holds";
+                    names
+                        .found
+                        .push((source, at(&property.name, message, label, Vec::new())));
+                }
             }
         }
     }
@@ -1458,6 +1493,10 @@ impl<'a> Names<'a> {
                 continue;
             };
             let value = &condition.value;
+            if let Some(membership) = &condition.membership {
+                self.membership(context, &mut needs, target, condition, membership, ontology);
+                continue;
+            }
             let Some(objects) = self.state(file, target, reference, value, false, ontology) else {
                 continue;
             };
@@ -1495,6 +1534,45 @@ impl<'a> Names<'a> {
         };
         let negated = requirement.negated;
         match &requirement.response {
+            Response::Member { member, list, .. } => {
+                let Target::Object(owner) = subject else {
+                    let message = format!("`{}` is a union, so it has no lists", system.text);
+                    let label = format!("name the object that holds `{}`", list.text);
+                    self.found
+                        .push((file, at(system, message, &label, Vec::new())));
+                    return;
+                };
+                if !self.list(file, owner, system, list, true, ontology) {
+                    return;
+                }
+                let name = &member.name;
+                let label = "a list's member must be an object or a union";
+                let Some(target) = self.target(file, name, label, ontology) else {
+                    return;
+                };
+                self.named(context, name, target, ontology);
+                self.needs(file, &mut needs, target, name, ontology);
+                self.held_by(file, owner, list, name, target, ontology);
+                match &member.quantifier {
+                    None if ontology.is_kind(target) => {
+                        self.bind(file, &mut needs, target, name, ontology);
+                    }
+                    Some((Quantifier::Some | Quantifier::One, span)) => {
+                        let word = member.quantifier.as_ref().map_or("", |(q, _)| q.word());
+                        let found = Diagnostic {
+                            message: format!(
+                                "a membership response sets every instance it names, so it \
+                                 cannot take `{word}`"
+                            ),
+                            label: "write `each`, or name the bound instance".to_string(),
+                            span: span.clone(),
+                            related: Vec::new(),
+                        };
+                        self.found.push((file, found));
+                    }
+                    _ => {}
+                }
+            }
             Response::Action { action, object } => {
                 let argument =
                     self.action(file, subject, system, action, object.as_ref(), ontology);
@@ -1546,6 +1624,118 @@ impl<'a> Names<'a> {
                 self.quantified(file, negated, written, kinds, true);
             }
         }
+    }
+
+    /// Checks `condition`, a `while` membership, `subject` `is in` a list
+    /// `of` an object, where its subject names `target`.
+    fn membership(
+        &mut self,
+        context: &Context,
+        needs: &mut Needs<'a>,
+        target: Target,
+        condition: &StateCondition,
+        membership: &Membership,
+        ontology: &Ontology,
+    ) {
+        let (reference, list) = (&condition.subject, &condition.value);
+        let file = context.file;
+        let of = &membership.of;
+        let label = "a list's owner must be an object";
+        let Some(owner) = self.read(context, of, label, ontology) else {
+            return;
+        };
+        self.need(file, needs, owner, of, false, ontology);
+        if self.list(file, owner, of, list, false, ontology) {
+            self.held_by(file, owner, list, reference, target, ontology);
+        }
+    }
+
+    /// Whether `list` of `owner`, named at `of`, is a reference list,
+    /// flagging it if not. `changes` says whether a response changes it,
+    /// rather than a `while` reading it.
+    fn list(
+        &mut self,
+        file: usize,
+        owner: usize,
+        of: &Text,
+        list: &Text,
+        changes: bool,
+        ontology: &Ontology,
+    ) -> bool {
+        let (source, definition) = ontology.objects[owner];
+        let Some((property, _)) = ontology.property(owner, &list.text) else {
+            if !self.files[file].incomplete {
+                let message = format!("`{}` is not a property of `{}`", list.text, of.text);
+                let defined_here = vec![related(
+                    source,
+                    &definition.name,
+                    "the object is defined here",
+                )];
+                let label = "expected a reference list of the object";
+                self.found
+                    .push((file, at(list, message, label, defined_here)));
+            }
+            return false;
+        };
+        self.link(file, list, source, &property.name);
+        let flag = |message: String, label: &str| {
+            let defined_here = vec![related(source, &property.name, "defined here")];
+            at(list, message, label, defined_here)
+        };
+        let found = match &property.kind {
+            PropertyKind::List { owning: false, .. } => return true,
+            PropertyKind::List { owning: true, .. } => {
+                let message = format!(
+                    "`{}` owns what it holds, and a run's tree is fixed",
+                    list.text
+                );
+                let label = if changes {
+                    "to change who is in it, make it a reference list, without `has`"
+                } else {
+                    "`is in` reads a reference list; reach an owning list's instances with a \
+                     scope, as in `some child`"
+                };
+                flag(message, label)
+            }
+            _ => {
+                let message = format!(
+                    "`{}` is {} of `{}`, not a list",
+                    list.text,
+                    what(property),
+                    of.text
+                );
+                flag(message, "expected a reference list of the object")
+            }
+        };
+        self.found.push((file, found));
+        false
+    }
+
+    /// Flags `reference`, naming `target`, when `list` of `owner` cannot
+    /// hold it.
+    fn held_by(
+        &mut self,
+        file: usize,
+        owner: usize,
+        list: &Text,
+        reference: &Text,
+        target: Target,
+        ontology: &Ontology,
+    ) {
+        let element = ontology.listed.get(&(owner, list.text.as_str()));
+        if element.is_none_or(|&element| ontology.contains(element, target)) {
+            return;
+        }
+        let message = format!("`{}` does not hold `{}`", list.text, reference.text);
+        let label = "name what the list holds, or one of the union's objects it holds";
+        let source = ontology.objects[owner].0;
+        let property = ontology.property(owner, &list.text).map(|(p, _)| &p.name);
+        let defined_here = property
+            .map(|name| related(source, name, "the list is defined here"))
+            .into_iter()
+            .collect();
+        self.found
+            .push((file, at(reference, message, label, defined_here)));
     }
 
     /// The object among `line`, the file's subject, that receives
@@ -1768,19 +1958,35 @@ impl<'a> Names<'a> {
             )),
             Relation::Child => self.child(from, target, reference, of, ontology),
             Relation::List(list) => {
-                let holds = |&o: &usize| {
-                    ontology.lists[o].iter().any(|&(property, element, _)| {
-                        property.name.text == list.text && ontology.meets(element, target)
+                let named = |&o: &usize| ontology.listed.get(&(o, list.text.as_str())).copied();
+                let referring = |&o: &usize| {
+                    let p = ontology.property(o, &list.text);
+                    p.is_some_and(|(p, _)| {
+                        matches!(p.kind, PropertyKind::List { owning: false, .. })
                     })
                 };
-                (!objects.iter().any(holds)).then(|| {
-                    at(
+                let union = matches!(from, Target::Union(_));
+                if union && objects.iter().any(referring) {
+                    Some(at(
                         list,
-                        format!("`{}` is not a list of `{name}` in `{}`", list.text, of.text),
-                        "name a list of the object after `of` that holds them",
+                        format!(
+                            "`{}` is a reference list, which only a single object has",
+                            list.text
+                        ),
+                        "name one object of the union after `of`",
                         Vec::new(),
-                    )
-                })
+                    ))
+                } else {
+                    let holds = |o: &usize| named(o).is_some_and(|e| ontology.meets(e, target));
+                    (!objects.iter().any(holds)).then(|| {
+                        at(
+                            list,
+                            format!("`{}` is not a list of `{name}` in `{}`", list.text, of.text),
+                            "name a list of the object after `of` that holds them",
+                            Vec::new(),
+                        )
+                    })
+                }
             }
             _ => None,
         };
@@ -2455,10 +2661,6 @@ mod tests {
                 pair("`Access` is an enum, not an object", "Access"),
                 pair("`Mixed` lists kinds and single objects together", "Mixed"),
                 pair(
-                    "`allowed` is a reference list, which entail does not check yet",
-                    "allowed"
-                ),
-                pair(
                     "`File` is held by a list, so it cannot also be a component",
                     "File"
                 ),
@@ -2473,15 +2675,149 @@ mod tests {
                 ),
             ]
         );
-        let d = checked(src);
-        let allowed = d
-            .iter()
-            .find(|d| d.message.contains("reference list"))
-            .unwrap();
+    }
+
+    /// The proposal's door, with lists of the users it allows and denies.
+    const ACCESS: &str = "object Site {\n  has users: User[]\n  has door: Door\n  has badges: Badge[]\n}\n\
+                          object Door {\n  allowed: User[]\n  denied: User[]\n  has keys: Badge[]\n  \
+                          lock = Shut | Ajar\n  open()\n}\n\
+                          object User {\n  on grant()\n  on ban()\n}\nobject Badge {}\n";
+
+    #[test]
+    fn reference_lists_hold_instances_owned_elsewhere() {
+        let door = "subject Door\nobject User\n\
+             requirement A { while the User is not in denied of the Door when User.grant \
+             the Door shall add the User to allowed }\n\
+             requirement B { when User.ban the Door shall remove each User from allowed }\n\
+             invariant C { while the User is in denied of the Door \
+             the Door shall remove the User from allowed }\n\
+             requirement D { while some allowed User of the Door is in denied of the Door \
+             when User.ban the Door shall open }";
+        assert_eq!(across(&[ACCESS, door]), []);
+        // A reference list picks from instances an owning list holds, in a
+        // single object.
+        let defined = "object Site {\n  has users: User[]\n}\n\
+                       object User {\n  friends: User[]\n}\n\
+                       object Door {\n  allowed: Guest[]\n  denied: Mode[]\n}\n\
+                       object Guest {}\nenum Mode = A | B\n";
+        let brief = |(_, message, at): (usize, String, String)| (message, at);
+        let found: Vec<(String, String)> = across(&[defined]).into_iter().map(brief).collect();
         assert_eq!(
-            allowed.label,
-            "write `has allowed: File[]` if this object owns what it holds"
+            found,
+            [
+                pair(
+                    "`friends` is a reference list of a kind, which entail does not check yet",
+                    "friends"
+                ),
+                pair(
+                    "no list owns `Guest`, so `allowed` has nothing to refer to",
+                    "Guest"
+                ),
+                pair("`Mode` is an enum, not an object or a union", "Mode"),
+            ]
         );
+        let label = &checked(defined)[1].label;
+        assert_eq!(
+            label,
+            "write `has allowed: Guest[]` if this object owns them, or add an owning list to \
+             the object that does"
+        );
+        // Each membership names a reference list of the object, which holds
+        // the member, and sets every member it names.
+        for (requirement, message, at) in [
+            (
+                "requirement A { while the User is in banned of the Door when User.grant the Door shall open }",
+                "`banned` is not a property of `Door`",
+                "banned",
+            ),
+            (
+                "requirement A { while the User is in lock of the Door when User.grant the Door shall open }",
+                "`lock` is a state group of `Door`, not a list",
+                "lock",
+            ),
+            (
+                "requirement A { while some Badge is in keys of the Door when User.grant the Door shall open }",
+                "`keys` owns what it holds, and a run's tree is fixed",
+                "keys",
+            ),
+            (
+                "requirement A { when User.grant the Door shall add each Badge to keys }",
+                "`keys` owns what it holds, and a run's tree is fixed",
+                "keys",
+            ),
+            (
+                "requirement A { when User.grant the Door shall add each Badge to allowed }",
+                "`allowed` does not hold `Badge`",
+                "Badge",
+            ),
+            (
+                "requirement A { while some Badge is in denied of the Door when User.grant the Door shall open }",
+                "`denied` does not hold `Badge`",
+                "Badge",
+            ),
+            (
+                "requirement A { when User.grant the Door shall add the Door to allowed }",
+                "`allowed` does not hold `Door`",
+                "Door",
+            ),
+            (
+                "requirement A { when User.grant the Door shall add some User to allowed }",
+                "a membership response sets every instance it names, so it cannot take `some`",
+                "some",
+            ),
+            (
+                "requirement A { when User.grant the Door shall remove one User from allowed }",
+                "a membership response sets every instance it names, so it cannot take `one`",
+                "one",
+            ),
+            (
+                "requirement A { while the User is in allowed of the Door when User.grant \
+                 the Door shall add each Badge to allowed }",
+                "`allowed` does not hold `Badge`",
+                "Badge",
+            ),
+        ] {
+            let spec = format!("subject Door\nobject User\nobject Badge\n{requirement}");
+            let found: Vec<(String, String)> =
+                across(&[ACCESS, &spec]).into_iter().map(brief).collect();
+            assert_eq!(found, [pair(message, at)], "{requirement}");
+        }
+        // The member binds the instance, as a bare kind does.
+        let spec = "subject Door\nobject User\nobject Badge\n\
+             invariant A { while the Badge is Lost the Door shall add the User to allowed }";
+        let ontology = ACCESS.replace(
+            "object Badge {}",
+            "object Badge {\n  state = Lost | Found\n}",
+        );
+        let found: Vec<(String, String)> =
+            across(&[&ontology, spec]).into_iter().map(brief).collect();
+        assert_eq!(found, [pair("`User` would bind a second instance", "User")]);
+        // A union owns no lists.
+        let union = format!("{ACCESS}union Gate = Door | Site\n");
+        let spec = "subject Gate\nobject User\n\
+             requirement A { when User.grant the Gate shall add the User to allowed }";
+        let found: Vec<(String, String)> = across(&[&union, spec]).into_iter().map(brief).collect();
+        assert_eq!(
+            found,
+            [pair("`Gate` is a union, so it has no lists", "Gate")]
+        );
+        // Nor does a scope reach into a union's reference lists.
+        let spec = "subject User\nobject Gate\n\
+             invariant A { each allowed User of the Gate shall be On }";
+        let union = union.replace("object User {", "object User {\n  mode = On | Off");
+        let found: Vec<(String, String)> = across(&[&union, spec]).into_iter().map(brief).collect();
+        assert_eq!(
+            found,
+            [pair(
+                "`allowed` is a reference list, which only a single object has",
+                "allowed"
+            )]
+        );
+        // An owning list of a union's objects is reached as before.
+        let spec = "subject User\nobject Gate\n\
+             invariant A { each users User of the Gate shall be On }";
+        let found: Vec<(String, String)> = across(&[&union, spec]).into_iter().map(brief).collect();
+        assert_eq!(found, []);
     }
 
     /// The drive with a second list of files, a state of its own, and an

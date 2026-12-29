@@ -1132,6 +1132,48 @@ mod tests {
         found
     }
 
+    /// A door with reference lists of users, and `reqs` in its spec.
+    fn access(reqs: &str) -> Vec<File> {
+        let mut found = files("");
+        found[0].text = "object Site { has users: User[]\n has door: Door }\n\
+                         object Door { allowed: User[]\n denied: User[]\n open() }\n\
+                         object User { on grant()\n on ban() }\n"
+            .to_string();
+        found[1].text = format!("import t\nsubject Door\nobject User\n{reqs}");
+        found
+    }
+
+    #[test]
+    fn a_membership_keeps_its_value_unless_a_requirement_names_it() {
+        let guard = "invariant C { while the User is in denied of the Door \
+                     the Door shall remove the User from allowed }\n\
+                     requirement B { when User.ban the Door shall add the User to denied }";
+        // Banning an allowed user leaves them in `allowed`.
+        let verified = verify(&access(guard), &project(&[]), 2, &mut Z3::on_path()).unwrap();
+        let shown = shown(&verified);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let (_, message, notes) = &shown[0];
+        assert_eq!(message, "`C` and `B` conflict on `User.ban`");
+        let kept = notes.iter().find(|n| n.contains(" keeps ")).unwrap();
+        assert!(
+            kept.ends_with(
+                "keeps `in allowed of Door`, because no requirement that applies from \
+                            this state sets it on `User.ban`"
+            ),
+            "{kept}"
+        );
+        assert!(
+            notes[0].starts_with("from the state where User "),
+            "{notes:?}"
+        );
+        // Removing them as well answers it.
+        let fixed = format!(
+            "{guard}\nrequirement D {{ when User.ban the Door shall remove the User from allowed }}"
+        );
+        let verified = verify(&access(&fixed), &project(&[]), 2, &mut Z3::on_path()).unwrap();
+        assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
+    }
+
     #[test]
     fn a_conflict_over_an_action_keeps_what_it_triggers_unasked() {
         // `A` and `B` conflict on `e`, and `A` does `x`, so the conflict may

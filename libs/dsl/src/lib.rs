@@ -54,8 +54,8 @@ mod lexer;
 mod parser;
 
 pub use ast::{
-    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Quantifier,
-    Reach, Refinement, Related, Relation, Requirement, Response, Scope, Span, Spec, StateCondition,
-    Text, Trigger, Union, Value,
+    Definition, Diagnostic, Enum, EventName, Import, Membership, Object, Property, PropertyKind,
+    Quantifier, Reach, Refinement, Related, Relation, Requirement, Response, Scope, Span, Spec,
+    StateCondition, Text, Trigger, Union, Value,
 };
 pub use parser::parse;

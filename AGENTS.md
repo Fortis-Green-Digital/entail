@@ -47,7 +47,8 @@ examples/       example projects, each with entail.toml, ontology/, specs/:
                 thermostat/ shows singletons and an optional component;
                 drive/ shows folders and files that nest, through lists;
                 lifts/ shows an action that takes a car, and the
-                requirement that sending a car triggers
+                requirement that sending a car triggers;
+                access/ shows a door's reference lists of users
 editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
                 VS Code extension that JetBrains IDEs load as a TextMate
                 bundle; keep its keywords in step with the lexer. The
@@ -289,9 +290,23 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   list, has no components and no `const` group, and is never also a
   component. A union lists objects only, all kinds or none, and an
   object may sit in several unions. A kind is optional with the lowest
-  optional component that every list holding it sits below. An unmarked `allowed:
-  User[]` is a reference list, which the checker reports as not checked
-  yet. A bare kind in a requirement is the instance it binds: its
+  optional component that every list holding it sits below.
+  **A reference list is state.** An unmarked `allowed: User[]` owns
+  nothing: it picks from instances an owning list holds, so one user can
+  be in `allowed` and `denied` at once, the state an access policy must
+  rule out. Its element must be a kind, and its owner a single object
+  (a kind's reference list is reported as not checked yet). `while the
+  User is in allowed of the Door`, or `is not in`, reads it, and the
+  owner, as the file's subject, sets it with `the Door shall add the User
+  to allowed` or `remove … from`, which mean the state after the step,
+  take the bound instance or `each`, and never `shall not`. `formalize`
+  reads each membership as a state of the member, `in allowed of Door`
+  or `not in allowed of Door` (`membership`), and `groups` gives each
+  member one group per reference list, so the frame rule, one value per
+  tick, binding, and quantifiers treat it as any state. A scope over a
+  reference list, `each allowed User of the Door`, is
+  `Relation::Member`: it reads membership in the pre-state, or at each
+  tick in an invariant (`Formal::listed_at`). A bare kind in a requirement is the instance it binds: its
   trigger's receiver, or else the first bare kind named, and a second is
   flagged. `each`, `some`, and `one` reach other instances, and a scope
   reaches them from the bound instance or an object: `child`,
@@ -518,6 +533,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 (cd examples/thermostat && cargo run --release -p entail -- verify --format json --timeout 30)
 (cd examples/drive && cargo run --release -p entail -- verify --slots 2)  # every tree up to 2 of each
 (cd examples/lifts && cargo run --release -p entail -- verify)  # who sends which car
+(cd examples/access && cargo run --release -p entail -- verify)  # who the door allows
 (cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the

@@ -424,8 +424,8 @@ mod tests {
     use crate::Trigger;
     use crate::smt::tests::{
         car_groups, car_pool, car_slots, car_universe, event, groups, judged, kind_groups,
-        kind_pool, kind_universe, pool, state, tree_groups, tree_pool, tree_slots, tree_universe,
-        universe, x,
+        kind_pool, kind_universe, member_groups, member_pool, member_slots, member_universe, pool,
+        state, tree_groups, tree_pool, tree_slots, tree_universe, universe, x,
     };
     use crate::solve::tests::{Brute, Fixed, Named};
     use alloc::string::ToString;
@@ -608,6 +608,35 @@ mod tests {
             &products,
             (&slots, "Bank.call"),
             (3, 29),
+        );
+        assert!(found > 10, "{found}");
+    }
+
+    #[test]
+    fn finds_a_conflict_over_memberships_exactly_when_one_exists() {
+        // Each user's membership of each list keeps its value unless a
+        // requirement that applies names it, as any state does.
+        // The brute-force solver tries every assignment, so this asks
+        // only of `allowed`.
+        let products = [BTreeSet::new()];
+        let slots = member_slots();
+        let denied =
+            |fact: &Fact| matches!(fact, Fact::State { value, .. } if value.contains("denied"));
+        let names_denied = |f: &Formal| {
+            let scope = f.scope.iter().flatten();
+            scope.chain(&f.response).any(denied)
+        };
+        let pool: Vec<Formal> = member_pool()
+            .into_iter()
+            .filter(|f| !names_denied(f))
+            .collect();
+        let found = conflicts_agree(
+            &member_groups(&["allowed"]),
+            &member_universe(&["allowed"]),
+            &pool,
+            &products,
+            (&slots, "User.grant"),
+            (1, 2),
         );
         assert!(found > 10, "{found}");
     }

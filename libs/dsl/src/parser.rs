@@ -12,9 +12,9 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Definition, Diagnostic, Enum, EventName, Import, Object, Property, PropertyKind, Quantifier,
-    Reach, Refinement, Related, Relation, Requirement, Response, Scope, Span, Spec, StateCondition,
-    Text, Trigger, Union, Value,
+    Definition, Diagnostic, Enum, EventName, Import, Membership, Object, Property, PropertyKind,
+    Quantifier, Reach, Refinement, Related, Relation, Requirement, Response, Scope, Span, Spec,
+    StateCondition, Text, Trigger, Union, Value,
 };
 use crate::lexer::{Keyword, Token};
 
@@ -447,6 +447,20 @@ fn requirement(
             }
         }
     }
+    // `shall not add` would say nothing of a member already in the list.
+    if let (Some(not), Response::Member { add, verb, .. }) = (&draft.not, &draft.response) {
+        let (word, other, holds) = if *add {
+            ("add", "remove", "is not")
+        } else {
+            ("remove", "add", "is")
+        };
+        diagnostics.push(Diagnostic {
+            message: format!("`shall not {word}` says nothing of what the list holds after"),
+            label: format!("write `shall {other}`, which says the member {holds} in it"),
+            span: not.start..verb.end,
+            related: Vec::new(),
+        });
+    }
     // A timing is reported, but leaves the requirement to the checks after
     // parsing, so that removing it reveals nothing new.
     let broken = diagnostics.len() > reported;
@@ -695,26 +709,45 @@ where
     // `[the] Subject is Value`, or a reach such as `some File is Dirty`,
     // with a slot for a timing such as `for d` after it, so that `untimed`
     // can report it.
+    // `is in list of Owner`, or `is not in`, for a reference list.
+    let membership = just(keyword(Keyword::Not))
+        .labelled(UNLISTED)
+        .or_not()
+        .then_ignore(just(keyword(Keyword::In)))
+        .then(name.labelled(PROPERTY_NAME))
+        .then_ignore(just(keyword(Keyword::Of)))
+        .then_ignore(just(keyword(Keyword::The)).or_not())
+        .then(name.labelled(OBJECT_NAME))
+        .map(|((not, list), of)| {
+            let membership = Membership {
+                negated: not.is_some(),
+                of,
+            };
+            (list, Some(membership))
+        });
     let state = article
         .or_not()
         .then(reached(OBJECT_NAME, Keyword::Is))
         .then_ignore(just(keyword(Keyword::Is)))
-        .then(name.labelled(VALUE_NAME))
+        .then(membership.or(name.labelled(VALUE_NAME).map(|value| (value, None))))
         .then(time.labelled(UNLISTED).or_not())
-        .map(|(((quantifier, (subject, scope)), value), time)| {
-            let reach = Reach {
-                quantifier: quantifier.flatten(),
-                scope,
-            };
-            (
-                StateCondition {
-                    subject,
-                    reach,
-                    value,
-                },
-                time,
-            )
-        });
+        .map(
+            |(((quantifier, (subject, scope)), (value, membership)), time)| {
+                let reach = Reach {
+                    quantifier: quantifier.flatten(),
+                    scope,
+                };
+                (
+                    StateCondition {
+                        subject,
+                        reach,
+                        value,
+                        membership,
+                    },
+                    time,
+                )
+            },
+        );
     let and = just(keyword(Keyword::And));
     // `event`, or `Owner.event` for another object's, then the bare
     // argument of an action, as in `Dispatcher.send Car`. A response
@@ -770,6 +803,7 @@ where
                             subject,
                             reach: Reach::default(),
                             value,
+                            membership: None,
                         }),
                     }
                 }
@@ -806,6 +840,18 @@ where
             .then(name.labelled(label))
             .map(|(quantifier, name)| Value { quantifier, name })
     };
+    // The member an `add` or `remove` names: `the User`, or with a
+    // quantifier; `the` may be left out, as before a state's subject.
+    let member = |label| {
+        choice((
+            just(keyword(Keyword::The)).to(None),
+            quantifier.labelled(UNLISTED).map(Some),
+        ))
+        .or_not()
+        .map(Option::flatten)
+        .then(name.labelled(label))
+        .map(|(quantifier, name)| Value { quantifier, name })
+    };
     // `the System shall not? action Value?`, or `be Value` for the
     // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
     // after `shall`, the form most requirements take.
@@ -821,6 +867,25 @@ where
                 .labelled(UNLISTED)
                 .ignore_then(value(VALUE_NAME))
                 .map(Response::State),
+            // `add the User to allowed`, or `remove … from`.
+            choice((
+                at(Keyword::Add)
+                    .then(member(OBJECT_NAME))
+                    .then_ignore(just(keyword(Keyword::To)))
+                    .map(|(verb, member)| (true, verb, member)),
+                at(Keyword::Remove)
+                    .then(member(OBJECT_NAME))
+                    .then_ignore(just(keyword(Keyword::From)))
+                    .map(|(verb, member)| (false, verb, member)),
+            ))
+            .labelled(UNLISTED)
+            .then(name.labelled(PROPERTY_NAME))
+            .map(|((add, verb, member), list)| Response::Member {
+                add,
+                verb,
+                member,
+                list,
+            }),
             name.labelled(ACTION_NAME)
                 .then(value(ARGUMENT_NAME).or_not())
                 .map(|(action, object)| Response::Action { action, object }),
@@ -2139,9 +2204,9 @@ mod tests {
                 "expected object name",
             ),
             (
-                "requirement A { while T is not the T shall x }",
-                "not",
-                "expected value name",
+                "requirement A { while T is or the T shall x }",
+                "or",
+                "expected `in` or value name",
             ),
             (
                 "requirement A { when if the T shall x }",
@@ -2576,12 +2641,94 @@ union Item = Folder | File
     }
 
     #[test]
+    fn membership_reads_and_sets_a_reference_list() {
+        let src = "invariant A { while the User is in denied of the Door and User is not in \
+                   allowed of Door the Door shall remove each User from allowed }";
+        let req = one(src);
+        let states: Vec<(&str, &str, bool, &str)> = req
+            .states
+            .iter()
+            .map(|c| {
+                let m = c.membership.as_ref().unwrap();
+                (
+                    at(src, &c.subject),
+                    at(src, &c.value),
+                    m.negated,
+                    at(src, &m.of),
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("User", "denied", false, "Door"),
+                ("User", "allowed", true, "Door")
+            ]
+        );
+        let Response::Member {
+            add,
+            verb,
+            member,
+            list,
+        } = &req.response
+        else {
+            panic!("{:?}", req.response);
+        };
+        assert_eq!(
+            (
+                *add,
+                &src[verb.clone()],
+                at(src, &member.name),
+                at(src, list)
+            ),
+            (false, "remove", "User", "allowed")
+        );
+        assert_eq!(
+            member.quantifier.as_ref().map(|(q, _)| *q),
+            Some(Quantifier::Each)
+        );
+        // A `while` reads a value, so `not` must start `not in`.
+        let src = "requirement A { while T is not Heating when e the T shall x }";
+        let found = broken(src);
+        assert_eq!(&src[found[0].span.clone()], "Heating");
+        assert_eq!(found[0].label, "expected `in`", "{found:?}");
+        let src = "requirement A { when grant the Door shall add the User to allowed }";
+        let Response::Member { add, member, .. } = &one(src).response else {
+            panic!("{src}");
+        };
+        assert_eq!((*add, member.quantifier.clone()), (true, None));
+        // `the` may be left out, as before a state's subject.
+        let src = "requirement A { when grant the Door shall remove User from allowed }";
+        let Response::Member { add, member, .. } = &one(src).response else {
+            panic!("{src}");
+        };
+        assert_eq!((*add, at(src, &member.name)), (false, "User"));
+        // `shall not add` is reported, with the other verb, at `not add`.
+        for (src, label) in [
+            (
+                "requirement A { when e the Door shall not add the User to allowed }",
+                "write `shall remove`, which says the member is not in it",
+            ),
+            (
+                "requirement A { when e the Door shall not remove the User from allowed }",
+                "write `shall add`, which says the member is in it",
+            ),
+        ] {
+            let found = broken(src);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(src[found[0].span.clone()].starts_with("not "), "{src}");
+            assert_eq!(found[0].label, label);
+        }
+    }
+
+    #[test]
     fn a_response_value_may_take_a_quantifier() {
         let quantified = |src: &str| {
             let req = one(src);
             let value = match &req.response {
                 Response::State(value) => value,
                 Response::Action { object, .. } => object.as_ref().unwrap(),
+                Response::Member { member, .. } => member,
             };
             let (word, span) = value.quantifier.clone().unwrap();
             (word.word(), src[span].to_string(), value.name.text.clone())

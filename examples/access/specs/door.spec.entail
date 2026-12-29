@@ -1,0 +1,32 @@
+import access
+
+subject Door
+object User
+
+requirement ACC-001 {
+  while the User is not in denied of the Door
+  when User.grant
+  the Door shall add the User to allowed
+}
+
+requirement ACC-002 { when User.ban the Door shall add the User to denied }
+
+requirement ACC-003 { when User.ban the Door shall remove the User from allowed }
+
+requirement ACC-004 {
+  while the User is in allowed of the Door and the User is not in denied of the Door
+  when User.badge
+  the Door shall open
+}
+
+requirement ACC-005 {
+  while the User is in denied of the Door
+  when User.badge
+  the Door shall not open
+}
+
+#[note = "No user is allowed and denied at once"]
+invariant ACC-010 {
+  while the User is in denied of the Door
+  the Door shall remove the User from allowed
+}

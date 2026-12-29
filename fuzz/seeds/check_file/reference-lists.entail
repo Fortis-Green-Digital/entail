@@ -1,0 +1,27 @@
+object Site {
+  has users: User[]
+  has door: Door
+}
+object Door {
+  allowed: User[]
+  denied: User[]
+  open()
+}
+object User {
+  on grant()
+  on ban()
+}
+subject Door
+object User
+requirement ACC-001 {
+  while the User is not in denied of the Door
+  when User.grant
+  the Door shall add the User to allowed
+}
+requirement ACC-003 { when User.ban the Door shall remove each User from allowed }
+requirement ACC-004 {
+  while some allowed User of the Door is in denied of the Door
+  when User.grant
+  the Door shall not add the User to denied
+}
+invariant ACC-010 { while the User is in denied of the Door the Door shall remove the User from allowed }

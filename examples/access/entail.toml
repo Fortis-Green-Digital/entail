@@ -1,0 +1,6 @@
+# A building's door, with lists of the users it allows and denies. The
+# same user may be on both lists at once, which is the state the access
+# policy must rule out. `entail verify` checks every site of up to three
+# users, or as many as `--slots`.
+[project]
+base_iri = "https://example.com/access#"

@@ -156,6 +156,10 @@ pub enum Relation {
     Parent,
     /// Its parent, that one's parent, and so on.
     Ancestor,
+    /// A member of a reference list of the single object it starts from,
+    /// at the tick it is read: an instance in the state, as
+    /// [`membership`] names it.
+    Member(String),
 }
 
 impl Formal {
@@ -163,6 +167,14 @@ impl Formal {
     /// [`formalize`] keeps only with no trigger and a state response.
     pub fn invariant(&self) -> bool {
         self.trigger.is_none() && matches!(self.response.first(), Some(Fact::State { .. }))
+    }
+
+    /// The tick at which its response's scope reads who is in a reference
+    /// list, when the response is checked at tick `t`: `t` for an
+    /// invariant, which holds in each state alone, and otherwise the
+    /// pre-state, as its `while` states are.
+    pub(crate) fn listed_at(&self, t: usize) -> usize {
+        if self.invariant() { t } else { PRE }
     }
 }
 
@@ -193,9 +205,13 @@ pub fn formalize(
     // A `const` state of the `where` clause is read like a `while` state:
     // no requirement sets it, so it holds at both ticks alike.
     let conditions = requirement.configured.iter().chain(&requirement.states);
-    let scope = conditions
-        .clone()
-        .map(|state| states(&state.subject.text, &state.value.text));
+    let scope = conditions.clone().map(|state| match &state.membership {
+        None => states(&state.subject.text, &state.value.text),
+        Some(m) => {
+            let value = membership(&state.value.text, &m.of.text, !m.negated);
+            members(kinds, &state.subject.text, &value)
+        }
+    });
     let system = requirement.system.text.clone();
     let owner = requirement.trigger.as_ref().map(|trigger| {
         let event = trigger.event();
@@ -249,12 +265,20 @@ pub fn formalize(
     if let Some(objects) = &by_trigger {
         bound = objects.clone();
     }
-    // The response's argument, as a reference with only a quantifier.
+    // The response's argument, or the member it adds or removes, as a
+    // reference with only a quantifier.
     let given = match &requirement.response {
         Response::Action {
             action,
             object: Some(value),
         } if takes(&system, &action.text) => Some((
+            &value.name.text,
+            entail_dsl::Reach {
+                quantifier: value.quantifier.clone(),
+                scope: None,
+            },
+        )),
+        Response::Member { member: value, .. } => Some((
             &value.name.text,
             entail_dsl::Reach {
                 quantifier: value.quantifier.clone(),
@@ -287,6 +311,9 @@ pub fn formalize(
         let scope = reach.scope.as_ref().map(|scope| Scope {
             relation: match &scope.relation {
                 entail_dsl::Relation::Child => Relation::Child(None),
+                entail_dsl::Relation::List(list) if kinds.refers(&scope.of.text, &list.text) => {
+                    Relation::Member(membership(&list.text, &scope.of.text, true))
+                }
                 entail_dsl::Relation::List(list) => Relation::Child(Some(list.text.clone())),
                 entail_dsl::Relation::Descendant => Relation::Descendant,
                 entail_dsl::Relation::Parent => Relation::Parent,
@@ -305,17 +332,29 @@ pub fn formalize(
         })
     };
     let argued = given.as_ref().filter(|(name, _)| kinds.held(name));
+    let argued = argued.and_then(|(name, reach)| reach_of(reach, name));
+    // A membership is the member's state, so the member is what the
+    // response is about.
+    let member = matches!(requirement.response, Response::Member { .. });
+    let (response, argument) = if member {
+        (argued, None)
+    } else {
+        (reach_of(&requirement.reach, &system), argued)
+    };
     let mut reach = Reaches {
         bound,
         scope: Vec::new(),
-        response: reach_of(&requirement.reach, &system),
-        argument: argued.and_then(|(name, reach)| reach_of(reach, name)),
+        response,
+        argument,
     };
     for (name, written) in reaches {
         reach.scope.push(reach_of(written, name));
     }
     reach.scope.pop();
-    let state = matches!(requirement.response, Response::State(_));
+    let state = matches!(
+        requirement.response,
+        Response::State(_) | Response::Member { .. }
+    );
     let fits = if requirement.invariant {
         trigger.is_none() && state
     } else {
@@ -331,6 +370,12 @@ pub fn formalize(
             (facts, object.as_ref())
         }
         Response::State(value) => (states(&system, &value.name.text), Some(value)),
+        Response::Member {
+            add, member, list, ..
+        } => {
+            let value = membership(&list.text, &system, *add);
+            (members(kinds, &member.name.text, &value), None)
+        }
     };
     let quantifier = value.and_then(|v| v.quantifier.as_ref());
     Some(Formal {
@@ -346,6 +391,26 @@ pub fn formalize(
         quantifier: quantifier.map_or(Quantifier::Some, |&(q, _)| q),
         reach,
     })
+}
+
+/// The state of a member of `list` of `owner`, as [`Fact::State`] names
+/// it: `in {list} of {owner}`, or with `held` false, `not in`. Each
+/// instance's membership in each reference list is one group of it with
+/// these two values, so the frame rule keeps it as it keeps any state. No
+/// value an author writes has a space.
+pub fn membership(list: &str, owner: &str, held: bool) -> String {
+    let not = if held { "" } else { "not " };
+    alloc::format!("{not}in {list} of {owner}")
+}
+
+/// The facts of `member`, an object or each of a union's, having `value`.
+fn members(kinds: &Kinds, member: &str, value: &str) -> Vec<Fact> {
+    let each = kinds.objects(member).into_iter();
+    each.map(|subject| Fact::State {
+        subject,
+        value: String::from(value),
+    })
+    .collect()
 }
 
 /// The facts of `system` doing `action` with `argument`, if it takes
@@ -788,6 +853,69 @@ mod tests {
         assert_eq!(
             f.response,
             Vec::from([state("Folder", "R"), state("File", "R")])
+        );
+    }
+
+    #[test]
+    fn reads_a_membership_as_a_state_of_the_member() {
+        let ontology = "object Site { has users: User[]\nhas door: Door }\n\
+                        object Door { allowed: User[]\ndenied: User[]\nopen() }\n\
+                        object User { mode = On | Off\non ban() }\nsubject Door\n";
+        let formal = |rest: &str| formal(&alloc::format!("{ontology}{rest}")).unwrap();
+        let f = formal(
+            "requirement A { while the User is in denied of the Door and the User is not in \
+             allowed of the Door when User.ban the Door shall add the User to allowed }",
+        );
+        assert_eq!(
+            (f.scope, f.response, f.reach.bound, f.reach.response),
+            (
+                Vec::from([
+                    Vec::from([state("User", "in denied of Door")]),
+                    Vec::from([state("User", "not in allowed of Door")]),
+                ]),
+                Vec::from([state("User", "in allowed of Door")]),
+                Vec::from([s("User")]),
+                None,
+            )
+        );
+        // `remove each` is about every user, and an invariant may say it.
+        let f = formal("invariant A { the Door shall remove each User from allowed }");
+        assert!(f.invariant());
+        let each = Reach {
+            kinds: Vec::from([s("User")]),
+            quantifier: Some(Quantifier::Each),
+            scope: None,
+        };
+        assert_eq!(
+            (f.response, f.reach.bound, f.reach.response),
+            (
+                Vec::from([state("User", "not in allowed of Door")]),
+                Vec::new(),
+                Some(each),
+            )
+        );
+        // A scope over a reference list reads membership; one over an
+        // owning list reads where instances sit.
+        let f = formal(
+            "requirement A { while some allowed User of the Door is On \
+             when User.ban the Door shall open }",
+        );
+        let relation = f.reach.scope[0].as_ref().and_then(|r| r.scope.as_ref());
+        assert_eq!(
+            relation.map(|r| (&r.relation, &r.of)),
+            Some((
+                &Relation::Member(s("in allowed of Door")),
+                &Of::Object(s("Door"))
+            ))
+        );
+        let f = formal(
+            "requirement A { while some users User of the Site is On \
+             when User.ban the Door shall open }",
+        );
+        let relation = f.reach.scope[0].as_ref().and_then(|r| r.scope.as_ref());
+        assert_eq!(
+            relation.map(|r| &r.relation),
+            Some(&Relation::Child(Some(s("users"))))
         );
     }
 }
