@@ -39,6 +39,7 @@ export default defineConfig({
 						'guides/requirements',
 						'guides/steps',
 						'guides/ontology',
+						'guides/instances',
 						'guides/projects',
 						'guides/products',
 					],

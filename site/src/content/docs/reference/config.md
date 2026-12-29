@@ -14,7 +14,8 @@ specs = ["specs"]
 ontology = ["ontology"]
 
 [products]
-basic = []
+basic = ["Thermostat.market = US"]
+eu = ["Thermostat.market = EU"]
 with-display = ["Display"]
 ```
 
@@ -23,15 +24,15 @@ with-display = ["Display"]
 | `project.base_iri` | yes | | The IRI the ontology's terms will hang off. Absolute, ending in `#` or `/`, and only IRI characters. |
 | `paths.specs` | no | `["specs"]` | Folders that hold `.spec.entail` files. |
 | `paths.ontology` | no | `["ontology"]` | Ontology roots. A module's name is its path under one. Roots may not overlap. |
-| `products.<name>` | no | | A product that ships and its features. Every feature must be defined in the ontology. Without the table, every feature ships in one product. |
+| `products.<name>` | no | | A product that ships: its optional components, by name, and its pins, as `"Owner.group = Value"`. Each component must be an optional one the ontology defines, and one below another optional component needs that one listed too. Each pin gives a `const` group one of its values, at most once per product; a group left open is checked for every value. Without the table, one product has every optional component and every `const` group open. |
 
-entail checks one step at a time, so it has no time settings. A `[time]` or `[verify]` table from an older project is an error that asks you to remove it:
+entail checks one step at a time, so it has no time settings. A `[time]` or `[verify]` table from an older project is an error that asks you to remove it, here at the end of the example's `entail.toml`:
 
 ```text
 Error: entail checks one step at a time, so it has no `[time]` settings
-    ╭─[ entail.toml:16:2 ]
+    ╭─[ entail.toml:19:2 ]
     │
- 16 │ [time]
+ 19 │ [time]
     │  ──┬─
     │    ╰─── remove `[time]`
 ────╯

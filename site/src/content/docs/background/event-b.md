@@ -31,13 +31,13 @@ invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
 
 requirement THERM-003 {
   while Thermostat is On and Thermostat is Idle
-  when ReadingArrives
+  when reading
   the Thermostat shall be Heating
 }
 
-requirement THERM-005 { when SensorFault the Thermostat shall be Off }
-requirement THERM-006 { when SensorFault the Thermostat shall be Idle }
-requirement THERM-007 { when SensorFault the Thermostat shall be Faulted }
+requirement THERM-005 { when sensorFault the Thermostat shall be Off }
+requirement THERM-006 { when sensorFault the Thermostat shall be Idle }
+requirement THERM-007 { when sensorFault the Thermostat shall be Faulted }
 ```
 
 And roughly the same model in Event-B. Each entail state group becomes a variable, and its values become constants in a context:
@@ -61,14 +61,14 @@ INVARIANTS
   inv3: health ∈ HEALTH
   inv4: power = Off ⇒ mode = Idle
 EVENTS
-  ReadingArrives ≙
+  reading ≙
     WHEN
       grd1: power = On ∧ mode = Idle
     THEN
       act1: mode ≔ Heating
     END
 
-  SensorFault ≙
+  sensorFault ≙
     BEGIN
       act1: power ≔ Off
       act2: mode ≔ Idle
@@ -77,9 +77,9 @@ EVENTS
 END
 ```
 
-`THERM-001` becomes the invariant `inv4`. The three `SensorFault` requirements become one event with three actions, and `health` keeps its value in `ReadingArrives` because that event doesn't assign it. A real Event-B machine also needs an `INITIALISATION` event, left out here because nothing in entail corresponds to it.
+`THERM-001` becomes the invariant `inv4`. The three `sensorFault` requirements become one event with three actions, and `health` keeps its value in `reading` because that event doesn't assign it. A real Event-B machine also needs an `INITIALISATION` event, left out here because nothing in entail corresponds to it.
 
-The `ReadingArrives` event shows the first difference below. In Event-B, its guard means a reading can't arrive at all unless the thermostat is On and Idle. In entail, a reading can arrive in any state; `THERM-003` just says nothing about the steps where its `while` states don't hold.
+The `reading` event shows the first difference below. In Event-B, its guard means a reading can't arrive at all unless the thermostat is On and Idle. In entail, a reading can arrive in any state; `THERM-003` just says nothing about the steps where its `while` states don't hold.
 
 ## Where they differ
 
@@ -87,7 +87,8 @@ The `ReadingArrives` event shows the first difference below. In Event-B, its gua
 - **One good answer is enough.** In Event-B, every state change an event's actions allow must keep the invariants. In entail, the system only needs some state after the step, and some actions, that meet every requirement.
 - **Actions are part of the step.** entail's actions, such as `shall log Reading`, are things the system does in a step. Event-B has no counterpart; its actions are assignments to variables.
 - **No refinement.** An entail spec is one level of detail, with nothing to prove it refines.
-- **Products and features.** A `where` clause makes a requirement apply only in products with a feature, and `entail verify` checks each product. Event-B has nothing built in for product lines.
+- **Products.** A `where` clause makes a requirement apply only in products with an optional component or a product setting, and `entail verify` checks each product. Event-B has nothing built in for product lines.
+- **Bounded trees.** When lists hold instances, `entail verify` proves its results for every tree up to a fixed number of instances of each kind. An Event-B proof covers carrier sets of any size.
 - **Fully automatic proofs.** `entail verify` asks the Z3 solver and needs no help from the author. In Rodin, harder proofs often need the author to guide the prover.
 - **Plain-English syntax.** Requirements follow the EARS patterns instead of set-theory notation.
 

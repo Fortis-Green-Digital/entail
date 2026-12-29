@@ -15,6 +15,7 @@ description: The questions entail verify asks about each product, why the answer
 entail verify                     # needs z3 on PATH
 entail verify --timeout 30        # give each solver query at most 30 s
 entail verify --format json       # one JSON document on stdout
+entail verify --slots 2           # every tree of up to 2 instances of each kind
 ```
 
 ## Proofs for runs of any length
@@ -25,8 +26,21 @@ That is why a passing product reports:
 
 ```text
 product `basic`: no conflict, for runs of any length
+product `eu`: no conflict, for runs of any length
 product `with-display`: no conflict, for runs of any length
 ```
+
+A product setting that a product leaves open is checked for each of its values, fixed for the whole run.
+
+## Trees up to a fixed size
+
+When lists hold instances, the proof covers every tree of up to `--slots` instances of each kind, three by default: every way they can sit in their lists, and every state each can be in. The summary says so:
+
+```text
+the product with every component: no conflict, for runs of any length with up to 3 `File` and 3 `Folder` instances
+```
+
+A larger `--slots` covers larger trees and takes longer: the example drive takes about 4 seconds at 3 and about 100 at 4.
 
 ## Every conflict is real
 

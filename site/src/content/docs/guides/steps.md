@@ -5,7 +5,7 @@ description: How entail reads a requirement over one step, and why a state keeps
 
 entail reads every requirement as a statement about one step. A step is like one request to a web app:
 
-1. **The state before**: one value of every state group.
+1. **The state before**: one value of every state group, for every object and every instance of a kind.
 2. **Exactly one event**, chosen by the environment.
 3. **The system's actions** in answer to it.
 4. **The state after**.
@@ -16,23 +16,23 @@ Runs are sequences of steps, and the state after one step is the state before th
 
 | Part | Reads |
 | --- | --- |
-| `where Feature` | Whether the product being verified has the feature. A product's features never change, so this is the same in every step. |
-| `while Subject is State` | The state before the event. |
-| `when Event`, `if Event then` | The step's event. |
+| `where Component`, `where Subject is Value` | How the product being verified is built: whether it has the component, and the value of a `const` state. Neither changes during a run, so this is the same in every step. |
+| `while Subject is Value` | The state before the event. |
+| `when event`, `if event then` | The step's event. |
 | `shall action` | The step's actions. |
-| `shall be State` | The state after the event, or both states for an invariant. |
+| `shall be Value` | The state after the event, or both states for an invariant. |
 
 So a triggered requirement with `while` and `shall be` describes a state change:
 
 ```entail
 requirement THERM-003 {
   while Thermostat is On and Thermostat is Idle
-  when ReadingArrives
+  when reading
   the Thermostat shall be Heating
 }
 ```
 
-A requirement applies in a step when its event is the step's event, its `while` states held before it, and the product has its `where` features. When a `while` state does not hold, the requirement says nothing about that step; the event still happens.
+A requirement applies in a step when its event is the step's event, its `while` states held before it, and the product meets its `where` conditions. When a `while` state does not hold, the requirement says nothing about that step; the event still happens.
 
 ## Invariants
 
@@ -46,16 +46,20 @@ Invariants only constrain states. They never set one.
 
 ## States keep their value
 
-Nothing changes unless a requirement says so. A state keeps its value through a step unless a requirement triggered by that step's event sets it, with `shall be` or `shall not be`. This is called the frame rule. entail takes it from Event-B, a formal method for modelling systems as states and the events that change them; [entail and Event-B](/background/event-b/) explains the connection. The frame rule is why the thermostat stays `Faulted` after a `SensorFault` until a `Reset` makes it `Healthy` again, and why you do not need a requirement for every state an event leaves alone.
+Nothing changes unless a requirement says so. A state keeps its value through a step unless a requirement triggered by that step's event sets it, with `shall be` or `shall not be`. This is called the frame rule. entail takes it from Event-B, a formal method for modelling systems as states and the events that change them; [entail and Event-B](/background/event-b/) explains the connection. The frame rule is why the thermostat stays `Faulted` after a `sensorFault` until a `reset` makes it `Healthy` again, and why you do not need a requirement for every state an event leaves alone.
 
 It also means a requirement must say everything an event changes. In the example, a fault turns the thermostat Off:
 
 ```entail
-requirement THERM-005 { when SensorFault the Thermostat shall be Off }
-requirement THERM-006 { when SensorFault the Thermostat shall be Idle }
+requirement THERM-005 { when sensorFault the Thermostat shall be Off }
+requirement THERM-006 { when sensorFault the Thermostat shall be Idle }
 ```
 
 Without `THERM-006`, a fault while Heating would leave the thermostat Off and still Heating, which `THERM-001` forbids. `entail verify` reports that as a conflict and names the state that kept its value. See [Conflicts](/verify/conflicts/#states-that-keep-their-value).
+
+## Instances keep their state too
+
+When lists hold instances, such as the folders of a drive, each instance has its own states, and the frame rule holds for each one: `when lock the Folder shall be ReadOnly` frees the locked folder's access, and every other folder keeps its own. Which instances exist, and where each sits, stays fixed through a step. So does who is on a reference list, unless a requirement adds or removes someone. [Lists and instances](/guides/instances/) explains them.
 
 ## Where this model comes from
 

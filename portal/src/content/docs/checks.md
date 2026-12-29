@@ -16,8 +16,8 @@ git config core.hooksPath .githooks
 | Tests | `cargo test --workspace` | yes | Unit tests, and a replay of the committed fuzz seeds. Needs Z3 5.5.0 on `PATH`: some tests compare its output word for word. |
 | Commit guard | `cargo xtask guard` | yes | Requires a `Ratchet-Exemption:` trailer on commits that loosen the mutation gate. |
 | Architecture | `cargo xtask arch` | yes | Keeps the core `no_std` and its dependencies inside the allowlist. |
-| Mutations, changed code | `cargo xtask mutants --in-diff origin/main` | yes | Fails if a test misses a new mutant. |
-| Mutations, all | `cargo xtask mutants` | no, nightly | The full run, about 8 minutes. |
+| Mutations, changed code | `cargo xtask mutants --in-diff origin/main` | yes | Fails if a test misses a new mutant. A change to `libs/verify` takes 15 to 50 minutes, because each of its mutants reruns that crate's tests, 20 to 40 seconds. |
+| Mutations, all | `cargo xtask mutants` | no, nightly | The full run: about 1,660 mutants, over 500 of them in `libs/verify`. |
 | Coverage | `cargo xtask coverage` | no | A per-file table and HTML in `target/llvm-cov/`. Reports only. |
 
 Run `git fetch origin` before the guard and the in-diff mutation run, because they compare against `origin/main`.
