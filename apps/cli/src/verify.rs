@@ -71,6 +71,9 @@ pub struct Checked {
     pub pins: BTreeMap<String, String>,
     /// What its conflict checks found.
     pub outcome: Outcome,
+    /// Each kind it can hold, sorted, with the most instances of it its
+    /// checks cover.
+    pub slots: Vec<(String, usize)>,
 }
 
 /// Everything verification found.
@@ -483,11 +486,14 @@ where
             done.insert(shared, (outcome, keys, blocked));
             outcome
         };
+        // A kind the product cannot hold has no instances its proof covers.
+        let held = slots.kinds().filter(|(kind, _)| slots.holdable(kind));
         checked.push(Checked {
             name,
             components,
             pins,
             outcome,
+            slots: held.map(|(kind, n)| (kind.clone(), n)).collect(),
         });
     }
     let mut findings = Vec::new();
@@ -1329,6 +1335,33 @@ mod tests {
     }
 
     #[test]
+    fn a_product_covers_only_the_kinds_it_can_hold() {
+        // Gems sit on the shelf in every product, and buttons only on the
+        // optional panel.
+        let onto = "enum Tint = A | B\n\
+                    object T { has panel?: Panel\n has shelf: Shelf }\n\
+                    object Panel { has buttons: Button[] }\n\
+                    object Shelf { has gems: Gem[] }\n\
+                    object Button { tint: Tint\n on press() }\n\
+                    object Gem { tint: Tint\n on polish() }\n";
+        let specs = [
+            "subject Gem\nrequirement R1 { when polish the Gem shall be A }",
+            "subject Button\nrequirement R2 { when press the Button shall be B }",
+        ];
+        let files = spec_files(onto, &specs);
+        let products = [("plain", &[][..]), ("panelled", &["Panel"][..])];
+        let verified = verify(&files, &project(&products), 2, &mut Z3::on_path()).unwrap();
+        let gem = ("Gem".to_string(), 2);
+        let button = ("Button".to_string(), 2);
+        let [plain, panelled] = &verified.products[..] else {
+            panic!("{:?}", verified.products);
+        };
+        assert_eq!(plain.slots, std::slice::from_ref(&gem));
+        assert_eq!(panelled.slots, [button.clone(), gem.clone()]);
+        assert_eq!(verified.slots, [button, gem]);
+    }
+
+    #[test]
     fn a_kind_no_instance_of_which_can_sit_anywhere_is_never_asked_for() {
         // A folder sits only in another folder, so none exists.
         let onto = "enum Access = W | R\n\
@@ -1337,6 +1370,9 @@ mod tests {
         let files = spec_files(onto, &specs);
         let verified = verify(&files, &project(&[]), 2, &mut Z3::on_path()).unwrap();
         assert_eq!(outcomes(&verified), [(None, Outcome::Clear)]);
+        // So its proof covers no folders, though the project has slots.
+        assert_eq!(verified.slots, [("Folder".to_string(), 2)]);
+        assert_eq!(verified.products[0].slots, []);
         assert_eq!(
             shown(&verified),
             [line(Severity::Error, "`A` can never apply", &[])]

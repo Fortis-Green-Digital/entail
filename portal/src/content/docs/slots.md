@@ -91,11 +91,14 @@ Because the second round asks for every holdable kind together, invariants that 
 
 The CLI calls `slots()` once per product, with that product's components, so a list on an optional component the product lacks has no parents and its kinds are not holdable. Requirements that name those kinds need the component, so they are not in the product either. Products share one check only when their key, `(members, ruled_out, Slots)`, matches, so two products with the same requirements and pins but different layouts are checked apart.
 
-The bound the summary and `--format json` report comes from the layout with every optional component, so every product's line names every kind of the project, including those it cannot hold:
+Each product's summary line names the kinds its layout can hold, from `Checked.slots`, which keeps the kinds `Slots::holdable` allows. A product without the Display covers no buttons, so its line names none:
 
 ```text
-product `basic`: no conflict, for runs of any length with up to 3 `Button` instances
+product `basic`: no conflict, for runs of any length
+product `with-display`: no conflict, for runs of any length with up to 3 `Button` instances
 ```
+
+`--format json`'s top-level `slots` still comes from the layout with every optional component, `Verified.slots`, so it names every kind of the project.
 
 ## A worked example: the scripts for two folders and two files
 

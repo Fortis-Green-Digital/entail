@@ -179,13 +179,15 @@ Products `basic` and `eu` ship no Display, so their trees have no buttons, and r
    │ Note 4: in product `with-display`
 ```
 
-A finding never says "with no `Button`" in a product that cannot hold one. The summary line names the project's bound whatever the product holds, so `basic` still reads:
+A finding never says "with no `Button`" in a product that cannot hold one, and its summary line names only the kinds it can hold. With the conflict fixed, the products read:
 
 ```text
-product `basic`: no conflict, for runs of any length with up to 3 `Button` instances
-product `eu`: no conflict, for runs of any length with up to 3 `Button` instances
-product `with-display`: a conflict
+product `basic`: no conflict, for runs of any length
+product `eu`: no conflict, for runs of any length
+product `with-display`: no conflict, for runs of any length with up to 3 `Button` instances
 ```
+
+`--format json` gives the bound of the product with every component as `slots`, so it names `Button` too.
 
 ## A worked example: two folders and two files
 
