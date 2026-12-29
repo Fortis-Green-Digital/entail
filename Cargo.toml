@@ -37,3 +37,13 @@ entail-check = { path = "libs/check" }
 entail-dsl = { path = "libs/dsl" }
 entail-verify = { path = "libs/verify" }
 entail-z3 = { path = "adapters/z3" }
+
+# The profile `cargo mutants` builds with (.cargo/mutants.toml). Each mutant
+# in entail-verify reruns that crate's brute-force encoding tests, which
+# run about five times faster with optimisations; overflow checks and debug
+# assertions stay on.
+[profile.mutants]
+inherits = "dev"
+
+[profile.mutants.package.entail-verify]
+opt-level = 1
