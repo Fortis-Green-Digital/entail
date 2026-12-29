@@ -1,0 +1,23 @@
+// The module `lifts`. `send(Car)` takes a car, so a requirement can leave
+// the choice of which car to the system.
+enum Status = Idle | Unavailable
+enum Status.Unavailable = Busy | OutOfService
+
+#[description = "Sends a car to each call"]
+object Dispatcher {
+  has cars: Car[]
+  has floors: Floor[]
+  send(Car)
+  refuse()
+}
+
+object Car {
+  status: Status
+  on fail()
+  on repair()
+  on arrive()
+}
+
+object Floor {
+  on call()
+}

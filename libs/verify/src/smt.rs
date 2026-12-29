@@ -35,7 +35,7 @@ use core::fmt::Write;
 use entail_dsl::Quantifier;
 
 use crate::eval::{Parent, Trace, instance, sets};
-use crate::formal::{Fact, Formal, Of, POST, PRE, Reach, Relation, events};
+use crate::formal::{Fact, Formal, Of, POST, PRE, Reach, Relation, Trigger, events};
 use crate::groups::Group;
 use crate::slots::Slots;
 
@@ -389,6 +389,53 @@ impl Encoding {
         found
     }
 
+    /// `facts`, each with when it counts, with each action's object read
+    /// for `binding`: an instance of a kind `argument` reaches, once for
+    /// each slot, when it is reached; the bound instance, for its kind;
+    /// and a single object or a value as it is, always. An action with an
+    /// object of another kind is dropped.
+    fn argued(
+        &mut self,
+        facts: Vec<Fact>,
+        argument: Option<&Reach>,
+        binding: &Binding,
+    ) -> Vec<(usize, Fact)> {
+        let reached = argument.map_or(Vec::new(), |reach| self.reached(reach, binding));
+        let mut found = Vec::new();
+        for fact in facts {
+            let Fact::Action {
+                system,
+                action,
+                object: Some(object),
+            } = &fact
+            else {
+                found.push((TRUE, fact));
+                continue;
+            };
+            let with = |kind: &str, i: usize| Fact::Action {
+                system: system.clone(),
+                action: action.clone(),
+                object: Some(instance(kind, i)),
+            };
+            if !self.slots.is_kind(object) {
+                found.push((TRUE, fact));
+            } else if argument.is_some_and(|reach| reach.kinds.contains(object)) {
+                for (when, slot) in &reached {
+                    if let Some((kind, i)) = slot
+                        && kind == object
+                    {
+                        found.push((*when, with(kind, *i)));
+                    }
+                }
+            } else if let Some((kind, i)) = binding
+                && kind == object
+            {
+                found.push((TRUE, with(kind, *i)));
+            }
+        }
+        found
+    }
+
     /// The instances `formal` binds, each with when it does: the receiver
     /// of its trigger when that is a bound kind's event, or else each
     /// present instance of the bound kinds; or none, always, when it binds
@@ -398,7 +445,8 @@ impl Encoding {
         if bound.is_empty() {
             return Vec::from([(TRUE, None)]);
         }
-        let owner = formal.trigger.as_ref().and_then(|t| t.split_once('.'));
+        let event = formal.trigger.as_ref().and_then(Trigger::event);
+        let owner = event.and_then(|t| t.split_once('.'));
         let owner = owner
             .map(|(owner, _)| owner)
             .filter(|o| bound.iter().any(|b| b == o));
@@ -546,26 +594,44 @@ impl Encoding {
     /// That `formal`'s trigger starts the step while its `while` states
     /// hold in the pre-state from `binding`; false with no trigger.
     fn triggered(&mut self, formal: &Formal, binding: &Binding) -> usize {
-        let Some(event) = &formal.trigger else {
-            return FALSE;
+        let fired = match &formal.trigger {
+            None => return FALSE,
+            Some(Trigger::Event(event)) => self.at(&Fact::Event(event.clone()), POST),
+            Some(Trigger::Action(facts)) => {
+                let read = self.read(facts, binding);
+                let parts = self.argued(read, None, binding);
+                let parts = parts.iter().map(|(when, fact)| {
+                    let done = self.at(fact, POST);
+                    self.and(Vec::from([*when, done]))
+                });
+                let parts = parts.collect();
+                self.or(parts)
+            }
         };
-        let event = self.at(&Fact::Event(event.clone()), POST);
         let scope = self.scoped(formal, binding, PRE);
-        self.and(Vec::from([event, scope]))
+        self.and(Vec::from([fired, scope]))
     }
 
     /// The instances `formal`'s response is about from `binding`, each
     /// with when it is and its response's leaves about it: one, always,
     /// for the bound instance or a single object.
-    fn targets(&mut self, formal: &Formal, binding: &Binding) -> Vec<(usize, Vec<Fact>)> {
+    /// Each leaf comes with when it counts.
+    fn targets(&mut self, formal: &Formal, binding: &Binding) -> Vec<(usize, Vec<(usize, Fact)>)> {
         let leaves = &formal.response;
+        let argument = formal.reach.argument.as_ref();
         match &formal.reach.response {
-            None => Vec::from([(TRUE, self.read(leaves, binding))]),
+            None => {
+                let read = self.read(leaves, binding);
+                Vec::from([(TRUE, self.argued(read, argument, binding))])
+            }
             Some(reach) => {
                 let reached = self.reached(reach, binding);
                 let targets = reached.into_iter();
                 targets
-                    .map(|(when, x)| (when, self.read(leaves, &x)))
+                    .map(|(when, x)| {
+                        let read = self.read(leaves, &x);
+                        (when, self.argued(read, argument, binding))
+                    })
                     .collect()
             }
         }
@@ -573,15 +639,24 @@ impl Encoding {
 
     /// That `leaves` are as `formal` demands at tick `t`: as many of them
     /// true as its quantifier needs, or for a `shall not`, none.
-    fn met_by(&mut self, formal: &Formal, leaves: &[Fact], t: usize) -> usize {
-        let leaves: Vec<usize> = leaves.iter().map(|f| self.at(f, t)).collect();
+    /// Only the leaves that count, at the first of each pair, are read.
+    fn met_by(&mut self, formal: &Formal, leaves: &[(usize, Fact)], t: usize) -> usize {
+        let pairs: Vec<(usize, usize)> = leaves.iter().map(|(w, f)| (*w, self.at(f, t))).collect();
+        let leaves: Vec<usize> = pairs
+            .iter()
+            .map(|&(when, at)| self.and(Vec::from([when, at])))
+            .collect();
         let some = self.or(leaves.clone());
         if formal.negated {
             return self.negate(some);
         }
         match formal.quantifier {
             Quantifier::Some => some,
-            Quantifier::Each => self.and(leaves),
+            Quantifier::Each => {
+                let each = pairs.iter().map(|&(when, at)| self.implies(when, at));
+                let each = each.collect();
+                self.and(each)
+            }
             Quantifier::One => {
                 let mut parts = Vec::from([some]);
                 parts.extend(self.at_most_one(&leaves));
@@ -803,7 +878,7 @@ impl Encoding {
                     for (bound, b) in self.bindings(formal) {
                         let triggered = self.triggered(formal, &b);
                         for (target, facts) in self.targets(formal, &b) {
-                            if facts.iter().any(names) {
+                            if facts.iter().any(|(_, fact)| names(fact)) {
                                 let all = Vec::from([present, bound, triggered, target]);
                                 released.push(self.and(all));
                             }
@@ -1227,7 +1302,7 @@ pub(crate) mod tests {
                             pool.push(Formal {
                                 components,
                                 scope: scope.clone(),
-                                trigger: trigger.map(s),
+                                trigger: trigger.map(|t| Trigger::Event(s(t))),
                                 negated,
                                 response: Vec::from([response.clone()]),
                                 quantifier: Quantifier::Some,
@@ -1441,7 +1516,7 @@ pub(crate) mod tests {
                         pool.push(Formal {
                             components: Vec::new(),
                             scope: scope.clone(),
-                            trigger: trigger.map(s),
+                            trigger: trigger.map(|t| Trigger::Event(s(t))),
                             negated,
                             response: Vec::from([response.clone()]),
                             quantifier: Quantifier::Some,
@@ -1453,6 +1528,7 @@ pub(crate) mod tests {
                                 },
                                 scope: scope_reach.clone(),
                                 response: response_reach.clone(),
+                                argument: None,
                             },
                         });
                     }
@@ -1512,6 +1588,222 @@ pub(crate) mod tests {
     #[test]
     fn the_frame_agrees_with_the_evaluator_on_trees() {
         frames_agree(&tree_groups(), tree_universe(), tree_pool(), &tree_slots());
+    }
+
+    /// Two car slots of a bank, each absent or in its `cars`.
+    pub(crate) fn car_slots() -> Slots {
+        let src = "object Bank { has cars: Car[]\n send(Car)\n refuse()\n on call() }\n\
+                   object Car { status = I | B\n on arrive() }";
+        let (spec, _) = entail_dsl::parse(src);
+        let kinds = crate::kinds(&spec.definitions, &spec.refinements);
+        let optional = crate::optional(&spec.definitions);
+        crate::slots(&kinds, &optional, &BTreeSet::new(), 2).unwrap()
+    }
+
+    /// The cars' one group, `status`: `I` or `B`.
+    pub(crate) fn car_groups() -> Vec<Group> {
+        Vec::from([Group {
+            subject: s("Car"),
+            name: s("status"),
+            values: Vec::from([s("I"), s("B")]),
+            constant: false,
+        }])
+    }
+
+    /// The bank sends `car`, an instance or the kind.
+    pub(crate) fn send(car: &str) -> Fact {
+        Fact::Action {
+            system: s("Bank"),
+            action: s("send"),
+            object: Some(s(car)),
+        }
+    }
+
+    /// The bank refuses.
+    pub(crate) fn refuse() -> Fact {
+        Fact::Action {
+            system: s("Bank"),
+            action: s("refuse"),
+            object: None,
+        }
+    }
+
+    /// Every step of a bank with up to two cars: where each sits, each
+    /// one's status at both ticks, whether the bank sends each and
+    /// refuses, and the event, `Bank.call` or `Car.arrive` with the car
+    /// that receives it. 13 bits, judged or not.
+    pub(crate) fn car_universe() -> Vec<Trace> {
+        let cars = || {
+            Some(Parent {
+                owner: s("Bank"),
+                list: s("cars"),
+            })
+        };
+        let names = ["Car 1", "Car 2"];
+        let mut universe = Vec::new();
+        for tree in [
+            [None, None],
+            [cars(), None],
+            [None, cars()],
+            [cars(), cars()],
+        ] {
+            for mask in 0u32..1 << 11 {
+                let bit = |i: usize| mask >> i & 1 == 1;
+                let value = |i: usize| if bit(i) { "B" } else { "I" };
+                let mut trace = Trace {
+                    components: BTreeSet::new(),
+                    slots: BTreeMap::from([(s("Car"), tree.to_vec())]),
+                    ticks: vec![BTreeSet::new(); 2],
+                };
+                for (i, name) in names.iter().enumerate() {
+                    trace.ticks[PRE].insert(of(name, value(i)));
+                    trace.ticks[POST].insert(of(name, value(2 + i)));
+                    if bit(4 + i) {
+                        trace.ticks[POST].insert(send(name));
+                    }
+                    if bit(6 + i) {
+                        trace.ticks[POST].insert(Fact::Receives(s(name)));
+                    }
+                }
+                let facts = [refuse(), event("Bank.call"), event("Car.arrive")];
+                for (i, fact) in facts.into_iter().enumerate() {
+                    if bit(8 + i) {
+                        trace.ticks[POST].insert(fact);
+                    }
+                }
+                universe.push(trace);
+            }
+        }
+        universe
+    }
+
+    /// Every requirement over [`car_universe`] that `formalize` could
+    /// give: triggered by an event, by sending a car, which it binds, or by
+    /// refusing; with a `while` state of the bound car or over cars; and a
+    /// state of the bound car or each car, or the bank's action, with the
+    /// bound car or one, some, or each car as its argument.
+    pub(crate) fn car_pool() -> Vec<Formal> {
+        let cars = |quantifier| {
+            Some(Reach {
+                kinds: Vec::from([s("Car")]),
+                quantifier: Some(quantifier),
+                scope: None,
+            })
+        };
+        let triggers = [
+            (None, false),
+            (Some(Trigger::Event(s("Bank.call"))), false),
+            (Some(Trigger::Event(s("Car.arrive"))), true),
+            (Some(Trigger::Action(Vec::from([send("Car")]))), true),
+            (Some(Trigger::Action(Vec::from([refuse()]))), false),
+        ];
+        // Each scope, whether it names the bound car, and its reach.
+        let scopes = [
+            (Vec::new(), false, Vec::new()),
+            (
+                Vec::from([Vec::from([of("Car", "I")])]),
+                true,
+                Vec::from([None]),
+            ),
+            (
+                Vec::from([Vec::from([of("Car", "I")])]),
+                false,
+                Vec::from([cars(Quantifier::Some)]),
+            ),
+            (
+                Vec::from([Vec::from([of("Car", "B")])]),
+                false,
+                Vec::from([cars(Quantifier::Each)]),
+            ),
+        ];
+        // Each response, whether it names the bound car, its reach, and
+        // its argument's reach and quantifier.
+        let some = Quantifier::Some;
+        let responses = [
+            (of("Car", "B"), true, None, None, some),
+            (of("Car", "I"), false, cars(Quantifier::Each), None, some),
+            (send("Car"), true, None, None, some),
+            (refuse(), false, None, None, some),
+            (
+                send("Car"),
+                false,
+                None,
+                cars(Quantifier::One),
+                Quantifier::One,
+            ),
+            (send("Car"), false, None, cars(Quantifier::Some), some),
+            (
+                send("Car"),
+                false,
+                None,
+                cars(Quantifier::Each),
+                Quantifier::Each,
+            ),
+        ];
+        let mut pool = Vec::new();
+        for (trigger, by_trigger) in &triggers {
+            for (scope, scope_binds, scope_reach) in &scopes {
+                for (response, response_binds, response_reach, argument, quantifier) in &responses {
+                    for negated in [false, true] {
+                        let action = matches!(response, Fact::Action { .. });
+                        if (trigger.is_none() && action && !negated)
+                            || (negated && argument.is_some())
+                        {
+                            continue;
+                        }
+                        let binds = *by_trigger || *scope_binds || *response_binds;
+                        pool.push(Formal {
+                            components: Vec::new(),
+                            scope: scope.clone(),
+                            trigger: trigger.clone(),
+                            negated,
+                            response: Vec::from([response.clone()]),
+                            quantifier: *quantifier,
+                            reach: crate::formal::Reaches {
+                                bound: if binds {
+                                    Vec::from([s("Car")])
+                                } else {
+                                    Vec::new()
+                                },
+                                scope: scope_reach.clone(),
+                                response: response_reach.clone(),
+                                argument: argument.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        pool
+    }
+
+    #[test]
+    fn the_encoding_agrees_with_the_evaluator_on_action_triggers() {
+        let pool = car_pool();
+        assert!(pool.len() > 150, "{}", pool.len());
+        let universe = car_universe();
+        agrees(&car_groups(), &universe, &pool, &car_slots());
+        // Each requirement with an action trigger or a quantified argument
+        // applies on some steps, and for most, some of those meet it and
+        // some break it, so the comparison is not trivial.
+        let groups = car_groups();
+        let judged: Vec<&Trace> = universe.iter().filter(|t| judged(&groups, t)).collect();
+        let new: Vec<&Formal> = pool
+            .iter()
+            .filter(|f| matches!(f.trigger, Some(Trigger::Action(_))) || f.reach.argument.is_some())
+            .collect();
+        let mut both = 0;
+        for &formal in &new {
+            let verdicts: BTreeSet<bool> = judged
+                .iter()
+                .filter(|t| applies(formal, t))
+                .map(|t| evaluate(formal, &groups, t) == Verdict::Holds)
+                .collect();
+            assert!(!verdicts.is_empty(), "{formal:?}");
+            both += usize::from(verdicts.len() == 2);
+        }
+        assert!(both * 4 > new.len() * 3, "{both} of {}", new.len());
+        frames_agree(&car_groups(), universe, pool, &car_slots());
     }
 
     /// `T`'s groups where a value has kinds: `Mode`, whose value `On` has
@@ -1582,7 +1874,7 @@ pub(crate) mod tests {
                         pool.push(Formal {
                             components: Vec::new(),
                             scope: scope.clone(),
-                            trigger: trigger.map(s),
+                            trigger: trigger.map(|t| Trigger::Event(s(t))),
                             negated,
                             response: response.clone(),
                             quantifier: *quantifier,
@@ -1695,7 +1987,7 @@ pub(crate) mod tests {
             components: Vec::new(),
             scope: Vec::new(),
             trigger: match e {
-                Fact::Event(name) => Some(name),
+                Fact::Event(name) => Some(Trigger::Event(name)),
                 _ => None,
             },
             negated: true,
@@ -1764,7 +2056,7 @@ pub(crate) mod tests {
         let formal = Formal {
             components: Vec::from([s("D")]),
             scope: Vec::from([Vec::from([state("On")])]),
-            trigger: Some(s("E")),
+            trigger: Some(Trigger::Event(s("E"))),
             negated: false,
             response: Vec::from([Fact::Action {
                 system: s("T"),
@@ -1828,7 +2120,7 @@ pub(crate) mod tests {
         let formal = Formal {
             components: Vec::new(),
             scope: Vec::new(),
-            trigger: Some(s("E")),
+            trigger: Some(Trigger::Event(s("E"))),
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,
@@ -1864,7 +2156,7 @@ pub(crate) mod tests {
         let formal = Formal {
             components: Vec::new(),
             scope: Vec::from([Vec::from([state("On")])]),
-            trigger: Some(s("E")),
+            trigger: Some(Trigger::Event(s("E"))),
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,

@@ -115,7 +115,7 @@ pub fn vacuity<S: Solver>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::formal::Formal;
+    use crate::formal::{Formal, Trigger};
     use crate::smt::tests::{event, groups, judged, pool, state, universe, x};
     use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::string::ToString;
@@ -390,7 +390,7 @@ pub(crate) mod tests {
         let change = Formal {
             components: Vec::new(),
             scope: Vec::from([Vec::from([state("Off")])]),
-            trigger: Some("E".to_string()),
+            trigger: Some(Trigger::Event("E".to_string())),
             negated: false,
             response: Vec::from([state("On")]),
             quantifier: Quantifier::Some,
@@ -455,7 +455,7 @@ pub(crate) mod tests {
         let formal = Formal {
             components: Vec::new(),
             scope: Vec::new(),
-            trigger: Some("E".to_string()),
+            trigger: Some(Trigger::Event("E".to_string())),
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,

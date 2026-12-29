@@ -1,0 +1,13 @@
+// Which car the dispatcher sends to a call. It says nothing about what
+// being sent does to a car; the car's own spec says that.
+import lifts
+subject Dispatcher
+object Car
+object Floor
+
+requirement LIFT-001 { while some Car is Idle when Floor.call the Dispatcher shall send one Car }
+
+// Busy and out-of-service cars alike, through the refinement of `Unavailable`.
+requirement LIFT-002 { while Car is Unavailable the Dispatcher shall not send Car }
+
+requirement LIFT-003 { while each Car is Unavailable when Floor.call the Dispatcher shall refuse }

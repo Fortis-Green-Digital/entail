@@ -421,9 +421,11 @@ impl Query<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Trigger;
     use crate::smt::tests::{
-        event, groups, judged, kind_groups, kind_pool, kind_universe, pool, state, tree_groups,
-        tree_pool, tree_slots, tree_universe, universe, x,
+        car_groups, car_pool, car_slots, car_universe, event, groups, judged, kind_groups,
+        kind_pool, kind_universe, pool, state, tree_groups, tree_pool, tree_slots, tree_universe,
+        universe, x,
     };
     use crate::solve::tests::{Brute, Fixed, Named};
     use alloc::string::ToString;
@@ -578,7 +580,7 @@ mod tests {
         let slots = tree_slots();
         let pool: Vec<Formal> = tree_pool()
             .into_iter()
-            .filter(|f| f.trigger.as_deref() != Some("Drive.sync"))
+            .filter(|f| f.trigger.as_ref().and_then(Trigger::event) != Some("Drive.sync"))
             .collect();
         let on = (&slots, "Folder.lock");
         let found = conflicts_agree(
@@ -588,6 +590,24 @@ mod tests {
             &products,
             on,
             (7, 23),
+        );
+        assert!(found > 10, "{found}");
+    }
+
+    #[test]
+    fn finds_a_conflict_over_action_triggers_exactly_when_one_exists() {
+        // What sending a car does to it is the system's choice, made with
+        // the sending, so no action trigger gets a query of its own.
+        let products = [BTreeSet::new()];
+        let slots = car_slots();
+        let pool = car_pool();
+        let found = conflicts_agree(
+            &car_groups(),
+            &car_universe(),
+            &pool,
+            &products,
+            (&slots, "Bank.call"),
+            (3, 29),
         );
         assert!(found > 10, "{found}");
     }
@@ -675,7 +695,7 @@ mod tests {
         Formal {
             components: Vec::new(),
             scope: scope.iter().map(|fact| Vec::from([fact.clone()])).collect(),
-            trigger: trigger.map(s),
+            trigger: trigger.map(|t| Trigger::Event(s(t))),
             negated,
             response: Vec::from([response]),
             quantifier: Quantifier::Some,

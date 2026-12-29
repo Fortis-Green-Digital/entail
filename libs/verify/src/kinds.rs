@@ -22,7 +22,8 @@ pub struct Kinds {
     values: BTreeMap<String, Vec<String>>,
     /// The enums that type each object's state groups, in source order.
     typed: BTreeMap<String, Vec<String>>,
-    /// The enum each action takes, by its object and name.
+    /// The type each action takes, an enum, an object, or a union, by
+    /// its object and name.
     takes: BTreeMap<(String, String), String>,
     /// The objects an owning list holds, directly or through a union:
     /// the kinds, which have instances.
@@ -31,6 +32,8 @@ pub struct Kinds {
     unions: BTreeMap<String, Vec<String>>,
     /// Each object's events.
     events: BTreeSet<(String, String)>,
+    /// Each object's actions.
+    actions: BTreeSet<(String, String)>,
     /// Each owning list, in source order: its owner, its name, and the
     /// objects it holds.
     lists: Vec<(String, String, Vec<String>)>,
@@ -103,11 +106,30 @@ impl Kinds {
         &self.lists
     }
 
+    /// Whether `object`'s action `name` takes an object or a union, so
+    /// its argument names instances or single objects, not values.
+    pub fn takes_instances(&self, object: &str, name: &str) -> bool {
+        let key = (String::from(object), String::from(name));
+        self.takes
+            .get(&key)
+            .is_some_and(|t| !self.values.contains_key(t))
+    }
+
+    /// Whether `object` declares the action `name`.
+    pub fn acts(&self, object: &str, name: &str) -> bool {
+        self.actions
+            .contains(&(String::from(object), String::from(name)))
+    }
+
     /// The first of the objects `name` stands for that receives `event`,
-    /// or, when none does, the first of them.
+    /// or does it when it is an action, or, when none does, the first of
+    /// them.
     pub fn receiver(&self, name: &str, event: &str) -> String {
         let objects = self.objects(name);
-        let declares = |o: &&String| self.events.contains(&((*o).clone(), String::from(event)));
+        let declares = |o: &&String| {
+            let key = ((*o).clone(), String::from(event));
+            self.events.contains(&key) || self.actions.contains(&key)
+        };
         let found = objects.iter().find(declares).or(objects.first());
         found.cloned().unwrap_or_else(|| String::from(name))
     }
@@ -168,9 +190,12 @@ pub fn kinds<'a>(
                             let typed = found.typed.entry(name.clone()).or_default();
                             typed.push(e.text.clone());
                         }
-                        PropertyKind::Action(Some(e)) => {
+                        PropertyKind::Action(argument) => {
                             let key = (name.clone(), property.name.text.clone());
-                            found.takes.insert(key, e.text.clone());
+                            if let Some(e) = argument {
+                                found.takes.insert(key.clone(), e.text.clone());
+                            }
+                            found.actions.insert(key);
                         }
                         PropertyKind::Event => {
                             let key = (name.clone(), property.name.text.clone());
@@ -280,7 +305,7 @@ mod tests {
             "union Item = Folder | File\n\
              object Drive { has items: Item[]\n on sync() }\n\
              object Folder { has items: Item[]\n on lock() }\n\
-             object File { on edit()\n on lock() }\n\
+             object File { on edit()\n on lock()\n zip() }\n\
              object Shelf { has cars: Car }\nobject Car { on go() }\n\
              object User { }\nobject Door { allowed: User[] }",
         );
@@ -315,5 +340,15 @@ mod tests {
         assert_eq!(kinds.receiver("Item", "lock"), "Folder");
         assert_eq!(kinds.receiver("Item", "ghost"), "Folder");
         assert_eq!(kinds.receiver("Drive", "lock"), "Drive");
+        // An action's object is its receiver too, for an action trigger.
+        assert_eq!(kinds.receiver("Item", "zip"), "File");
+        assert!(kinds.acts("File", "zip"));
+        assert!(!kinds.acts("File", "edit") && !kinds.acts("Folder", "zip"));
+        let kinds = parsed(
+            "enum Car = Sedan\nobject Bank { send(Car)\n log(Car)\n park(Spot) }\n\
+                            union Spot = North\nobject North {}\nobject Bank { send(Car) }",
+        );
+        assert!(kinds.takes_instances("Bank", "park"));
+        assert!(!kinds.takes_instances("Bank", "log") && !kinds.takes_instances("Bank", "ghost"));
     }
 }

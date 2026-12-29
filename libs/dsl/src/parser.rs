@@ -716,7 +716,14 @@ where
             )
         });
     let and = just(keyword(Keyword::And));
-    // `event`, or `Owner.event` for another object's.
+    // `event`, or `Owner.event` for another object's, then the bare
+    // argument of an action, as in `Dispatcher.send Car`. A response
+    // starts with `the` or a quantifier, so a name here is the argument,
+    // unless `shall` follows it: then it is a response that lacks `the`,
+    // reported at the name.
+    let argument = name
+        .labelled(ARGUMENT_NAME)
+        .and_is(name.then(just(keyword(Keyword::Shall))).not());
     let event_name = name
         .labelled(EVENT_NAME)
         .then(
@@ -724,14 +731,17 @@ where
                 .ignore_then(name.labelled(EVENT_NAME))
                 .or_not(),
         )
-        .map(|(first, second)| match second {
+        .then(argument.or_not())
+        .map(|((first, second), argument)| match second {
             Some(name) => EventName {
                 owner: Some(first),
                 name,
+                argument,
             },
             None => EventName {
                 owner: None,
                 name: first,
+                argument,
             },
         });
     // Clauses parse in any order and number, so `requirement` can say what
@@ -1465,6 +1475,23 @@ mod tests {
         };
         assert_eq!(at(src, &event.name), "SensorFault");
         assert_eq!(req.states.len(), 1);
+
+        // An action trigger's argument follows it bare, before the response.
+        let src = "requirement A { when Dispatcher.send Car the Car shall be Busy }";
+        let Some(Trigger::When(event)) = &one(src).trigger else {
+            panic!("{src}");
+        };
+        let owner = event.owner.as_ref().map(|o| at(src, o));
+        let argument = event.argument.as_ref().map(|a| at(src, a));
+        assert_eq!(
+            (owner, at(src, &event.name), argument),
+            (Some("Dispatcher"), "send", Some("Car"))
+        );
+        let src = "requirement A { if refuse then each Car shall be Idle }";
+        let Some(Trigger::If(event)) = &one(src).trigger else {
+            panic!("{src}");
+        };
+        assert_eq!((event.owner.clone(), event.argument.clone()), (None, None));
     }
 
     /// Parses `src`, which must hold one requirement that does not parse,

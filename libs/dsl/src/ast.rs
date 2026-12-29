@@ -293,11 +293,15 @@ impl Trigger {
     }
 }
 
-/// `event`, the subject's own, or `Owner.event`, another object's.
+/// `event`, the subject's own, or `Owner.event`, another object's; or an
+/// action in the same step, as in `Dispatcher.send Car`, with its argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventName {
     pub owner: Option<Text>,
     pub name: Text,
+    /// The argument after it, bare: a kind, an object, or a value. Only an
+    /// action that takes one has it.
+    pub argument: Option<Text>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

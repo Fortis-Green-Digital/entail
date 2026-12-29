@@ -45,7 +45,9 @@ fuzz/           `check_file` fuzz target: properties of check_source on one
                 file, a counting allocator, committed seeds, a dictionary
 examples/       example projects, each with entail.toml, ontology/, specs/:
                 thermostat/ shows singletons and an optional component;
-                drive/ shows folders and files that nest, through lists
+                drive/ shows folders and files that nest, through lists;
+                lifts/ shows an action that takes a car, and the
+                requirement that sending a car triggers
 editors/entail/ a TextMate grammar for syntax highlighting, packaged as a
                 VS Code extension that JetBrains IDEs load as a TextMate
                 bundle; keep its keywords in step with the lexer. The
@@ -162,12 +164,22 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   is present, an event of a kind has exactly one present receiver of it
   (`Fact::Receives`), and every quantifier, scope, one-value check, and
   frame covers present slots only, so an absent slot's facts are never
-  read. A requirement binds its trigger's receiver when that is a kind's
-  event, and otherwise each present instance of the first kind a bare
-  name or a scope's `of` gives, a union narrowed to an object of it that
-  a later one names, as `entail check` reads it (`Formal.reach.bound`).
-  A short trigger names an event of the file's subject, so `formalize`
-  takes it. `child`, `descendant`, `parent`, and
+  read. A trigger is an event (`Trigger::Event`) or an action the
+  system does in the same step, as in `when Dispatcher.send Car`
+  (`Trigger::Action`), whose argument is written bare. A requirement
+  binds its trigger's receiver when that is a kind's event; an action
+  trigger's argument when that is a kind, or else its actor when that
+  is one, each present instance in turn, applying to those the action
+  is done with or by; and otherwise each present instance of the first
+  kind a bare name or a scope's `of` gives, a union narrowed to an
+  object of it that a later one names, the response's bare argument
+  last, as `entail check` reads it (`Formal.reach.bound`). A trigger
+  whose actor and argument are both kinds is flagged. A short trigger
+  names an event or action of the file's subject, so `formalize` takes
+  it. An action's argument may be a kind's instance: bare, the bound
+  one; or with `some`, `each`, or `one` (`Formal.reach.argument`), any
+  present instance, which the quantifier counts as it counts a value's
+  leaves; `shall not` takes no quantifier, and a single object none. `child`, `descendant`, `parent`, and
   `ancestor` reach from the bound instance or a single object. The frame
   holds per instance. `evaluate` reports a step with two events
   (`TwoEvents`), a group without exactly one value at a tick
@@ -219,14 +231,21 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   vacuously, or the product lacks its components. The CLI asks it in every
   product, except for requirements in a conflict and in a product whose
   invariants no state meets; a requirement whose own event conflicts in
-  a product, and that the solver finds can never apply there, is
-  reported as not checked, because the conflict may be why. When the
+  a product, or whose triggering action a requirement in a conflict
+  there names, and that the solver finds can never apply there, is
+  reported as not checked, because the conflict may be why. An action
+  trigger is the system's choice, made with its post-state, so it gets
+  no `conflict` query, `events` leaves it out, and the query never
+  asserts it false as a rival event. When the
   solver cannot decide, no conflict was found but none was proven, which
   is a warning. The SMT encoding (`Encoding`) is tested against
   `evaluate`, never ported from another formula: its tests enumerate
   every step over two groups, two events, an action, and a component, and
   compare each requirement of a pool, and `conflict`'s tests compare it
-  with a brute-force search over the same steps. Equal nodes are built
+  with a brute-force search over the same steps. Smaller universes add
+  values with kinds, trees of two folder slots, and a bank of two car
+  slots with `send(Car)`, `refuse()`, and an event of each, for action
+  triggers and quantified arguments. Equal nodes are built
   once, `and`, `or`, and `not` fold constants as they are built, and
   `smt_lib` prints only what the assertions reach, so a query that pins
   one side of a step keeps only the formula over the other side. Every
@@ -253,8 +272,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   (rowan) until an LSP or formatter is a goal.
 - **The ontology is objects, enums, and components.** An object lists
   its properties in one block: `mode = Idle | Heating` and `health:
-  Health` are state groups, `heat()` and `log(Message)` are actions,
-  which take at most one value of an enum, `on reading()` is an event
+  Health` are state groups, `heat()`, `log(Message)`, and `send(Car)`
+  are actions, which take at most one argument, a value of an enum or
+  an instance of an object or a union, `on reading()` is an event
   the object receives, and `has display?: Display` is a component, which
   `?` makes optional. Objects, enums, and unions share one namespace
   across the project; property names are scoped by their object and values by
@@ -497,6 +517,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 (cd examples/thermostat && cargo run --release -p entail -- verify)  # needs z3 on PATH
 (cd examples/thermostat && cargo run --release -p entail -- verify --format json --timeout 30)
 (cd examples/drive && cargo run --release -p entail -- verify --slots 2)  # every tree up to 2 of each
+(cd examples/lifts && cargo run --release -p entail -- verify)  # who sends which car
 (cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the

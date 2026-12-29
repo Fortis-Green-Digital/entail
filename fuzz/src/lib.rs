@@ -329,6 +329,7 @@ mod tests {
             trigger: Some(Trigger::When(EventName {
                 owner: Some(term("O")),
                 name: term("E"),
+                argument: None,
             })),
             system: term("H"),
             reach: Reach::default(),

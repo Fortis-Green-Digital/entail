@@ -147,7 +147,7 @@
       }
     },
     "trigger": {
-      "comment": "`when reading`, or `if Thermostat.sensorFault then`: the event, and the object that receives it.",
+      "comment": "`when reading`, `if Thermostat.sensorFault then`, or `when Dispatcher.send Car`: the event or action, and the object that receives or does it.",
       "match": "(?<![A-Za-z0-9_-])(when|if)(?![A-Za-z0-9_-])\\s+(?:([A-Za-z][A-Za-z0-9_-]*)\\s*(\\.)\\s*)?(?!(?:the|is)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*)",
       "captures": {
         "1": { "name": "keyword.control.conditional.entail" },

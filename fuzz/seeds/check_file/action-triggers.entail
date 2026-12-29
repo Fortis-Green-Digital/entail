@@ -1,0 +1,34 @@
+enum Status = Idle | Unavailable
+enum Status.Unavailable = Busy | OutOfService
+object Dispatcher {
+  has cars: Car[]
+  has floors: Floor[]
+  send(Car)
+  refuse()
+}
+object Car {
+  status: Status
+  tow(Car)
+  on arrive()
+}
+object Floor {
+  on call()
+}
+subject Car
+object Dispatcher
+object Floor
+requirement LIFT-001 { when Dispatcher.send Car the Car shall be Busy }
+requirement LIFT-002 { while Car is Busy when arrive the Car shall be Idle }
+requirement LIFT-003 { when Car.tow Car the Car shall be Busy }
+requirement LIFT-004 { when Floor.call Car the Car shall be Idle }
+requirement LIFT-005 { when Dispatcher.send the Car shall be Busy }
+requirement LIFT-006 { when Dispatcher.send Car Car shall be Busy }
+requirement LIFT-007 { if Dispatcher.refuse then each Car shall be Idle }
+enum Sort = Car | Bike
+object Bank {
+  log(Sort)
+  park(Spot)
+}
+union Spot = North | South
+object North {}
+object South {}

@@ -176,6 +176,7 @@ pub(crate) fn check(files: &[File]) -> (Vec<Found>, Vec<Linked>) {
     names.found.extend(ontology.cycles());
     ontology.walk();
     ontology.hold();
+    names.found.extend(ontology.argued_kinds());
     for (source, file) in files.iter().enumerate() {
         names.file(source, file, &ontology);
     }
@@ -297,6 +298,9 @@ struct Ontology<'a> {
     /// index, with the index of the enum or object its type names, if it
     /// names one of the right kind.
     properties: BTreeMap<(usize, &'a str), (&'a Property, Option<usize>)>,
+    /// The object or union each action that takes one takes, by its
+    /// object and name, as in `send(Car)`.
+    taken: BTreeMap<(usize, &'a str), Target>,
     /// The values of each object's own state groups, `mode = A | B`.
     inline: BTreeMap<(usize, &'a str), &'a Text>,
     /// The values of each object's `const` groups of its own values, and
@@ -384,8 +388,15 @@ impl<'a> Ontology<'a> {
                     component
                 }
                 PropertyKind::Action(Some(reference)) => {
-                    let label = "an action takes a value of an enum";
-                    names.enumeration(source, reference, label, self)
+                    let label = "an action takes a value of an enum, or an object";
+                    match names.taken(source, reference, label, self) {
+                        Some(Ok(e)) => Some(e),
+                        Some(Err(target)) => {
+                            self.taken.insert((object, name.text.as_str()), target);
+                            None
+                        }
+                        None => None,
+                    }
                 }
                 PropertyKind::List {
                     element: reference,
@@ -1016,6 +1027,34 @@ impl<'a> Ontology<'a> {
     }
 
     /// `object`'s property `name`, and what its type resolved to.
+    /// Flags each value of an enum an action takes that is spelled like a
+    /// kind, once per enum, at the value: the verifier could not tell
+    /// doing the action with the value from doing it to an instance.
+    fn argued_kinds(&self) -> Vec<Found> {
+        let mut taken = BTreeSet::new();
+        for &(property, e) in self.properties.values() {
+            if let (PropertyKind::Action(Some(_)), Some(e)) = (&property.kind, e) {
+                taken.insert(e);
+            }
+        }
+        let mut found = Vec::new();
+        for e in taken {
+            for &(source, value) in &self.tree[e] {
+                let kind = self.object_index.get(value.text.as_str());
+                if kind.is_some_and(|&o| self.held[o].is_some()) {
+                    let message = format!(
+                        "`{}` is a value an action takes, and also a kind",
+                        value.text
+                    );
+                    let label = "rename the value, so an action done with it cannot be read as \
+                                 one done to an instance";
+                    found.push((source, at(value, message, label, Vec::new())));
+                }
+            }
+        }
+        found
+    }
+
     fn property(&self, object: usize, name: &str) -> Option<(&'a Property, Option<usize>)> {
         self.properties.get(&(object, name)).copied()
     }
@@ -1204,6 +1243,31 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// What an action's argument type `reference` in `file` names, if it
+    /// names an enum, as its index, or an object or a union.
+    fn taken(
+        &mut self,
+        file: usize,
+        reference: &Text,
+        label: &str,
+        ontology: &Ontology,
+    ) -> Option<Result<usize, Target>> {
+        let kinds = ["enum", "object", "union"];
+        let (_, definition) = self.resolve(file, reference, &kinds, label)?;
+        let name = definition.name().text.as_str();
+        match definition {
+            Definition::Enum(_) => ontology.enum_index.get(name).copied().map(Ok),
+            Definition::Union(_) => ontology
+                .union_index
+                .get(name)
+                .map(|&u| Err(Target::Union(u))),
+            Definition::Object(_) => ontology
+                .object_index
+                .get(name)
+                .map(|&o| Err(Target::Object(o))),
+        }
+    }
+
     /// The enum `reference` in `file` names, as its index, if it is one.
     fn enumeration(
         &mut self,
@@ -1358,9 +1422,27 @@ impl<'a> Names<'a> {
                 }
             };
             if let Some(owner) = owner {
-                self.event(file, owner, event, ontology);
-                if ontology.held[owner].is_some() {
-                    needs.bound = Some((Target::Object(owner), &event.name, true));
+                // An action trigger binds its argument when that is a
+                // kind, and otherwise, as an event does, its object.
+                let argument = self.event(context, &mut needs, owner, event, ontology);
+                let argument = argument
+                    .filter(|&t| ontology.is_kind(t))
+                    .zip(event.argument.as_ref());
+                let actor = ontology.held[owner].is_some();
+                match argument {
+                    Some((_, text)) if actor => {
+                        let name = &event.name.text;
+                        let message = format!("`{name}` would bind two instances");
+                        let label = "a trigger binds one instance, and the object doing \
+                                     this action and its argument are both kinds";
+                        self.found
+                            .push((file, at(text, message, label, Vec::new())));
+                    }
+                    Some((target, text)) => needs.bound = Some((target, text, true)),
+                    None if actor => {
+                        needs.bound = Some((Target::Object(owner), &event.name, true));
+                    }
+                    None => {}
                 }
             }
         }
@@ -1414,9 +1496,17 @@ impl<'a> Names<'a> {
         let negated = requirement.negated;
         match &requirement.response {
             Response::Action { action, object } => {
-                let kinds = self.action(file, subject, system, action, object.as_ref(), ontology);
-                if let Some(object) = object {
-                    self.quantified(file, negated, object, kinds, false);
+                let argument =
+                    self.action(file, subject, system, action, object.as_ref(), ontology);
+                match (argument, object) {
+                    (Some(Argument::Object(target)), Some(object)) => {
+                        self.instances(context, &mut needs, negated, object, target, ontology);
+                    }
+                    (Some(Argument::Value(kinds)), Some(object)) => {
+                        self.quantified(file, negated, object, kinds, false);
+                    }
+                    (None, Some(object)) => self.quantified(file, negated, object, None, false),
+                    (_, None) => {}
                 }
             }
             Response::State(written) => {
@@ -1470,9 +1560,9 @@ impl<'a> Names<'a> {
     ) -> Option<usize> {
         let name = &event.name;
         let declares = |&&object: &&usize| {
-            ontology
-                .property(object, &name.text)
-                .is_some_and(|(p, _)| matches!(p.kind, PropertyKind::Event))
+            ontology.property(object, &name.text).is_some_and(|(p, _)| {
+                matches!(p.kind, PropertyKind::Event | PropertyKind::Action(_))
+            })
         };
         let mut found = line.iter().filter(declares);
         let Some(&first) = found.next() else {
@@ -1582,7 +1672,7 @@ impl<'a> Names<'a> {
         let label =
             format!("a requirement binds one instance; write `each {name}` or `some {name}`");
         let what = if trigger {
-            "the trigger binds the instance that receives it"
+            "the trigger binds the instance that receives it, or that its action is done with"
         } else {
             "the instance it binds"
         };
@@ -1872,27 +1962,56 @@ impl<'a> Names<'a> {
             .push((file, at(reference, message, label, places)));
     }
 
-    /// Checks that `event` is an event of `owner`.
+    /// Checks that `event` is an event of `owner`, or an action of it with
+    /// the argument it takes, if any. Returns the object or union the
+    /// argument names, when it names one.
     fn event(
         &mut self,
-        file: usize,
+        context: &Context,
+        needs: &mut Needs<'a>,
         owner: usize,
-        event: &entail_dsl::EventName,
+        event: &'a entail_dsl::EventName,
         ontology: &Ontology,
-    ) {
+    ) -> Option<Target> {
+        let file = context.file;
         let name = &event.name;
         let (source, object) = ontology.objects[owner];
         match ontology.property(owner, &name.text) {
-            Some((property, _)) => {
+            Some((property, takes)) => {
                 self.link(file, name, source, &property.name);
-                if matches!(property.kind, PropertyKind::Event) {
-                    return;
+                match (&property.kind, &event.argument) {
+                    (PropertyKind::Event, None) => {}
+                    (PropertyKind::Event, Some(argument)) => {
+                        let message =
+                            format!("`{}` is an event, which takes no argument", name.text);
+                        let defined_here = vec![related(source, &property.name, "defined here")];
+                        self.found
+                            .push((file, at(argument, message, "remove this", defined_here)));
+                    }
+                    (PropertyKind::Action(_), argument) => {
+                        let argument = argument.as_ref();
+                        let taken = (owner, property, takes);
+                        let found = self.argument(file, taken, name, argument, ontology);
+                        let (Some(Argument::Object(target)), Some(text)) = (found, argument) else {
+                            return None;
+                        };
+                        self.named(context, text, target, ontology);
+                        self.needs(file, needs, target, text, ontology);
+                        return Some(target);
+                    }
+                    _ => {
+                        let message = format!(
+                            "`{}` is {}, not an event or action",
+                            name.text,
+                            what(property)
+                        );
+                        let label = "a trigger names an event, declared with `on` in its \
+                                     object's block, or an action";
+                        let defined_here = vec![related(source, &property.name, "defined here")];
+                        self.found
+                            .push((file, at(name, message, label, defined_here)));
+                    }
                 }
-                let message = format!("`{}` is {}, not an event", name.text, what(property));
-                let label = "a trigger names an event, declared with `on` in its object's block";
-                let defined_here = vec![related(source, &property.name, "defined here")];
-                self.found
-                    .push((file, at(name, message, label, defined_here)));
             }
             None => {
                 let (message, label) = match &event.owner {
@@ -1900,13 +2019,18 @@ impl<'a> Names<'a> {
                         format!("`{}` is not an event of this file's subject", name.text),
                         format!(
                             "declare it with `on {0}()` in the subject's block, or write \
-                             `Owner.{0}` for another object's event",
+                             `Owner.{0}` for another object's event or action",
                             name.text
                         ),
                     ),
                     Some(reference) => (
-                        format!("`{}` is not an event of `{}`", name.text, reference.text),
-                        "expected an event declared with `on` in its object's block".to_string(),
+                        format!(
+                            "`{}` is not an event or action of `{}`",
+                            name.text, reference.text
+                        ),
+                        "expected an event declared with `on` in its object's block, or an \
+                         action"
+                            .to_string(),
                     ),
                 };
                 let defined_here =
@@ -1915,6 +2039,53 @@ impl<'a> Names<'a> {
                     .push((file, at(name, message, &label, defined_here)));
             }
         }
+        None
+    }
+
+    /// Checks `value`, an action's argument that names `target`: a bare
+    /// kind is the instance the requirement binds, and a quantifier
+    /// reaches others, except after `shall not`; a single object takes
+    /// none.
+    fn instances(
+        &mut self,
+        context: &Context,
+        needs: &mut Needs<'a>,
+        negated: bool,
+        value: &'a Value,
+        target: Target,
+        ontology: &Ontology,
+    ) {
+        let file = context.file;
+        let name = &value.name;
+        self.named(context, name, target, ontology);
+        self.needs(file, needs, target, name, ontology);
+        let kind = ontology.is_kind(target);
+        let Some((quantifier, span)) = &value.quantifier else {
+            if kind {
+                self.bind(file, needs, target, name, ontology);
+            }
+            return;
+        };
+        let word = quantifier.word();
+        let (message, label) = if !kind {
+            let message = format!("`{}` is one object, so it takes no quantifier", name.text);
+            (message, format!("remove `{word}`"))
+        } else if negated {
+            let label = format!(
+                "remove `{word}`: `shall not` rules out each `{}` it binds",
+                name.text
+            );
+            (String::from("`shall not` takes no quantifier"), label)
+        } else {
+            return;
+        };
+        let found = Diagnostic {
+            message,
+            label,
+            span: span.clone(),
+            related: Vec::new(),
+        };
+        self.found.push((file, found));
     }
 
     /// Flags a quantifier after `shall not`; and, in a positive response,
@@ -1978,8 +2149,8 @@ impl<'a> Names<'a> {
 
     /// Checks that `action` is an action of `subject`, named `system`,
     /// given an argument exactly when it takes one, and that the argument
-    /// is a value of its enum. Returns the refinement below the argument,
-    /// with its source, if it has kinds.
+    /// is a value of its enum or an object it takes. Returns what the
+    /// argument names.
     fn action<'o>(
         &mut self,
         file: usize,
@@ -1988,15 +2159,17 @@ impl<'a> Names<'a> {
         action: &Text,
         argument: Option<&Value>,
         ontology: &Ontology<'o>,
-    ) -> Option<(usize, &'o Refinement)> {
+    ) -> Option<Argument<'o>> {
         let objects = ontology.objects_of(target);
         let &subject = objects.first()?;
         // Each other object of a union must have the same action.
+        let key = |o: usize| (o, action.text.as_str());
         let same = |&o: &usize| {
             let theirs = ontology.property(o, &action.text);
             let ours = ontology.property(subject, &action.text);
+            let taken = ontology.taken.get(&key(o)) == ontology.taken.get(&key(subject));
             matches!((theirs, ours), (Some((p, t)), Some((_, u)))
-                if matches!(p.kind, PropertyKind::Action(_)) && t == u)
+                if matches!(p.kind, PropertyKind::Action(_)) && t == u && taken)
         };
         if let Target::Union(union) = target
             && ontology.property(subject, &action.text).is_some()
@@ -2024,14 +2197,34 @@ impl<'a> Names<'a> {
             return None;
         };
         self.link(file, action, source, &property.name);
-        let PropertyKind::Action(written) = &property.kind else {
+        if !matches!(property.kind, PropertyKind::Action(_)) {
             let message = format!("`{}` is {}, not an action", action.text, what(property));
             let label = "expected an action declared in the subject's block";
             let defined_here = vec![related(source, &property.name, "defined here")];
             self.found
                 .push((file, at(action, message, label, defined_here)));
             return None;
+        }
+        self.argument(file, (subject, property, takes), action, argument, ontology)
+    }
+
+    /// Checks `argument`, given to `action`, the action `property` of the
+    /// object at `owner` whose type resolves to the enum `takes`, if any:
+    /// present exactly when it takes one, and a value of its enum or an
+    /// object it takes. Returns what it names.
+    fn argument<'o>(
+        &mut self,
+        file: usize,
+        (owner, property, takes): (usize, &Property, Option<usize>),
+        action: &Text,
+        argument: Option<&Text>,
+        ontology: &Ontology<'o>,
+    ) -> Option<Argument<'o>> {
+        let PropertyKind::Action(written) = &property.kind else {
+            return None;
         };
+        let source = ontology.objects[owner].0;
+        let taken = ontology.taken.get(&(owner, action.text.as_str())).copied();
         match (written, argument) {
             (None, Some(argument)) => {
                 let message = format!("`{}` takes no argument", action.text);
@@ -2041,13 +2234,40 @@ impl<'a> Names<'a> {
                     .push((file, at(argument, message, "remove this", defined_here)));
             }
             (Some(written), None) => {
-                let message = format!("`{}` needs a value", action.text);
-                let label = "add a value of its enum after it";
-                let takes_this = vec![related(source, written, "it takes this enum")];
+                let (message, label, it) = match taken {
+                    None => (
+                        "a value",
+                        "add a value of its enum after it",
+                        "it takes this enum",
+                    ),
+                    Some(_) => (
+                        "an object",
+                        "add the object it takes after it",
+                        "it takes this",
+                    ),
+                };
+                let message = format!("`{}` needs {message}", action.text);
+                let takes_this = vec![related(source, written, it)];
                 self.found
                     .push((file, at(action, message, label, takes_this)));
             }
-            (Some(_), Some(argument)) => {
+            (Some(written), Some(argument)) => {
+                if let Some(taken) = taken {
+                    let label = "expected the object the action takes";
+                    let target = self.target(file, argument, label, ontology)?;
+                    if ontology.contains(taken, target) {
+                        return Some(Argument::Object(target));
+                    }
+                    let message = format!(
+                        "`{}` is not an object `{}` takes",
+                        argument.text, action.text
+                    );
+                    let label = "expected the object the action takes";
+                    let takes_this = vec![related(source, written, "it takes this")];
+                    self.found
+                        .push((file, at(argument, message, label, takes_this)));
+                    return None;
+                }
                 // An argument whose enum is not defined is flagged at the
                 // action's definition.
                 let e = takes?;
@@ -2055,7 +2275,7 @@ impl<'a> Names<'a> {
                 let key = (e, argument.text.as_str());
                 if let Some(&(source, value)) = ontology.enum_values.get(&key) {
                     self.link(file, argument, source, value);
-                    return ontology.refined.get(&key).copied();
+                    return Some(Argument::Value(ontology.refined.get(&key).copied()));
                 }
                 let message = format!("`{}` is not a value `{}` takes", argument.text, action.text);
                 let label = "expected a value of the action's enum";
@@ -2067,6 +2287,15 @@ impl<'a> Names<'a> {
         }
         None
     }
+}
+
+/// What an action's argument names, as [`Names::argument`] finds it.
+enum Argument<'o> {
+    /// A value of the action's enum, with the refinement below it, and
+    /// its source, if it has kinds.
+    Value(Option<(usize, &'o Refinement)>),
+    /// An object, or a union, of what the action takes.
+    Object(Target),
 }
 
 /// The optional objects one requirement's `where` covers, those it has
@@ -2783,7 +3012,8 @@ mod tests {
                      for a component";
         let component = "a component must be an object; remove `has` for a state typed by an \
                          enum";
-        let argument = "an action takes a value of an enum";
+        // An action takes a value of an enum, as `f(E)` does, or an object,
+        // as `c(O)` does.
         assert_eq!(
             shown(src, &checked(src)),
             [
@@ -2791,8 +3021,6 @@ mod tests {
                 line("", "O", "defined here"),
                 line("`E` is an enum, not an object", "E", component),
                 line("", "E", "defined here"),
-                line("`O` is an object, not an enum", "O", argument),
-                line("", "O", "defined here"),
                 line("`Ghost` is not defined", "Ghost", state),
                 line("`V` is a value, not an object", "V", component),
                 line("", "V", "defined here"),
@@ -3013,20 +3241,18 @@ mod tests {
         let src = spec(
             "Thermostat",
             "object Display\n\
-             requirement A { when heat the Thermostat shall log Reading }\n\
              requirement B { when press the Thermostat shall log Reading }\n\
              requirement C { where Display when Display.reading the Thermostat shall heat }\n\
              requirement D { where Display if Display.light then the Thermostat shall heat }\n\
              requirement E { when Message.x the Thermostat shall heat }",
         );
         let short = "declare it with `on press()` in the subject's block, or write \
-                     `Owner.press` for another object's event";
-        let declared = "a trigger names an event, declared with `on` in its object's block";
+                     `Owner.press` for another object's event or action";
+        let declared = "a trigger names an event, declared with `on` in its object's block, or \
+                        an action";
         assert_eq!(
             shown(&src, &checked(&src)),
             [
-                line("`heat` is an action, not an event", "heat", declared),
-                line("", "heat", "defined here"),
                 line(
                     "`press` is not an event of this file's subject",
                     "press",
@@ -3034,12 +3260,16 @@ mod tests {
                 ),
                 line("", "Thermostat", "the object is defined here"),
                 line(
-                    "`reading` is not an event of `Display`",
+                    "`reading` is not an event or action of `Display`",
                     "reading",
-                    "expected an event declared with `on` in its object's block"
+                    "expected an event declared with `on` in its object's block, or an action"
                 ),
                 line("", "Display", "the object is defined here"),
-                line("`light` is a component, not an event", "light", declared),
+                line(
+                    "`light` is a component, not an event or action",
+                    "light",
+                    declared
+                ),
                 line("", "light", "defined here"),
                 line(
                     "`Message` is an enum, not an object",
@@ -3047,6 +3277,126 @@ mod tests {
                     "a trigger's object must be an object"
                 ),
                 line("", "Message", "defined here"),
+            ]
+        );
+    }
+
+    /// A lift bank: the dispatcher sends cars, which are kinds, and parks
+    /// at its optional lobby, a single object.
+    const LIFTS: &str = "enum Status = Idle | Busy\n\
+                         object Dispatcher { has cars: Car[]\n has floors: Floor[]\n \
+                         has lobby?: Lobby\n send(Car)\n park(Lobby)\n refuse()\n log(Status) }\n\
+                         object Car { status: Status\n tow(Car)\n on arrive() }\n\
+                         object Floor { on call() }\nobject Lobby {}\n";
+
+    #[test]
+    fn an_action_takes_an_object_and_may_trigger_a_requirement() {
+        let file = |subject: &str, named: &str, rest: &str| {
+            format!("{LIFTS}subject {subject}\n{named}{rest}")
+        };
+        // The lift bank's own requirements check.
+        let dispatch = file(
+            "Dispatcher",
+            "object Car\nobject Floor\nobject Lobby\n",
+            "requirement A { while some Car is Idle when Floor.call \
+             the Dispatcher shall send one Car }\n\
+             requirement B { while Car is Busy the Dispatcher shall not send Car }\n\
+             requirement C { where Lobby when send Car the Dispatcher shall park Lobby }",
+        );
+        assert_eq!(brief(&dispatch), []);
+        let car = file(
+            "Car",
+            "object Dispatcher\n",
+            "requirement A { when Dispatcher.send Car the Car shall be Busy }\n\
+             requirement B { when Dispatcher.log Busy each Car shall be Idle }",
+        );
+        assert_eq!(brief(&car), []);
+        // An argument is the object the action takes, given exactly when
+        // it takes one, bare in a trigger, and only a kind's takes a
+        // quantifier, which `shall not` takes none of.
+        let dispatch = file(
+            "Dispatcher",
+            "object Car\nobject Floor\nobject Lobby\n",
+            "requirement A { when Dispatcher.send Floor the Dispatcher shall refuse }\n\
+             requirement B { when Floor.call Car the Dispatcher shall refuse }\n\
+             requirement C { when send the Dispatcher shall refuse }\n\
+             requirement D { when refuse Car the Dispatcher shall log Idle }\n\
+             requirement E { where Lobby when Floor.call the Dispatcher shall park some Lobby }\n\
+             requirement F { while some Car is Busy the Dispatcher shall not send some Car }\n\
+             requirement G { when Floor.call the Dispatcher shall send Car }\n\
+             requirement H { when Floor.call the Dispatcher shall send Floor }",
+        );
+        assert_eq!(
+            brief(&dispatch),
+            [
+                pair("`Floor` is not an object `send` takes", "Floor"),
+                pair("`call` is an event, which takes no argument", "Car"),
+                pair("`send` needs an object", "send"),
+                pair("`refuse` takes no argument", "Car"),
+                pair("`Lobby` is one object, so it takes no quantifier", "some"),
+                pair("`shall not` takes no quantifier", "some"),
+                pair("`Car` would bind a second instance", "Car"),
+                pair("`Floor` is not an object `send` takes", "Floor"),
+            ]
+        );
+        // A trigger binds one instance, and its argument and the one a
+        // response's argument names must be named in the file and covered
+        // by `where`.
+        let car = file(
+            "Car",
+            "object Dispatcher\n",
+            "requirement A { when Car.tow Car the Car shall be Busy }\n\
+             requirement B { when Dispatcher.park Lobby the Car shall be Idle }\n\
+             requirement C { when arrive the Car shall tow Car }",
+        );
+        assert_eq!(
+            brief(&car),
+            [
+                pair("`tow` would bind two instances", "Car"),
+                pair("`Lobby` is not named in this file", "Lobby"),
+                pair(
+                    "`Lobby` is optional, so this requirement needs `where Lobby`",
+                    "Lobby"
+                ),
+            ]
+        );
+        // A value an action takes may not be spelled like a kind, and a
+        // value that is a kind's name in another enum's tree is fine.
+        let src = "enum Sort = Car | Bike\nenum Size = Floor\n\
+                   object Bank { has cars: Car[]\n log(Sort)\n on call() }\n\
+                   object Car {}\nobject Floor {}\n";
+        assert_eq!(
+            brief(src),
+            [pair(
+                "`Car` is a value an action takes, and also a kind",
+                "Car"
+            )]
+        );
+        // A union's objects do an action alike only when they take the
+        // same object.
+        let src = "union Item = A | B\nobject Drive { has items: Item[] }\n\
+                   object A { on e()\n mark(A)\n tag(A) }\nobject B { mark(A)\n tag(B) }\n\
+                   subject Item\n\
+                   requirement R1 { when A.e the Item shall mark A }\n\
+                   requirement R2 { when A.e the Item shall tag A }";
+        assert_eq!(
+            brief(src),
+            [pair("`tag` is not an action every `Item` has", "tag")]
+        );
+        let dispatch = file(
+            "Dispatcher",
+            "",
+            "requirement A { when send Car the Dispatcher shall park Lobby }",
+        );
+        assert_eq!(
+            brief(&dispatch),
+            [
+                pair("`Car` is not named in this file", "Car"),
+                pair("`Lobby` is not named in this file", "Lobby"),
+                pair(
+                    "`Lobby` is optional, so this requirement needs `where Lobby`",
+                    "Lobby"
+                ),
             ]
         );
     }

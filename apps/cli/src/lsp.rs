@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(
             published[0].message,
             "`bang` is not an event of this file's subject\ndeclare it with `on bang()` in the \
-             subject's block, or write `Owner.bang` for another object's event"
+             subject's block, or write `Owner.bang` for another object's event or action"
         );
         // The whole of one, with the place it points to.
         assert_eq!(

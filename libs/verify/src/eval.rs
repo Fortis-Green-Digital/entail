@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use entail_dsl::Quantifier;
 
-use crate::formal::{Fact, Formal, Of, POST, PRE, Reach, Relation};
+use crate::formal::{Fact, Formal, Of, POST, PRE, Reach, Relation, Trigger};
 use crate::groups::Group;
 
 /// One step of a product: the facts true at its pre-state, tick 0, and at
@@ -146,6 +146,47 @@ fn read(facts: &[Fact], trace: &Trace, on: Option<(&str, &str)>) -> Vec<Fact> {
     found
 }
 
+/// `facts` with each action's object read for `binding`: an instance of a
+/// kind `argument` reaches, once for each such instance; the bound
+/// instance, for its kind; and a single object or a value as it is. An
+/// action with an object of another kind is dropped.
+fn argued(
+    facts: Vec<Fact>,
+    argument: Option<&Reach>,
+    binding: &Binding,
+    trace: &Trace,
+) -> Vec<Fact> {
+    let reached = argument.map_or(Vec::new(), |reach| reached(reach, binding, trace));
+    let mut found = Vec::new();
+    for fact in facts {
+        let Fact::Action {
+            system,
+            action,
+            object: Some(object),
+        } = &fact
+        else {
+            found.push(fact);
+            continue;
+        };
+        let with = |instance: &String| Fact::Action {
+            system: system.clone(),
+            action: action.clone(),
+            object: Some(instance.clone()),
+        };
+        if !trace.slots.contains_key(object) {
+            found.push(fact);
+        } else if argument.is_some_and(|reach| reach.kinds.contains(object)) {
+            let instances = reached.iter().filter(|(kind, _)| kind == object);
+            found.extend(instances.map(|(_, instance)| with(instance)));
+        } else if let Some((kind, instance)) = binding
+            && kind == object
+        {
+            found.push(with(instance));
+        }
+    }
+    found
+}
+
 /// The parent of `instance`, or none for a single object.
 fn parent<'a>(placed: &'a BTreeMap<String, (&str, &Parent)>, instance: &str) -> Option<&'a Parent> {
     placed.get(instance).map(|&(_, parent)| parent)
@@ -236,10 +277,16 @@ fn scoped(formal: &Formal, binding: &Binding, trace: &Trace, t: usize) -> bool {
 /// Whether `formal`'s trigger starts the step while its `while` states
 /// hold in the pre-state, from `binding`. False for one with no trigger.
 fn triggered(formal: &Formal, binding: &Binding, trace: &Trace) -> bool {
-    formal.trigger.as_ref().is_some_and(|event| {
-        let event = Fact::Event(event.clone());
-        at(trace, &event, POST) && scoped(formal, binding, trace, PRE)
-    })
+    let fired = match &formal.trigger {
+        None => false,
+        Some(Trigger::Event(event)) => at(trace, &Fact::Event(event.clone()), POST),
+        Some(Trigger::Action(facts)) => {
+            let on = binding.as_ref().map(|(k, x)| (k.as_str(), x.as_str()));
+            let facts = argued(read(facts, trace, on), None, binding, trace);
+            facts.iter().any(|fact| at(trace, fact, POST))
+        }
+    };
+    fired && scoped(formal, binding, trace, PRE)
 }
 
 /// The instances `formal`'s response is about from `binding`, each with
@@ -247,14 +294,18 @@ fn triggered(formal: &Formal, binding: &Binding, trace: &Trace) -> bool {
 /// single object.
 fn targets(formal: &Formal, binding: &Binding, trace: &Trace) -> Vec<Vec<Fact>> {
     let leaves = &formal.response;
+    let argument = formal.reach.argument.as_ref();
     match &formal.reach.response {
         None => {
             let on = binding.as_ref().map(|(k, x)| (k.as_str(), x.as_str()));
-            Vec::from([read(leaves, trace, on)])
+            Vec::from([argued(read(leaves, trace, on), argument, binding, trace)])
         }
         Some(reach) => reached(reach, binding, trace)
             .iter()
-            .map(|(kind, instance)| read(leaves, trace, Some((kind, instance))))
+            .map(|(kind, instance)| {
+                let facts = read(leaves, trace, Some((kind, instance)));
+                argued(facts, argument, binding, trace)
+            })
             .collect(),
     }
 }
@@ -296,7 +347,8 @@ fn bindings(formal: &Formal, trace: &Trace) -> Vec<Binding> {
         return Vec::from([None]);
     }
     let placed = placed(trace);
-    let owner = formal.trigger.as_ref().and_then(|t| t.split_once('.'));
+    let event = formal.trigger.as_ref().and_then(Trigger::event);
+    let owner = event.and_then(|t| t.split_once('.'));
     if let Some((owner, _)) = owner.filter(|(owner, _)| bound.iter().any(|b| b == owner)) {
         let facts = trace.ticks.get(POST).into_iter().flatten();
         let receivers = facts.filter_map(|fact| match fact {
@@ -603,7 +655,7 @@ mod tests {
         Formal {
             components: Vec::new(),
             scope: scope.iter().map(|fact| Vec::from([fact.clone()])).collect(),
-            trigger: trigger.map(s),
+            trigger: trigger.map(|t| Trigger::Event(s(t))),
             negated,
             response: Vec::from([response]),
             quantifier: Quantifier::Some,
@@ -785,7 +837,7 @@ mod tests {
         let with = |scope: Vec<Vec<Fact>>, response: Vec<Fact>, quantifier| Formal {
             components: Vec::new(),
             scope,
-            trigger: Some(s("E")),
+            trigger: Some(Trigger::Event(s("E"))),
             negated: false,
             response,
             quantifier,

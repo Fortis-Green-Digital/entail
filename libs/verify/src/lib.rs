@@ -52,7 +52,7 @@ pub use conflict::{Conflict, Contradiction, conflict, contradiction};
 /// How many leaves a [`Formal`]'s response needs.
 pub use entail_dsl::Quantifier;
 pub use eval::{Parent, Trace, Verdict, applies, evaluate, instance, moved};
-pub use formal::{Fact, Formal, Of, Reach, Reaches, Relation, Scope, events, formalize};
+pub use formal::{Fact, Formal, Of, Reach, Reaches, Relation, Scope, Trigger, events, formalize};
 pub use groups::{Group, Optional, groups, optional, restrict, restrict_groups, ruled_out};
 pub use kinds::{Kinds, kinds};
 pub use slots::{Slots, slots};

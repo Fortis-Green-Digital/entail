@@ -215,8 +215,8 @@ fn tokens(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use entail_verify::{
-        Conflict, Contradiction, Fact, Formal, Group, Quantifier, Slots, Vacuity, Verdict, applies,
-        conflict, contradiction, evaluate, vacuity,
+        Conflict, Contradiction, Fact, Formal, Group, Quantifier, Slots, Trigger, Vacuity, Verdict,
+        applies, conflict, contradiction, evaluate, vacuity,
     };
     use std::collections::BTreeSet;
 
@@ -321,7 +321,7 @@ mod tests {
         Formal {
             components: Vec::from(["Display".to_string()]),
             scope: Vec::new(),
-            trigger: Some("E".to_string()),
+            trigger: Some(Trigger::Event("E".to_string())),
             negated: false,
             response: Vec::from([x()]),
             quantifier: Quantifier::Some,

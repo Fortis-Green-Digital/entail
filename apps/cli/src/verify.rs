@@ -16,7 +16,9 @@ use std::fmt::Display;
 
 use entail_check::Role;
 use entail_dsl::{Definition, Diagnostic, Related, Requirement, Text};
-use entail_verify::{Conflict, Contradiction, Fact, Formal, Group, Slots, Solver, Trace, Vacuity};
+use entail_verify::{
+    Conflict, Contradiction, Fact, Formal, Group, Slots, Solver, Trace, Trigger, Vacuity,
+};
 
 use crate::config::Project;
 use crate::load::File;
@@ -423,6 +425,18 @@ where
                 keys.iter().flat_map(|(set, _)| set).copied().collect();
             // The events with a conflict here.
             let stuck: BTreeSet<String> = keys.iter().filter_map(|(_, e)| e.clone()).collect();
+            // The actions a requirement in a conflict here names, by actor.
+            let named: BTreeSet<(&str, &str)> = conflicting
+                .iter()
+                .flat_map(|&j| acts(&formals[j].response))
+                .collect();
+            // Whether a conflict here may be why `formal` never applies: one
+            // on its event, or one that a requirement doing its action is in.
+            let stopped = |formal: &Formal| match &formal.trigger {
+                Some(Trigger::Event(event)) => stuck.contains(event),
+                Some(Trigger::Action(facts)) => acts(facts).any(|act| named.contains(&act)),
+                None => false,
+            };
             let mut blocked = Vec::new();
             for (position, &i) in members.iter().enumerate() {
                 // A requirement in a conflict has its error already.
@@ -446,21 +460,18 @@ where
                             }
                         }
                     }
-                    Vacuity::Vacuous
-                        if formals[i]
-                            .trigger
-                            .as_ref()
-                            .is_some_and(|e| stuck.contains(e)) =>
-                    {
-                        blocked.push(i);
-                    }
+                    Vacuity::Vacuous if stopped(&formals[i]) => blocked.push(i),
                     Vacuity::Vacuous => {
                         vacuous[i] = true;
                         // Only an undecided check of its own event, or of
-                        // the invariants, could hide why it never applies.
-                        let own = formals[i].trigger.clone();
-                        sure[i] |=
-                            !doubts.contains(&None) && (own.is_none() || !doubts.contains(&own));
+                        // the invariants, could hide why it never applies;
+                        // for an action trigger, that of any event.
+                        let own = match &formals[i].trigger {
+                            Some(Trigger::Action(_)) => !doubts.is_empty(),
+                            Some(Trigger::Event(event)) => doubts.contains(&Some(event.clone())),
+                            None => false,
+                        };
+                        sure[i] |= !doubts.contains(&None) && !own;
                     }
                     Vacuity::Unknown => undecided[i] = true,
                     Vacuity::Mismatch { .. } => return Err(mismatch()),
@@ -528,6 +539,14 @@ where
         slots,
         products: checked,
         findings,
+    })
+}
+
+/// Each action among `facts`, as its actor and name.
+fn acts(facts: &[Fact]) -> impl Iterator<Item = (&str, &str)> {
+    facts.iter().filter_map(|fact| match fact {
+        Fact::Action { system, action, .. } => Some((system.as_str(), action.as_str())),
+        _ => None,
     })
 }
 
@@ -1111,6 +1130,53 @@ mod tests {
             .to_string();
         found[1].text = format!("import t\nsubject Folder\n{reqs}");
         found
+    }
+
+    #[test]
+    fn a_conflict_over_an_action_keeps_what_it_triggers_unasked() {
+        // `A` and `B` conflict on `e`, and `A` does `x`, so the conflict may
+        // be why `C`, which `x` triggers, never applies. Nothing in a
+        // conflict does `y`, so `F` never applies because `G` forbids it.
+        let reqs = "requirement A { when e the T shall x }\n\
+                    requirement B { the T shall not x }\n\
+                    requirement C { when x the T shall be Hot }\n\
+                    requirement F { when y the T shall be Cold }\n\
+                    requirement G { the T shall not y }";
+        let verified = run(reqs, &[]);
+        let brief: Vec<(Severity, String)> = shown(&verified)
+            .into_iter()
+            .map(|(severity, message, _)| (severity, message))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                (Severity::Error, "`A` and `B` conflict on `T.e`".to_string()),
+                (
+                    Severity::Warning,
+                    "`C` was not checked for whether it can apply".to_string()
+                ),
+                (Severity::Error, "`F` can never apply".to_string()),
+            ]
+        );
+        // The system may do an action in a step any event starts, so an
+        // undecided check of any event could hide why `F` never applies.
+        let reqs = "requirement F { when y the T shall be Cold }\n\
+                    requirement G { the T shall not y }\n\
+                    requirement H { when e the T shall x }";
+        let mut z3 = counted();
+        let mut undecided = Undecided(&mut z3, None, 0);
+        let verified = verify(&files(reqs), &project(&[]), 3, &mut undecided).unwrap();
+        assert_eq!(
+            shown(&verified),
+            [line(
+                Severity::Error,
+                "`F` can never apply",
+                &[
+                    "wherever it was asked, the solver could not decide a conflict check \
+                   whose conflict would also keep it from applying"
+                ]
+            )]
+        );
     }
 
     #[test]

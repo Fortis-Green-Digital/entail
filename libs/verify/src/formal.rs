@@ -58,10 +58,9 @@ pub struct Formal {
     /// `while` clause, which must all hold, each as the [`Fact::State`]s
     /// of the leaves of the value it names: it holds when one of them does.
     pub scope: Vec<Vec<Fact>>,
-    /// The event of its `when` or `if` clause, as `Owner.name`: a short
-    /// trigger names an event of the system, which `entail check` holds
-    /// to be the file's subject.
-    pub trigger: Option<String>,
+    /// The event or action of its `when` or `if` clause: a short trigger
+    /// names one of the file's subject, or with none, of the system.
+    pub trigger: Option<Trigger>,
     /// Whether it says `shall not`: none of `response` happens or holds.
     pub negated: bool,
     /// The leaves of the value its response names, as facts of one kind:
@@ -73,6 +72,28 @@ pub struct Formal {
     pub quantifier: Quantifier,
     /// How it reaches instances of kinds, which its facts name by kind.
     pub reach: Reaches,
+}
+
+/// What starts a requirement in a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trigger {
+    /// The step's event, as `Owner.name`.
+    Event(String),
+    /// An action the system does in the step, as one fact for each leaf
+    /// of its argument, or each object its kind argument stands for: it
+    /// fires when one of them happens. A kind as the actor or argument
+    /// names the instance the requirement binds.
+    Action(Vec<Fact>),
+}
+
+impl Trigger {
+    /// The event, as `Owner.name`, if it is one.
+    pub fn event(&self) -> Option<&str> {
+        match self {
+            Self::Event(event) => Some(event),
+            Self::Action(_) => None,
+        }
+    }
 }
 
 /// How a requirement reaches the instances of kinds. A fact that names a
@@ -90,6 +111,10 @@ pub struct Reaches {
     pub scope: Vec<Option<Reach>>,
     /// The instances the response is about, or `None`, as for the scope.
     pub response: Option<Reach>,
+    /// The instances a quantified argument of an action response
+    /// reaches, as in `send one Car`, or `None`. A bare kind argument
+    /// names the bound instance.
+    pub argument: Option<Reach>,
 }
 
 /// Instances of some kinds that a clause reads or a response sets.
@@ -179,21 +204,70 @@ pub fn formalize(
             None => kinds.receiver(subject.unwrap_or(&system), &event.name.text),
         }
     });
+    // An action trigger's argument, with the actor.
+    let acted = requirement
+        .trigger
+        .as_ref()
+        .zip(owner.as_ref())
+        .filter(|(t, owner)| {
+            let name = &t.event().name.text;
+            kinds.objects(owner).iter().any(|o| kinds.acts(o, name))
+        });
+    let argument = acted.and_then(|(t, _)| t.event().argument.as_ref());
+    // Whether `actor`'s `action` takes instances or single objects, which
+    // decides how its argument reads, whatever its name.
+    let takes = |actor: &str, action: &str| {
+        let objects = kinds.objects(actor);
+        objects.iter().any(|o| kinds.takes_instances(o, action))
+    };
+    let instance = |name: &&String| kinds.held(name);
+    let argument_kind = acted
+        .filter(|(t, owner)| takes(owner, &t.event().name.text))
+        .and(argument)
+        .map(|a| &a.text)
+        .filter(instance);
     let trigger = requirement.trigger.as_ref().zip(owner.as_ref());
-    let trigger = trigger.map(|(t, owner)| alloc::format!("{owner}.{}", t.event().name.text));
+    let trigger = trigger.map(|(t, owner)| {
+        let name = &t.event().name.text;
+        match acted {
+            Some(_) => Trigger::Action(actions(kinds, owner, name, argument.map(|a| &a.text))),
+            None => Trigger::Event(alloc::format!("{owner}.{name}")),
+        }
+    });
     // The instance it binds, as `entail check` reads it: its trigger's
-    // receiver if that is a kind; or else the first bare kind or kind a
-    // scope starts from, narrowed from a union to an object of it that a
-    // later one names.
+    // action's argument if that is a kind, or else its receiver or actor
+    // if that is a kind; or else the first bare kind or kind a scope
+    // starts from, narrowed from a union to an object of it that a later
+    // one names, the response's argument last.
     let mut bound = Vec::new();
-    let by_trigger = owner.filter(|owner| kinds.held(owner));
-    if let Some(owner) = &by_trigger {
-        bound = Vec::from([owner.clone()]);
+    let by_trigger = match argument_kind {
+        Some(argument) => Some(kinds.objects(argument)),
+        None => owner
+            .filter(|owner| kinds.held(owner))
+            .map(|o| Vec::from([o])),
+    };
+    if let Some(objects) = &by_trigger {
+        bound = objects.clone();
     }
+    // The response's argument, as a reference with only a quantifier.
+    let given = match &requirement.response {
+        Response::Action {
+            action,
+            object: Some(value),
+        } if takes(&system, &action.text) => Some((
+            &value.name.text,
+            entail_dsl::Reach {
+                quantifier: value.quantifier.clone(),
+                scope: None,
+            },
+        )),
+        _ => None,
+    };
     let reaches = conditions
         .map(|c| (&c.subject.text, &c.reach))
         .chain([(&system, &requirement.reach)]);
-    for (name, reach) in reaches.clone() {
+    let given_reach = given.as_ref().map(|(name, reach)| (*name, reach));
+    for (name, reach) in reaches.clone().chain(given_reach) {
         let of = reach.scope.as_ref().map(|scope| &scope.of.text);
         let bare = (reach.quantifier.is_none() && reach.scope.is_none()).then_some(name);
         let Some(name) = bare.or(of).filter(|name| kinds.held(name)) else {
@@ -230,10 +304,12 @@ pub fn formalize(
             scope,
         })
     };
+    let argued = given.as_ref().filter(|(name, _)| kinds.held(name));
     let mut reach = Reaches {
         bound,
         scope: Vec::new(),
         response: reach_of(&requirement.reach, &system),
+        argument: argued.and_then(|(name, reach)| reach_of(reach, name)),
     };
     for (name, written) in reaches {
         reach.scope.push(reach_of(written, name));
@@ -250,21 +326,8 @@ pub fn formalize(
     }
     let (response, value) = match &requirement.response {
         Response::Action { action, object } => {
-            let mut facts = Vec::new();
-            for actor in kinds.objects(&system) {
-                let fact = |object| Fact::Action {
-                    system: actor.clone(),
-                    action: action.text.clone(),
-                    object,
-                };
-                match object {
-                    None => facts.push(fact(None)),
-                    Some(value) => {
-                        let leaves = kinds.argument(&actor, &action.text, &value.name.text);
-                        facts.extend(leaves.into_iter().map(|leaf| fact(Some(leaf))));
-                    }
-                }
-            }
+            let argument = object.as_ref().map(|value| &value.name.text);
+            let facts = actions(kinds, &system, &action.text, argument);
             (facts, object.as_ref())
         }
         Response::State(value) => (states(&system, &value.name.text), Some(value)),
@@ -285,9 +348,39 @@ pub fn formalize(
     })
 }
 
-/// The events that trigger any of `formals`, sorted, each once.
+/// The facts of `system` doing `action` with `argument`, if it takes
+/// one: one for each object `system` stands for, and each leaf of a value
+/// of the enum it takes, or each object an object or union stands for.
+fn actions(kinds: &Kinds, system: &str, action: &str, argument: Option<&String>) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    for actor in kinds.objects(system) {
+        let fact = |object| Fact::Action {
+            system: actor.clone(),
+            action: String::from(action),
+            object,
+        };
+        match argument {
+            None => facts.push(fact(None)),
+            Some(argument) => {
+                let objects = if kinds.takes_instances(&actor, action) {
+                    kinds.objects(argument)
+                } else {
+                    kinds.argument(&actor, action, argument)
+                };
+                facts.extend(objects.into_iter().map(|o| fact(Some(o))));
+            }
+        }
+    }
+    facts
+}
+
+/// The events that trigger any of `formals`, sorted, each once. An action
+/// trigger is the system's, so it is none of them.
 pub fn events(formals: &[Formal]) -> Vec<String> {
-    let triggers = formals.iter().filter_map(|f| f.trigger.clone());
+    let triggers = formals
+        .iter()
+        .filter_map(|f| f.trigger.as_ref().and_then(Trigger::event))
+        .map(String::from);
     let sorted: BTreeSet<String> = triggers.collect();
     sorted.into_iter().collect()
 }
@@ -343,7 +436,7 @@ mod tests {
             Some(Formal {
                 components: [s("Display"), s("Remote")].into(),
                 scope: [[state("T", "On")].into(), [state("D", "Shut")].into()].into(),
-                trigger: Some(s("T.E")),
+                trigger: Some(Trigger::Event(s("T.E"))),
                 negated: false,
                 response: [Fact::Action {
                     system: s("T"),
@@ -362,7 +455,11 @@ mod tests {
         let f = formal("requirement A { if D.E then the T shall not be Off }").unwrap();
         assert_eq!(
             (f.trigger, f.negated, f.response),
-            (Some(s("D.E")), true, Vec::from([state("T", "Off")]))
+            (
+                Some(Trigger::Event(s("D.E"))),
+                true,
+                Vec::from([state("T", "Off")])
+            )
         );
         let f = formal("requirement A { the T shall not x }").unwrap();
         assert_eq!((f.trigger, f.negated), (None, true));
@@ -462,6 +559,119 @@ mod tests {
     }
 
     #[test]
+    fn an_action_triggers_and_takes_instances() {
+        let ontology = "enum Status = Idle | Unavailable\n\
+                        enum Status.Unavailable = Busy | Out\n\
+                        object Bank { has cars: Car[]\n has floors: Floor[]\n send(Car)\n \
+                        log(Status) }\n\
+                        object Car { status: Status\n honk() }\nobject Floor { on call() }\n";
+        let formal = |src: &str| formal(&alloc::format!("{ontology}{src}")).unwrap();
+        let act = |system: &str, action: &str, object: Option<&str>| Fact::Action {
+            system: s(system),
+            action: s(action),
+            object: object.map(s),
+        };
+        let cars = |quantifier| {
+            Some(Reach {
+                kinds: Vec::from([s("Car")]),
+                quantifier: Some(quantifier),
+                scope: None,
+            })
+        };
+        // Sending a car binds it, as an event binds its receiver.
+        let f = formal("requirement A { when Bank.send Car the Car shall be Busy }");
+        assert_eq!(
+            (f.trigger, f.reach.bound),
+            (
+                Some(Trigger::Action(Vec::from([act(
+                    "Bank",
+                    "send",
+                    Some("Car")
+                )]))),
+                Vec::from([s("Car")])
+            )
+        );
+        // A kind's own action binds the one that does it, a value stands
+        // for its leaves, and a short trigger names the subject's action.
+        let f = formal("requirement A { when Car.honk the Car shall be Idle }");
+        let honk = Trigger::Action(Vec::from([act("Car", "honk", None)]));
+        assert_eq!(
+            (f.trigger, f.reach.bound),
+            (Some(honk), Vec::from([s("Car")]))
+        );
+        let f =
+            formal("subject Bank\nrequirement A { when log Unavailable each Car shall be Idle }");
+        let logged = [
+            act("Bank", "log", Some("Busy")),
+            act("Bank", "log", Some("Out")),
+        ];
+        assert_eq!(
+            (f.trigger, f.reach.bound),
+            (Some(Trigger::Action(Vec::from(logged))), Vec::new())
+        );
+        // A quantified argument reaches cars, and the quantifier counts
+        // them; the trigger's receiver stays the bound instance.
+        let f = formal(
+            "requirement A { while some Car is Idle when Floor.call the Bank shall send one Car }",
+        );
+        assert_eq!(
+            (f.trigger, f.reach.bound, f.reach.argument, f.quantifier),
+            (
+                Some(Trigger::Event(s("Floor.call"))),
+                Vec::from([s("Floor")]),
+                cars(Quantifier::One),
+                Quantifier::One
+            )
+        );
+        assert_eq!(f.response, [act("Bank", "send", Some("Car"))]);
+        // A bare kind argument is the bound instance, last after the rest.
+        let f = formal("requirement A { while Car is Busy the Bank shall not send Car }");
+        assert_eq!(
+            (f.reach.bound, f.reach.argument),
+            (Vec::from([s("Car")]), None)
+        );
+        let f = formal("requirement A { the Bank shall not send Car }");
+        assert_eq!(f.reach.bound, Vec::from([s("Car")]));
+        let f = formal("requirement A { when Floor.call the Bank shall send each Car }");
+        assert_eq!(
+            (f.reach.bound, f.reach.argument),
+            (Vec::from([s("Floor")]), cars(Quantifier::Each))
+        );
+        // A union of single objects stands for each of them, and a value
+        // spelled like a kind is read as a value, by what the action takes.
+        let src = "enum Sort = Car | Bike\nenum Sort.Car = Sedan | Van\n\
+                   union Spot = North | South\nobject North {}\nobject South {}\n\
+                   object Bank { has cars: Car[]\n park(Spot)\n log(Sort) }\n\
+                   object Car {}\n";
+        let spot = |r: &str| self::formal(&alloc::format!("{src}{r}")).unwrap();
+        let f = spot("requirement A { the Bank shall not park Spot }");
+        let parked = [
+            act("Bank", "park", Some("North")),
+            act("Bank", "park", Some("South")),
+        ];
+        assert_eq!(
+            (f.response, f.reach.bound),
+            (Vec::from(parked.clone()), Vec::new())
+        );
+        let f = spot("requirement A { when Bank.park Spot the Bank shall log one Car }");
+        assert_eq!(f.trigger, Some(Trigger::Action(Vec::from(parked))));
+        let logged = [
+            act("Bank", "log", Some("Sedan")),
+            act("Bank", "log", Some("Van")),
+        ];
+        assert_eq!(
+            (f.response, f.reach.bound, f.reach.argument, f.quantifier),
+            (Vec::from(logged), Vec::new(), None, Quantifier::One)
+        );
+        // Only events are asked about one by one.
+        let formals = [
+            formal("requirement A { when Bank.send Car the Car shall be Busy }"),
+            formal("requirement B { when Floor.call the Bank shall send some Car }"),
+        ];
+        assert_eq!(events(&formals), [s("Floor.call")]);
+    }
+
+    #[test]
     fn reaches_instances_from_the_one_it_binds() {
         let ontology = "enum Access = W | R\nunion Item = Folder | File\n\
              object Drive { has items: Item[]\n access: Access\n on sync() }\n\
@@ -469,7 +679,12 @@ mod tests {
              object File { access: Access\n on edit()\n x() }\n";
         let reach = |src: &str| {
             let f = formal(&alloc::format!("{ontology}{src}")).unwrap();
-            (f.trigger.unwrap_or_default(), f.reach)
+            (
+                f.trigger
+                    .and_then(|t| t.event().map(String::from))
+                    .unwrap_or_default(),
+                f.reach,
+            )
         };
         let each = Some(Quantifier::Each);
         let within = |kinds: &[&str], quantifier, relation, of| {
@@ -502,6 +717,7 @@ mod tests {
                         Relation::Child(Some(s("items"))),
                         Of::Bound
                     ),
+                    argument: None,
                 },
             )
         );
@@ -527,6 +743,7 @@ mod tests {
                         ),
                     ]),
                     response: None,
+                    argument: None,
                 },
             )
         );

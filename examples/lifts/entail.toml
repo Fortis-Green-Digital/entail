@@ -1,0 +1,6 @@
+# A bank of lift cars. The dispatcher chooses which car answers each call,
+# and each car's own spec says what being sent does to it. `entail verify`
+# checks every bank of up to three cars and three floors, or as many as
+# `--slots`.
+[project]
+base_iri = "https://example.com/lifts#"
