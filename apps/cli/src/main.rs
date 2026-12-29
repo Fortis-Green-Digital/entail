@@ -73,8 +73,8 @@ enum Command {
     /// requirement that can never apply. Needs `z3` on `PATH`.
     Verify {
         /// How to print the results.
-        #[arg(long, value_enum, default_value_t = Format::Human)]
-        format: Format,
+        #[arg(long, value_enum, default_value_t = Results::Human)]
+        format: Results,
         /// The most seconds z3 may take over one query, after
         /// which its question counts as undecided; 0 means no limit.
         #[arg(long, default_value_t = 60)]
@@ -110,6 +110,27 @@ enum Format {
     /// line. `end_column` is just past the span's last character. When an
     /// `entail.toml` has a problem, it is the entry for every file in its
     /// project.
+    Json,
+}
+
+/// The ways `entail verify` can print its results. Each prints what
+/// [`Format`] does for `entail check` when the project fails the check.
+#[derive(Clone, Copy, ValueEnum)]
+enum Results {
+    /// A readable report on standard error, with the source of each finding.
+    Human,
+    /// One JSON document on standard output, `{"slots", "products",
+    /// "files"}`. `slots` gives the most instances of each kind each check
+    /// covers. Each product has its `name` (null for the one with every
+    /// optional component), its sorted `components`, its `pins` from
+    /// `Owner.group` to value, and `conflict`: `"none"`, `"found"`,
+    /// `"unknown"` when none was found but none proven, or `"empty"` when
+    /// it has no requirement to check. `files` has an entry for each file
+    /// with findings, sorted by path: its `path` and its `findings`. A
+    /// finding has the fields of `entail check`'s diagnostics, plus
+    /// `severity`, `"error"` or `"warning"`, and `notes`, such as the state
+    /// a conflict starts from. If the project fails `entail check`, this
+    /// prints the check's JSON document instead.
     Json,
 }
 
@@ -298,6 +319,11 @@ fn main() -> ExitCode {
                 out: &mut stdout,
                 err: &mut err,
                 color,
+            };
+            // A project that fails `entail check` prints the check's report.
+            let format = match format {
+                Results::Human => Format::Human,
+                Results::Json => Format::Json,
             };
             verify(&cwd, format, usize::from(slots), &mut io, &mut z3)
         }
