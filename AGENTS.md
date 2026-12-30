@@ -467,7 +467,11 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   origin/main`: only mutants in code changed since the merge base, which
   still fails on a new survivor but cannot see a stale baseline line or an
   untouched mutant that a removed test lets survive. The nightly check runs
-  the full set and catches those. cargo-mutants builds with the `mutants`
+  the full set and catches those. Agents test only the diff and never
+  start a full run unless someone asks for one. A change that deletes or
+  weakens a test, or leaves other code with no effect, can let a mutant in
+  code it did not touch survive, so after one, also run that package's
+  whole set with `cargo mutants -p <crate>`. cargo-mutants builds with the `mutants`
   profile in the root `Cargo.toml`, which builds `entail-verify` at
   opt-level 1, because each of its mutants reruns that crate's
   brute-force encoding tests. It runs each mutant's tests with
