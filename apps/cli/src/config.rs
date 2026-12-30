@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use entail_check::Entry;
 use entail_dsl::{Diagnostic, Related};
 use serde::Deserialize;
 use toml::Spanned;
@@ -44,23 +45,6 @@ pub struct Pin {
     pub value: String,
     /// The entry's span in `entail.toml`.
     pub span: Range<usize>,
-}
-
-/// The pin `entry` writes, as owner, group, and value, if it is one.
-fn pin(entry: &str) -> Option<(&str, &str, &str)> {
-    let (left, value) = entry.split_once('=')?;
-    let (owner, group) = left.trim().split_once('.')?;
-    let name = |part: &str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-    };
-    let value = value.trim();
-    [owner, group, value]
-        .into_iter()
-        .all(name)
-        .then_some((owner, group, value))
 }
 
 /// The `entail.toml` in `dir` or the nearest of its parents, as cargo finds
@@ -181,71 +165,47 @@ fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Ve
             related: Vec::new(),
         });
     }
-    let mut products = Vec::new();
-    for (name, components) in table {
-        let name = name.into_inner();
-        let mut seen: BTreeMap<String, Range<usize>> = BTreeMap::new();
-        let mut kept = Vec::new();
-        let mut pins: Vec<Pin> = Vec::new();
-        for component in components {
-            let span = component.span();
-            let component = component.into_inner();
-            if component.contains('=') {
-                let Some((owner, group, value)) = pin(&component) else {
-                    problems.push(Diagnostic {
-                        message: format!("`{component}` is neither a component nor a pin"),
-                        label: "write a pin as `Owner.group = Value`, as in \
-                                `\"Thermostat.market = EU\"`"
-                            .to_string(),
-                        span,
-                        related: Vec::new(),
-                    });
-                    continue;
-                };
-                if let Some(first) = pins.iter().find(|p| p.owner == owner && p.group == group) {
-                    problems.push(Diagnostic {
-                        message: format!("`{owner}.{group}` is set twice in product `{name}`"),
-                        label: "a product sets each `const` group once".to_string(),
-                        span,
-                        related: Vec::from([Related {
-                            source: 0,
-                            span: first.span.clone(),
-                            label: "set here".to_string(),
-                        }]),
-                    });
-                    continue;
-                }
-                pins.push(Pin {
-                    owner: owner.to_string(),
-                    group: group.to_string(),
-                    value: value.to_string(),
-                    span,
-                });
-                continue;
-            }
-            if let Some(first) = seen.get(&component) {
-                problems.push(Diagnostic {
-                    message: format!("`{component}` is listed twice in product `{name}`"),
-                    label: "list each component once".to_string(),
-                    span,
-                    related: Vec::from([Related {
-                        source: 0,
-                        span: first.clone(),
-                        label: "listed here".to_string(),
-                    }]),
-                });
-                continue;
-            }
-            seen.insert(component.clone(), span.clone());
-            kept.push((component, span));
-        }
-        products.push(Product {
-            name,
-            components: kept,
-            pins,
+    let entries: Vec<Entry> = table
+        .iter()
+        .flat_map(|(name, entries)| {
+            entries.iter().map(|entry| Entry {
+                product: name.get_ref(),
+                text: entry.get_ref(),
+                span: entry.span(),
+            })
+        })
+        .collect();
+    let (listed, pinned, found) = entail_check::product_entries(&entries);
+    problems.extend(found);
+    // Every product the table names, by name, with no entries yet.
+    let mut products: BTreeMap<&str, Product> = table
+        .keys()
+        .map(|name| {
+            let product = Product {
+                name: name.get_ref().clone(),
+                components: Vec::new(),
+                pins: Vec::new(),
+            };
+            (name.get_ref().as_str(), product)
+        })
+        .collect();
+    for listed in listed {
+        let component = (listed.component.to_string(), listed.span);
+        products
+            .get_mut(listed.product)
+            .unwrap()
+            .components
+            .push(component);
+    }
+    for pinned in pinned {
+        products.get_mut(pinned.product).unwrap().pins.push(Pin {
+            owner: pinned.owner.to_string(),
+            group: pinned.group.to_string(),
+            value: pinned.value.to_string(),
+            span: pinned.span,
         });
     }
-    products
+    products.into_values().collect()
 }
 
 /// The name of the table whose header comes last before byte `at` of

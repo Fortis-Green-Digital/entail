@@ -87,10 +87,113 @@ pub struct Listed<'a> {
 /// `span` in that file.
 #[derive(Debug, Clone)]
 pub struct Pinned<'a> {
+    pub product: &'a str,
     pub owner: &'a str,
     pub group: &'a str,
     pub value: &'a str,
     pub span: Span,
+}
+
+/// One entry of a product in `entail.toml`, such as `"Display"` or
+/// `"Thermostat.market = EU"`, at `span` in that file.
+#[derive(Debug, Clone)]
+pub struct Entry<'a> {
+    pub product: &'a str,
+    pub text: &'a str,
+    pub span: Span,
+}
+
+/// What `entries` list, in order: an entry with `=` is a pin, and any
+/// other a component. Also returns a diagnostic, with spans into
+/// `entail.toml`, for each entry with `=` that is not a pin `Owner.group =
+/// Value`, each pin of a group its product already set, and each component
+/// its product already listed; none of those is returned.
+pub fn product_entries<'a>(
+    entries: &[Entry<'a>],
+) -> (Vec<Listed<'a>>, Vec<Pinned<'a>>, Vec<Diagnostic>) {
+    let mut listed: Vec<Listed> = Vec::new();
+    let mut pinned: Vec<Pinned> = Vec::new();
+    let mut problems = Vec::new();
+    // Where each product first listed each component, and set each group.
+    let mut seen: BTreeMap<(&str, &str), Span> = BTreeMap::new();
+    let mut set: BTreeMap<(&str, &str, &str), Span> = BTreeMap::new();
+    for entry in entries {
+        let (product, span) = (entry.product, entry.span.clone());
+        if !entry.text.contains('=') {
+            let component = entry.text;
+            if let Some(first) = seen.get(&(product, component)) {
+                let message = format!("`{component}` is listed twice in product `{product}`");
+                let label = "list each component once";
+                problems.push(twice(message, label, span, first.clone(), "listed here"));
+                continue;
+            }
+            seen.insert((product, component), span.clone());
+            listed.push(Listed {
+                product,
+                component,
+                span,
+            });
+            continue;
+        }
+        let Some((owner, group, value)) = pin(entry.text) else {
+            problems.push(Diagnostic {
+                message: format!("`{}` is neither a component nor a pin", entry.text),
+                label: "write a pin as `Owner.group = Value`, as in `\"Thermostat.market = EU\"`"
+                    .to_string(),
+                span,
+                related: Vec::new(),
+            });
+            continue;
+        };
+        if let Some(first) = set.get(&(product, owner, group)) {
+            let message = format!("`{owner}.{group}` is set twice in product `{product}`");
+            let label = "a product sets each `const` group once";
+            problems.push(twice(message, label, span, first.clone(), "set here"));
+            continue;
+        }
+        set.insert((product, owner, group), span.clone());
+        pinned.push(Pinned {
+            product,
+            owner,
+            group,
+            value,
+            span,
+        });
+    }
+    (listed, pinned, problems)
+}
+
+/// A diagnostic at `span` for an entry its product already has at `first`.
+fn twice(message: String, label: &str, span: Span, first: Span, said: &str) -> Diagnostic {
+    Diagnostic {
+        message,
+        label: label.to_string(),
+        span,
+        related: Vec::from([Related {
+            source: 0,
+            span: first,
+            label: said.to_string(),
+        }]),
+    }
+}
+
+/// The owner, group, and value `entry` pins, if it is a pin: `Owner.group
+/// = Value`, each a name of letters, digits, `_`, and `-`, with spaces
+/// allowed around them.
+fn pin(entry: &str) -> Option<(&str, &str, &str)> {
+    let (left, value) = entry.split_once('=')?;
+    let (owner, group) = left.trim().split_once('.')?;
+    let name = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    };
+    let value = value.trim();
+    [owner, group, value]
+        .into_iter()
+        .all(name)
+        .then_some((owner, group, value))
 }
 
 /// A diagnostic, with spans into `entail.toml`, for each of `listed` that
@@ -766,6 +869,102 @@ mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
 
+    #[test]
+    fn reads_product_entries_and_flags_repeats_per_product() {
+        let toml = r#"a = ["D", " T.market= EU ", "D", "T.market = US", "T.m-2 = Low_1"]
+b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B", "T.m="]"#;
+        // Each quoted entry, with its product: the table name on its line.
+        let mut entries = Vec::new();
+        for line in toml.lines() {
+            let product = &line[..1];
+            let start = line.as_ptr() as usize - toml.as_ptr() as usize;
+            let mut at = 0;
+            while let Some(open) = line[at..].find('"') {
+                let open = at + open;
+                let close = open + 1 + line[open + 1..].find('"').unwrap();
+                let span = start + open..start + close + 1;
+                let text = &line[open + 1..close];
+                entries.push(Entry {
+                    product,
+                    text,
+                    span,
+                });
+                at = close + 1;
+            }
+        }
+        let (listed, pinned, found) = product_entries(&entries);
+        let listed: Vec<(&str, &str, &str)> = listed
+            .iter()
+            .map(|l| (l.product, l.component, &toml[l.span.clone()]))
+            .collect();
+        // The same component, or the same group, in two products is fine.
+        assert_eq!(listed, [("a", "D", "\"D\""), ("b", "D", "\"D\"")]);
+        let pinned: Vec<(&str, &str, &str, &str, &str)> = pinned
+            .iter()
+            .map(|p| (p.product, p.owner, p.group, p.value, &toml[p.span.clone()]))
+            .collect();
+        let expected = [
+            ("a", "T", "market", "EU", "\" T.market= EU \""),
+            ("a", "T", "m-2", "Low_1", "\"T.m-2 = Low_1\""),
+            ("b", "T", "market", "US", "\"T.market = US\""),
+        ];
+        assert_eq!(pinned, expected);
+        // Each diagnostic's message, label, and text, with its related ones.
+        type Shown<'a> = (&'a str, &'a str, &'a str, Vec<(&'a str, &'a str)>);
+        let shown: Vec<Shown> = found
+            .iter()
+            .map(|d| {
+                let related = d
+                    .related
+                    .iter()
+                    .map(|r| (&toml[r.span.clone()], r.label.as_str()));
+                let related = related.collect();
+                (
+                    d.message.as_str(),
+                    d.label.as_str(),
+                    &toml[d.span.clone()],
+                    related,
+                )
+            })
+            .collect();
+        let neither = |entry: &str| alloc::format!("`{entry}` is neither a component nor a pin");
+        let write = "write a pin as `Owner.group = Value`, as in `\"Thermostat.market = EU\"`";
+        let malformed = [
+            "T = A",
+            "T.m = ",
+            "T.m.x = A",
+            "T. = A",
+            "T.m = A B",
+            "T.m=",
+        ];
+        let messages: Vec<String> = malformed.iter().map(|m| neither(m)).collect();
+        let mut expected = Vec::from([
+            (
+                "`D` is listed twice in product `a`",
+                "list each component once",
+                "\"D\"",
+                Vec::from([("\"D\"", "listed here")]),
+            ),
+            (
+                "`T.market` is set twice in product `a`",
+                "a product sets each `const` group once",
+                "\"T.market = US\"",
+                Vec::from([("\" T.market= EU \"", "set here")]),
+            ),
+        ]);
+        let quoted: Vec<String> = malformed
+            .iter()
+            .map(|m| alloc::format!("\"{m}\""))
+            .collect();
+        for (message, entry) in messages.iter().zip(&quoted) {
+            expected.push((message.as_str(), write, entry.as_str(), Vec::new()));
+        }
+        assert_eq!(shown, expected);
+        // The repeats sit after the first of each, in `a`.
+        assert!(found[0].span.start > found[0].related[0].span.start);
+        assert!(found[1].span.end < toml.find('\n').unwrap());
+    }
+
     fn ontology<'a>(module: &'a str, text: &'a str) -> Source<'a> {
         Source {
             module: Some(module),
@@ -916,6 +1115,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &(owner, group, value))| Pinned {
+                product: "p",
                 owner,
                 group,
                 value,

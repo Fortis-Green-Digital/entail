@@ -950,6 +950,7 @@ fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Dia
         .iter()
         .flat_map(|p| {
             p.pins.iter().map(|pin| entail_check::Pinned {
+                product: &p.name,
                 owner: &pin.owner,
                 group: &pin.group,
                 value: &pin.value,
