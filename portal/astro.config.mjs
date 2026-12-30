@@ -14,6 +14,8 @@ const entail = JSON.parse(
 const docs = process.env.ENTAIL_DOCS_URL ?? 'http://localhost:4321/';
 
 export default defineConfig({
+	// The public address, for canonical links and the sitemap.
+	site: 'https://portal.entail.fgdlabs.com',
 	server: { port: 4322 },
 	// site/'s stylesheet lives outside this project.
 	vite: { server: { fs: { allow: ['..'] } } },

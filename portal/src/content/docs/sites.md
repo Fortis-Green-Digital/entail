@@ -5,10 +5,10 @@ description: How to edit and build the user documentation in site/ and this deve
 
 entail has two websites, both built with [Astro](https://astro.build) and [Starlight](https://starlight.astro.build):
 
-| Folder | Site | For | Preview |
-| --- | --- | --- | --- |
-| `site/` | User documentation | People who write and verify specs | http://localhost:4321 |
-| `portal/` | Developer portal | People who work on entail itself | http://localhost:4322 |
+| Folder | Site | For | Address | Preview |
+| --- | --- | --- | --- | --- |
+| `site/` | User documentation | People who write and verify specs | https://entail.fgdlabs.com | http://localhost:4321 |
+| `portal/` | Developer portal | People who work on entail itself | https://portal.entail.fgdlabs.com | http://localhost:4322 |
 
 Put a page in `site/` when it helps someone use entail: the language, the commands, their output, and how to install them. Put it in `portal/` when it explains how entail is built or how to change it: crates, tests, internals, and these sites. A user page may say what entail guarantees, such as "every conflict reported is real", and leave how it does so to the portal.
 
@@ -22,7 +22,22 @@ Both need Node 22.23.4 or later, which Astro requires. They build with npm, outs
 npm run build                           # in either folder: the static site, in dist/
 ```
 
-Each site links to the other in its header. The address comes from `social` in its `astro.config.mjs`, which reads `ENTAIL_PORTAL_URL` in `site/` and `ENTAIL_DOCS_URL` in `portal/`, and falls back to the local preview. Set both when you build for a real host.
+Each site links to the other in its header. The address comes from `social` in its `astro.config.mjs`, which reads `ENTAIL_PORTAL_URL` in `site/` and `ENTAIL_DOCS_URL` in `portal/`, and falls back to the local preview. Set both when you build for a real host. Each config's `site` holds its public address, which Starlight uses for canonical links and the sitemap; change it there if the site moves.
+
+## Hosting
+
+Each site is its own project on a static host such as Cloudflare Pages, both built from this repository. The host clones the whole repository, so the portal can still read `../site/` and `../editors/`.
+
+| Setting | User documentation | Developer portal |
+| --- | --- | --- |
+| Root directory | `site` | `portal` |
+| Build command | `npm ci && npm run build` | `npm ci && npm run build` |
+| Output directory | `dist` | `dist` |
+| `NODE_VERSION` | `22.23.4` | `22.23.4` |
+| Link to the other site | `ENTAIL_PORTAL_URL=https://portal.entail.fgdlabs.com/` | `ENTAIL_DOCS_URL=https://entail.fgdlabs.com/` |
+| Custom domain | `entail.fgdlabs.com` | `portal.entail.fgdlabs.com` |
+
+In the DNS for `fgdlabs.com`, each domain is a CNAME to its project's host address, such as `<project>.pages.dev`, and the host issues its HTTPS certificate.
 
 ## Writing a page
 

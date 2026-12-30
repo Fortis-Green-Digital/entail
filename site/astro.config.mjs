@@ -14,6 +14,8 @@ const entail = JSON.parse(
 const portal = process.env.ENTAIL_PORTAL_URL ?? 'http://localhost:4322/';
 
 export default defineConfig({
+	// The public address, for canonical links and the sitemap.
+	site: 'https://entail.fgdlabs.com',
 	integrations: [
 		starlight({
 			title: 'entail',
