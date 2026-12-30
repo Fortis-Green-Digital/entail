@@ -11,7 +11,7 @@
 //! meets the invariants holds.
 //!
 //! Every name is written as a quoted D2 key, so a name such as `label` or
-//! `shut-down` stays a name and never a D2 keyword.
+//! `shutDown` stays a name and never a D2 keyword.
 //!
 //! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 //!
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn quotes_what_d2_would_read_as_syntax() {
-        assert_eq!(quote("shut-down"), "\"shut-down\"");
+        assert_eq!(quote("shutDown"), "\"shutDown\"");
         assert_eq!(
             quote("a \"b\" \\ ${c}\nd"),
             "\"a \\\"b\\\" \\\\ \\${c}\\nd\""

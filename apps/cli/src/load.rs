@@ -154,7 +154,8 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
 
 /// The module name of the file at `relative`, a path under an ontology
 /// root, such as `hvac.sensors` for `hvac/sensors.onto.entail`. `None` when
-/// a part is empty or holds a `.`, because no import could name it.
+/// a part is not a name, such as one with `.` or `-` in it, because no
+/// import could name it.
 fn module_name(relative: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for part in relative.iter() {
@@ -162,7 +163,10 @@ fn module_name(relative: &Path) -> Option<String> {
     }
     let last = parts.last_mut()?;
     *last = last.strip_suffix(ONTOLOGY)?;
-    let invalid = |part: &&str| part.is_empty() || part.contains('.');
+    let invalid = |part: &&str| {
+        !part.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
     if parts.iter().any(invalid) {
         return None;
     }
@@ -211,8 +215,8 @@ fn naming(canonical: &Path, roots: &[PathBuf]) -> Result<String, Diagnostic> {
     module_name(relative).ok_or_else(|| {
         problem(
             format!("no import can name `{}`", relative.display()),
-            "a module's folder and file names cannot contain `.`; write \
-             `hvac/sensors.onto.entail` for `hvac.sensors`",
+            "a module's folder and file names must start with a letter and hold \
+             only letters, digits, and `_`; write `hvac/sensors.onto.entail` for `hvac.sensors`",
         )
     })
 }
@@ -456,6 +460,13 @@ mod tests {
             dotted.label.contains("`hvac/sensors.onto.entail`"),
             "{dotted:?}"
         );
+        for path in [
+            "/p/ontology/hvac-fan.onto.entail",
+            "/p/ontology/air-con/fan.onto.entail",
+            "/p/ontology/hvac/_fan.onto.entail",
+        ] {
+            assert!(naming(path).is_err(), "{path}");
+        }
         let outside = naming("/p/specs/fan.onto.entail").unwrap_err();
         assert_eq!(
             outside.message,

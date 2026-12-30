@@ -33,7 +33,7 @@ Each pattern but the ubiquitous one adds one kind of condition. The example proj
 | Ubiquitous | no trigger, written as an `invariant` | `invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }` |
 | Event-driven | `when event` | `when reading the Thermostat shall log Reading` |
 | State-driven | `while Subject is Value` | `while Thermostat is On and Thermostat is Idle when reading the Thermostat shall be Heating` |
-| Unwanted behaviour | `if event then` | `if sensorFault then the Thermostat shall shut-down` |
+| Unwanted behaviour | `if event then` | `if sensorFault then the Thermostat shall shutDown` |
 | Optional feature | `where Component`, or `where Subject is Value` for a `const` state | `where Thermostat is EU when sensorFault the Thermostat shall log some Error` |
 
 :::note

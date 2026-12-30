@@ -71,7 +71,7 @@ The parser accepts conditions in any order and number, then reports what is wron
 
 ## Names
 
-A name starts with a letter and continues with letters, digits, `_`, and `-`, so `shut-down` and `THERM-001` are names. A module path joins names with `.`.
+A name starts with a letter and continues with letters, digits, and `_`, so write it in camelCase, as in `shutDown`, or snake_case, as in `heat_mode`. A requirement ID may also hold `-`, as in `THERM-001`; any other name with `-` is an error that suggests both spellings. A module path joins names with `.`, so an ontology file's folders and name follow the same rule.
 
 ## Reserved keywords
 

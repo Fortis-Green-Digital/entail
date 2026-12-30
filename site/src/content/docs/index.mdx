@@ -31,7 +31,7 @@ object Thermostat {
   power = On | Off
   on reading()
   on sensorFault()
-  shut-down()
+  shutDown()
 }
 
 // specs/thermostat.spec.entail
@@ -48,7 +48,7 @@ requirement THERM-003 {
   the Thermostat shall be Heating
 }
 
-requirement THERM-004 { if sensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if sensorFault then the Thermostat shall shutDown }
 ```
 
 ## Two commands: check and verify

@@ -9,7 +9,7 @@ object Thermostat {
   on sensorFault()
   log(Message)
   show(Message)
-  shut-down()
+  shutDown()
   has display?: Display
 }
 object Display { show(Message) }

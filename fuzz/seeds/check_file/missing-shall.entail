@@ -1,2 +1,2 @@
 requirement A-1 { the Heater "turn on" }
-requirement A-2 { the Heater shall turn-off }
+requirement A-2 { the Heater shall turnOff }

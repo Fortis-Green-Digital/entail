@@ -1,3 +1,3 @@
-requirement A-1 { the Heater shall turn-on }
-requirement A-1 { the Heater shall turn-off }
+requirement A-1 { the Heater shall turnOn }
+requirement A-1 { the Heater shall turnOff }
 requirement A-2 { the Heater "broken" }

@@ -10,7 +10,7 @@ object Thermostat {
   on sensorFault()
   on reset()
   log(Message)
-  shut-down()
+  shutDown()
   has display?: Display
 }
 object Display { show(Message) }
@@ -25,7 +25,7 @@ requirement THERM-002 { when reading the Thermostat shall log Reading within 1 s
 requirement THERM-003 { while the Thermostat is Heating for 5 min and Thermostat is Healthy when reading the Thermostat shall log Reading every 1 s }
 
 // Unwanted behaviour
-requirement THERM-004 { if sensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if sensorFault then the Thermostat shall shutDown }
 
 // An optional component's state needs `where`
 requirement THERM-005 { where Display when Display.press the Thermostat shall log Error immediately }

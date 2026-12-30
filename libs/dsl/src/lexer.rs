@@ -88,8 +88,13 @@ pub(crate) enum Token<'src> {
     LBracket,
     #[token("]")]
     RBracket,
-    #[regex(r"[A-Za-z][A-Za-z0-9_-]*")]
+    #[regex(r"[A-Za-z][A-Za-z0-9_]*")]
     Name(&'src str),
+    /// A word with a `-` in it, such as `THERM-001`. Only a requirement ID
+    /// may be one; a name in snake_case or camelCase may not, and the
+    /// parser says so where a name goes.
+    #[regex(r"[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9_-]*")]
+    Dashed(&'src str),
     /// Digits, with an optional fraction, such as `30` or `1.5`. A duration
     /// takes only whole numbers, but a fraction lexes as one number so its
     /// diagnostic can say so.
@@ -264,7 +269,7 @@ impl fmt::Display for Token<'_> {
             Self::Hash => "#",
             Self::LBracket => "[",
             Self::RBracket => "]",
-            Self::Name(text) | Self::Number(text) => text,
+            Self::Name(text) | Self::Dashed(text) | Self::Number(text) => text,
             Self::Str(text) | Self::UnclosedStr(text) => return write!(f, "{text}"),
         };
         write!(f, "`{symbol}`")
@@ -305,7 +310,7 @@ mod tests {
         assert_eq!(
             lex("if-1 forecast stated online inside s"),
             [
-                Token::Name("if-1"),
+                Token::Dashed("if-1"),
                 Token::Name("forecast"),
                 Token::Name("stated"),
                 Token::Name("online"),

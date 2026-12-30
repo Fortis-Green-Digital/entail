@@ -543,7 +543,9 @@ fn resolve_imports(
         for import in &spec.imports {
             let module = import.module.text.as_str();
             let target = modules.get(module).copied();
-            if target.is_none() {
+            // The parser flags a module name with `-`, and no file can
+            // have one.
+            if target.is_none() && !module.contains('-') {
                 let path = module.replace('.', "/");
                 diagnostics[i].push(Diagnostic {
                     message: format!("cannot find module `{module}`"),
@@ -998,16 +1000,16 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
     fn flags_each_repeat_of_an_id_after_the_first() {
         let src = r#"
             object Heater {
-              turn-on()
-              turn-off()
-              stay-on()
-              stay-off()
+              turnOn()
+              turnOff()
+              stayOn()
+              stayOff()
             }
             subject Heater
-            requirement A-1 { the Heater shall not turn-on }
-            requirement A-2 { the Heater shall not turn-off }
-            requirement A-1 { the Heater shall not stay-on }
-            requirement A-1 { the Heater shall not stay-off }
+            requirement A-1 { the Heater shall not turnOn }
+            requirement A-2 { the Heater shall not turnOff }
+            requirement A-1 { the Heater shall not stayOn }
+            requirement A-1 { the Heater shall not stayOff }
         "#;
         let diagnostics = check_source(src);
         let flagged: Vec<usize> = diagnostics.iter().map(|d| d.span.start).collect();
@@ -1244,11 +1246,11 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
     #[test]
     fn reports_parse_and_check_diagnostics_in_source_order() {
         let src = r#"
-            object Heater { turn-on()
-              turn-off() }
+            object Heater { turnOn()
+              turnOff() }
             subject Heater
-            requirement A-1 { the Heater shall not turn-on }
-            requirement A-1 { the Heater shall not turn-off }
+            requirement A-1 { the Heater shall not turnOn }
+            requirement A-1 { the Heater shall not turnOff }
             requirement A-2 { the Heater "broken" }
         "#;
         let messages: Vec<String> = check_source(src).into_iter().map(|d| d.message).collect();
@@ -1296,7 +1298,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         let sources = [
             ontology("devices", ""),
             spec(
-                "import devices\nimport hvac.sensors\nimport thermostat\nsubject H\n\
+                "import devices\nimport hvac.sensors\nimport air-con\nimport thermostat\nsubject H\n\
                  requirement A { the H shall not x }",
             ),
             // A spec cannot be imported, whatever module it is given.
@@ -1310,8 +1312,10 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         let found = check_project(&sources).diagnostics;
         assert_eq!(
             flagged(&sources, &found),
-            [(1, "hvac.sensors"), (1, "thermostat")]
+            [(1, "hvac.sensors"), (1, "air-con"), (1, "thermostat")]
         );
+        // `air-con` gets only the parser's diagnostic.
+        assert_eq!(found[1][1].message, "the name `air-con` contains `-`");
         let d = &found[1][0];
         assert_eq!(d.message, "cannot find module `hvac.sensors`");
         assert_eq!(
@@ -1320,7 +1324,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         );
         assert_eq!(
             imports(sources[1].text),
-            ["devices", "hvac.sensors", "thermostat"]
+            ["devices", "hvac.sensors", "air-con", "thermostat"]
         );
     }
 
@@ -2042,7 +2046,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         // Door and Valve both have an `Idle`, so a value links to the one
         // of its object, and a link from the wrong place shows.
         let shapes = "enum Level = Low | High\n\
-                      object Door {\n  mode = Idle | Open\n  on knock()\n  open-up(Level)\n  \
+                      object Door {\n  mode = Idle | Open\n  on knock()\n  openUp(Level)\n  \
                       ring()\n  has bell?: Bell\n}\n\
                       object Valve {\n  mode = Shut | Idle\n  level: Level\n}\n\
                       object Bell { on chime() }";
@@ -2051,7 +2055,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         let reqs = "import shapes\nimport gates\nsubject Door\nobject Valve\nobject Bell\n\
                     object Shed\n\
                     requirement A { where Bell while Valve is Idle when Bell.chime \
-                    the Door shall open-up High }\n\
+                    the Door shall openUp High }\n\
                     requirement B { when bell the Door shall be Idle }\n\
                     requirement C { if mode then the Door shall ring }\n\
                     requirement D { when Shed.thud the Door shall ring }";
@@ -2081,7 +2085,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
                 ("Bell", 0, bell),
                 ("chime", 0, at("chime", 0)),
                 ("Door", 0, door),
-                ("open-up", 0, at("open-up", 0)),
+                ("openUp", 0, at("openUp", 0)),
                 ("High", 0, at("High", 0)),
                 // A component where an event belongs still leads to it.
                 ("bell", 0, at("bell", 0)),

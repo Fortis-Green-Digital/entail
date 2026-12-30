@@ -24,7 +24,7 @@ requirement THERM-003 {
 }
 
 // Unwanted behaviour
-requirement THERM-004 { if sensorFault then the Thermostat shall shut-down }
+requirement THERM-004 { if sensorFault then the Thermostat shall shutDown }
 
 // A state keeps its value through a step unless a requirement on that
 // event sets it. Without THERM-006, a fault while Heating would leave the

@@ -32,6 +32,8 @@ const ENUM_NAME: &str = "enum name";
 const PROPERTY_NAME: &str = "property name";
 const TYPE_NAME: &str = "type name";
 const ATTRIBUTE_KEY: &str = "attribute key";
+/// What a name with `-` in it is reported against.
+const DASHED: &str = "name without `-`";
 const NAMES: [&str; 12] = [
     REQUIREMENT_ID,
     MODULE_NAME,
@@ -72,6 +74,9 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
         .map((src.len()..src.len()).into(), |(t, s)| (t, s));
 
     let (items, errors) = spec_parser().parse(input).into_output_errors();
+    // A name with `-` is reported beside any other error at it, so it is
+    // kept apart from the deduplication below.
+    let (dashed, errors): (Vec<_>, Vec<_>) = errors.into_iter().partition(is_dashed);
     let mut diagnostics: Vec<Diagnostic> = errors.into_iter().map(to_diagnostic).collect();
     let mut spec = Spec {
         imports: Vec::new(),
@@ -188,7 +193,21 @@ pub fn parse(src: &str) -> (Spec, Vec<Diagnostic>) {
     // keyword that ends a broken body and then starts no item. The sort is
     // stable, so the first, more specific diagnostic is kept.
     diagnostics.dedup_by_key(|d| d.span.start);
+    // Backtracking can check one name twice.
+    let mut dashed: Vec<Diagnostic> = dashed.into_iter().map(to_diagnostic).collect();
+    dashed.sort_by_key(|d| d.span.start);
+    dashed.dedup_by_key(|d| d.span.start);
+    diagnostics.extend(dashed);
+    diagnostics.sort_by_key(|d| d.span.start);
     (spec, diagnostics)
+}
+
+/// Whether `error` reports a name with `-` in it.
+fn is_dashed(error: &Rich<Token>) -> bool {
+    matches!(error.found(), Some(Token::Dashed(_)))
+        && error
+            .expected()
+            .any(|pattern| *pattern == RichPattern::Label(DASHED.into()))
 }
 
 /// `#[key = "text", …]`: its keys and values, and its span.
@@ -568,7 +587,27 @@ fn spec_parser<'tok, 'src: 'tok, I>()
 where
     I: ValueInput<'tok, Token = Token<'src>, Span = SimpleSpan>,
 {
-    let name = select! { Token::Name(name) => name }.map_with(|name: &str, e| Text {
+    // A requirement ID may hold `-`, as in `THERM-001`.
+    let word = select! { Token::Name(word) => word, Token::Dashed(word) => word };
+    let id = word.map_with(|id: &str, e| Text {
+        text: id.to_string(),
+        span: SimpleSpan::into_range(e.span()),
+    });
+    // Any other name is snake_case or camelCase. One with `-` is flagged
+    // and kept, so the item's other checks still run.
+    let undashed = word.validate(|word: &'src str, e, emitter| {
+        if word.contains('-') {
+            let found = Some(Token::Dashed(word).into());
+            let expected = [RichPattern::Label(DASHED.into())];
+            emitter.emit(<Rich<'tok, Token<'src>> as LabelError<
+                'tok,
+                I,
+                RichPattern<'tok, Token<'src>>,
+            >>::expected_found(expected, found, e.span()));
+        }
+        word
+    });
+    let name = undashed.map_with(|name: &str, e| Text {
         text: name.to_string(),
         span: SimpleSpan::into_range(e.span()),
     });
@@ -668,9 +707,9 @@ where
     // without `of`, such as a name with a space in it, are told to expect
     // at the second name, as if the list branch were not there.
     let reached = |label, next: Keyword| {
-        let second = select! { Token::Name(name) => name }.map_with(|name: &str, e| {
+        let second = undashed.map_with(|word: &'src str, e| {
             let span: SimpleSpan = e.span();
-            (name, span)
+            (word, span)
         });
         choice((
             relation
@@ -925,7 +964,7 @@ where
         just(keyword(Keyword::Requirement)).to(false),
         just(keyword(Keyword::Invariant)).to(true),
     ))
-    .then(name.labelled(REQUIREMENT_ID))
+    .then(id.labelled(REQUIREMENT_ID))
     .then(body)
     .map_with(|((invariant, id), body), e| {
         let Some((lead, ((((((system, reach), not), response), time), stray), last))) = body else {
@@ -1399,6 +1438,32 @@ fn to_diagnostic(error: Rich<Token>) -> Diagnostic {
                 related: Vec::new(),
             };
         }
+        Some(Token::Dashed(word)) if is_dashed(&error) => {
+            let parts: Vec<&str> = word.split('-').filter(|part| !part.is_empty()).collect();
+            let snake = parts.join("_");
+            let mut camel = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                let mut chars = part.chars();
+                if i > 0
+                    && let Some(first) = chars.next()
+                {
+                    camel.extend(first.to_uppercase());
+                }
+                camel.push_str(chars.as_str());
+            }
+            // `x-` has one spelling without its `-`.
+            let spellings = if snake == camel {
+                format!("`{snake}`")
+            } else {
+                format!("`{snake}` or `{camel}`")
+            };
+            return Diagnostic {
+                message: format!("the name `{word}` contains `-`"),
+                label: format!("write it without `-`, such as {spellings}"),
+                span,
+                related: Vec::new(),
+            };
+        }
         Some(token @ Token::Keyword(_)) if wants_name => {
             // The author may have used the word as a name or left a name
             // out, so the message must be true either way.
@@ -1495,13 +1560,13 @@ mod tests {
 
     #[test]
     fn the_object_and_the_note_are_optional() {
-        let req = one("requirement A { the T shall shut-down }");
+        let req = one("requirement A { the T shall shutDown }");
         let (name, object) = action(&req);
         assert_eq!(
             (name.text.as_str(), object, &req.note),
-            ("shut-down", None, &None)
+            ("shutDown", None, &None)
         );
-        let src = "#[note = \"now\"] requirement A { the T shall shut-down }";
+        let src = "#[note = \"now\"] requirement A { the T shall shutDown }";
         let req = one(src);
         assert_eq!(action(&req).1, None);
         assert_eq!(req.note.unwrap().text, "now");
@@ -1533,7 +1598,7 @@ mod tests {
         };
         assert_eq!(at(src, &event.name), "ReadingArrives");
 
-        let src = "requirement A { while Door is Open if SensorFault then the T shall shut-down }";
+        let src = "requirement A { while Door is Open if SensorFault then the T shall shutDown }";
         let req = one(src);
         let Some(Trigger::If(event)) = &req.trigger else {
             panic!("{:?}", req.trigger);
@@ -1828,7 +1893,7 @@ mod tests {
 
     #[test]
     fn if_needs_then() {
-        let src = "requirement A { if SensorFault the T shall shut-down }";
+        let src = "requirement A { if SensorFault the T shall shutDown }";
         let diagnostics = broken(src);
         assert_eq!(flagged(src, &diagnostics), ["SensorFault"]);
         assert_eq!(diagnostics[0].message, "`if` needs `then` after its event");
@@ -2004,7 +2069,7 @@ mod tests {
     fn reports_a_missing_shall_and_keeps_parsing() {
         let src = r#"
             requirement A-1 { the Heater "turn on" }
-            requirement A-2 { the Heater shall turn-off }
+            requirement A-2 { the Heater shall turnOff }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-2"]);
@@ -2019,9 +2084,9 @@ mod tests {
     #[test]
     fn recovers_from_text_between_requirements() {
         let src = r#"
-            requirement A-1 { the Heater shall turn-on }
+            requirement A-1 { the Heater shall turnOn }
             stray words here
-            requirement A-2 { the Heater shall turn-off }
+            requirement A-2 { the Heater shall turnOff }
         "#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(ids(&spec), ["A-1", "A-2"]);
@@ -2034,7 +2099,7 @@ mod tests {
 
     #[test]
     fn reports_an_unclosed_requirement_at_end_of_file() {
-        let src = r#"requirement A-1 { the Heater shall turn-on"#;
+        let src = r#"requirement A-1 { the Heater shall turnOn"#;
         let (spec, diagnostics) = parse(src);
         assert_eq!(spec.requirements, []);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -2173,6 +2238,55 @@ mod tests {
         assert_eq!(ids(&spec), ["A-2"]);
         assert_eq!(flagged(src, &diagnostics), ["\"turn on }"]);
         assert_eq!(diagnostics[0].message, "this string is not closed");
+    }
+
+    #[test]
+    fn a_name_cannot_contain_a_dash_but_an_id_can() {
+        let src = "import hvac.air-con\n\
+                   requirement THERM-1 { while Air-Con is Low-Power the H shall shut-down }\n\
+                   requirement B { when save one archived Old-File of Drive shall backup }\n\
+                   object Fan { heat_mode = Off | Eco--hot- }";
+        let (spec, diagnostics) = parse(src);
+        assert_eq!(ids(&spec), ["THERM-1", "B"]);
+        assert_eq!(
+            flagged(src, &diagnostics),
+            [
+                "air-con",
+                "Air-Con",
+                "Low-Power",
+                "shut-down",
+                "Old-File",
+                "Eco--hot-"
+            ]
+        );
+        assert_eq!(diagnostics[3].message, "the name `shut-down` contains `-`");
+        assert_eq!(
+            diagnostics[3].label,
+            "write it without `-`, such as `shut_down` or `shutDown`"
+        );
+        assert_eq!(
+            diagnostics[5].label,
+            "write it without `-`, such as `Eco_hot` or `EcoHot`"
+        );
+        let (_, diagnostics) = parse("object x- { }");
+        assert_eq!(diagnostics[0].label, "write it without `-`, such as `x`");
+        // Another error at the same name still shows, before the dash's.
+        let src = "requirement A { while Old Bad-Thing is X when go the T shall stop }";
+        let (_, diagnostics) = parse(src);
+        let shown: Vec<(&str, &str)> = diagnostics
+            .iter()
+            .map(|d| (&src[d.span.clone()], d.message.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Bad-Thing", "unexpected `Bad-Thing`"),
+                ("Bad-Thing", "the name `Bad-Thing` contains `-`"),
+            ]
+        );
+        // Where no name goes, a dashed word is only unexpected.
+        let (_, diagnostics) = parse("requirement A { the H shall x }\nstray-word");
+        assert_eq!(diagnostics[0].message, "unexpected `stray-word`");
     }
 
     #[test]

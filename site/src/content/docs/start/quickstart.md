@@ -38,7 +38,7 @@ object Thermostat {
   on reset()
   log(Message)
   heat()
-  shut-down()
+  shutDown()
   has display?: Display
 }
 

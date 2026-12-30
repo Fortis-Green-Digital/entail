@@ -869,9 +869,9 @@ mod tests {
     }
 
     const TOML: &str = "[project]\nbase_iri = \"https://example.com/t#\"\n";
-    const ONTOLOGY: &str = "object Door {\n  on knock()\n  open-up()\n}\n";
+    const ONTOLOGY: &str = "object Door {\n  on knock()\n  openUp()\n}\n";
     const SPEC: &str =
-        "import doors\nsubject Door\nrequirement A { when knock the Door shall open-up }\n";
+        "import doors\nsubject Door\nrequirement A { when knock the Door shall openUp }\n";
 
     fn project(name: &str) -> (PathBuf, Uri, Uri) {
         let dir = tree(
@@ -894,8 +894,8 @@ mod tests {
         // Unsaved: the disk's spec has no problem, the editor's has two,
         // one after a character that takes two UTF-16 units.
         let broken = "import doors\nsubject Door\n// 😀\n\
-                      requirement A { when bang the Door shall open-up }\n\
-                      requirement A { the Door shall not open-up }\n";
+                      requirement A { when bang the Door shall openUp }\n\
+                      requirement A { the Door shall not openUp }\n";
         client.open(&spec, broken);
         let published = client.published(&spec);
         assert_eq!(published.version, Some(1));
@@ -944,18 +944,18 @@ mod tests {
         // Unsaved, with the requirement a line further down than on disk.
         client.open(
             &spec,
-            "import doors\nsubject Door\n\nrequirement A { when knock the Door shall open-up }\n",
+            "import doors\nsubject Door\n\nrequirement A { when knock the Door shall openUp }\n",
         );
-        // Inside `open-up`, past its hyphen.
+        // Inside `openUp`, near its end.
         let found = client.definition(&spec, 3, 47);
         let range = |line: u32, from: u32, to: u32| json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}});
         assert_eq!(
             found,
             json!([{
-                "originSelectionRange": range(3, 42, 49),
+                "originSelectionRange": range(3, 42, 48),
                 "targetUri": ontology,
-                "targetRange": range(2, 2, 9),
-                "targetSelectionRange": range(2, 2, 9),
+                "targetRange": range(2, 2, 8),
+                "targetSelectionRange": range(2, 2, 8),
             }])
         );
         // At the end of `knock`, the subject line, and the module an
@@ -1008,7 +1008,7 @@ mod tests {
         // And it still serves.
         client.open(
             &spec,
-            "import doors\nsubject Door\nrequirement A { when bang the Door shall open-up }\n",
+            "import doors\nsubject Door\nrequirement A { when bang the Door shall openUp }\n",
         );
         assert_eq!(
             client.diagnostics(&spec)[0].2,
@@ -1029,7 +1029,7 @@ mod tests {
         let mut client = Client::start(true, false);
         client.open(
             &spec,
-            "import doors\nsubject Door\nrequirement A { when bang the Door shall open-up }\n",
+            "import doors\nsubject Door\nrequirement A { when bang the Door shall openUp }\n",
         );
         assert_eq!(
             client.diagnostics(&spec)[0].2,
@@ -1054,7 +1054,7 @@ mod tests {
                 ("entail.toml", TOML),
                 (
                     "ontology/doors.onto.entail",
-                    "object Door {\n  open-up()\n}\n",
+                    "object Door {\n  openUp()\n}\n",
                 ),
                 ("specs/d.spec.entail", SPEC),
             ],
@@ -1219,7 +1219,7 @@ mod tests {
         client.change(
             &p,
             2,
-            "import doors\nsubject Door\nrequirement B { when knock the Door shall open-up }\n",
+            "import doors\nsubject Door\nrequirement B { when knock the Door shall openUp }\n",
         );
         assert_eq!(client.republished(&q), 0);
         client.stop();
@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn a_file_in_no_project_is_cleared_when_it_closes() {
         // On disk too, so a check after closing would find the problem.
-        let text = "subject Door\nrequirement A { the Door shall not open-up }\n";
+        let text = "subject Door\nrequirement A { the Door shall not openUp }\n";
         let dir = tree("lsp-alone", &[("a.spec.entail", text)]);
         let spec = uri_of(&dir.join("a.spec.entail")).unwrap();
         let mut client = Client::start(true, false);

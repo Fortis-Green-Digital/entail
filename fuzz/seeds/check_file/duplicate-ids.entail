@@ -1,4 +1,4 @@
-requirement A-1 { the Heater shall turn-on }
-requirement A-2 { the Heater shall turn-off }
-requirement A-1 { the Heater shall stay-on }
-requirement A-1 { the Heater shall stay-off }
+requirement A-1 { the Heater shall turnOn }
+requirement A-2 { the Heater shall turnOff }
+requirement A-1 { the Heater shall stayOn }
+requirement A-1 { the Heater shall stayOff }
