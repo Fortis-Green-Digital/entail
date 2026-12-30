@@ -5,6 +5,7 @@
 #![warn(clippy::missing_docs_in_private_items)]
 
 mod config;
+mod diagram;
 mod load;
 mod lsp;
 mod verify;
@@ -83,6 +84,42 @@ enum Command {
         timeout: u32,
         /// The most instances of each kind, an object a list holds, that
         /// a check covers: every tree up to that many is checked.
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+        slots: u16,
+    },
+    /// Write D2 diagrams of the project around the current directory.
+    ///
+    /// Checks the project as `entail check` does first, and stops if that
+    /// finds a problem. Writes `ontology.d2`, a class diagram of its
+    /// objects, enums, and unions, and for each subject whose states a
+    /// requirement names, `<Subject>.states.d2`: a box for each state
+    /// group, with a transition labelled with its trigger, guards, and
+    /// requirement for each value a requirement moves it from and to, and
+    /// a note of the invariants about the subject. A value with no
+    /// transition out keeps its value through every step. Each arrow shows
+    /// what one requirement allows, whatever the others say.
+    ///
+    /// With `--solve`, also writes `<Subject>.steps.d2`, drawn by the z3
+    /// solver in the product with every optional component: an arrow for
+    /// each move some step can make while every requirement holds, with a
+    /// line for each event that can start it and the requirements that set
+    /// the state in such a step, and a faded value for each one no state
+    /// that meets the invariants holds. It runs z3 as `entail verify` does.
+    /// Prints each file's path. Render them with D2, as in `d2
+    /// diagrams/ontology.d2`.
+    Diagram {
+        /// The folder to write the diagrams into, created if needed.
+        #[arg(long, default_value = "diagrams")]
+        out: PathBuf,
+        /// Also draw the moves the z3 solver finds possible.
+        #[arg(long)]
+        solve: bool,
+        /// With `--solve`, the most seconds z3 may take over one query,
+        /// after which the move counts as undecided; 0 means no limit.
+        #[arg(long, default_value_t = 60)]
+        timeout: u32,
+        /// With `--solve`, the most instances of each kind, an object a
+        /// list holds, that a move may involve.
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
         slots: u16,
     },
@@ -332,6 +369,35 @@ fn main() -> ExitCode {
             };
             verify(&cwd, format, usize::from(slots), &mut io, &mut z3)
         }
+        Command::Diagram {
+            out,
+            solve,
+            timeout,
+            slots,
+        } => {
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    eprintln!("error: cannot read the current directory: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            let stderr = std::io::stderr();
+            let color = stderr.is_terminal();
+            let mut io = Io {
+                out: &mut stdout,
+                err: &mut stderr.lock(),
+                color,
+            };
+            // Making it runs nothing, so it is made even when unused.
+            let exe = std::env::current_exe().and_then(std::fs::canonicalize);
+            let mut z3 = entail_z3::Z3::on_path();
+            z3.program = solver(std::env::var_os("ENTAIL_Z3"), exe.ok().as_deref());
+            z3.timeout_secs = Some(timeout);
+            let solve = solve.then_some((&mut z3, usize::from(slots)));
+            diagram(&cwd, &out, solve, &mut io)
+        }
         Command::Lsp => {
             let (connection, threads) = lsp_server::Connection::stdio();
             let served = lsp::serve(&connection);
@@ -390,27 +456,9 @@ fn verify<S: Solver>(
 where
     S::Error: std::fmt::Display,
 {
-    let Some(toml) = config::find(cwd) else {
-        let _ = writeln!(
-            io.err,
-            "error: there is no `{}` in {} or its parents; `entail verify` checks a whole project",
-            config::FILE_NAME,
-            cwd.display()
-        );
+    let Some((toml, found)) = checked_project(cwd, "verify", "verifying", format, io) else {
         return ExitCode::FAILURE;
     };
-    let found = match gather(cwd, &[], &Open::new()) {
-        Ok(found) => found,
-        Err(problem) => {
-            let _ = writeln!(io.err, "error: {problem}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if has_problems(&found) {
-        report_found(&found, format, io.out, io.err, io.color);
-        let _ = writeln!(io.err, "error: fix these problems before verifying");
-        return ExitCode::FAILURE;
-    }
     // Checking read and parsed it already, so this fails only if it
     // changed since.
     let read = std::fs::read_to_string(&toml).map_err(|e| e.to_string());
@@ -451,6 +499,82 @@ where
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The `entail.toml` of the project around `cwd` and every file it
+/// checked, if it passes `entail check`. Otherwise writes why to `io`, as
+/// `command` would before `doing`, and the check's report in `format`.
+fn checked_project(
+    cwd: &Path,
+    command: &str,
+    doing: &str,
+    format: Format,
+    io: &mut Io<impl Write, impl Write>,
+) -> Option<(PathBuf, Found)> {
+    let Some(toml) = config::find(cwd) else {
+        let _ = writeln!(
+            io.err,
+            "error: there is no `{}` in {} or its parents; `entail {command}` checks a whole \
+             project",
+            config::FILE_NAME,
+            cwd.display()
+        );
+        return None;
+    };
+    let found = match gather(cwd, &[], &Open::new()) {
+        Ok(found) => found,
+        Err(problem) => {
+            let _ = writeln!(io.err, "error: {problem}");
+            return None;
+        }
+    };
+    if has_problems(&found) {
+        report_found(&found, format, io.out, io.err, io.color);
+        let _ = writeln!(io.err, "error: fix these problems before {doing}");
+        return None;
+    }
+    Some((toml, found))
+}
+
+/// Writes the D2 diagrams of the project around `cwd` into `out`, a folder
+/// it creates if needed, and each file's path on a line of `io.out`; with
+/// `solve`, also those a solver draws, with up to that many instances of
+/// each kind.
+/// Checks the project first, and prints the check's report instead if it
+/// finds a problem.
+fn diagram<S: Solver>(
+    cwd: &Path,
+    out: &Path,
+    solve: Option<(&mut S, usize)>,
+    io: &mut Io<impl Write, impl Write>,
+) -> ExitCode
+where
+    S::Error: std::fmt::Display,
+{
+    let Some((_, found)) = checked_project(cwd, "diagram", "drawing", Format::Human, io) else {
+        return ExitCode::FAILURE;
+    };
+    let drawn = match diagram::diagrams(&found.files, solve) {
+        Ok(drawn) => drawn,
+        Err(problem) => {
+            let _ = writeln!(io.err, "error: {problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let folder = cwd.join(out);
+    if let Err(error) = std::fs::create_dir_all(&folder) {
+        let _ = writeln!(io.err, "error: cannot create {}: {error}", out.display());
+        return ExitCode::FAILURE;
+    }
+    for (name, text) in drawn {
+        let path = out.join(name);
+        if let Err(error) = std::fs::write(cwd.join(&path), text) {
+            let _ = writeln!(io.err, "error: cannot write {}: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+        let _ = writeln!(io.out, "{}", path.display());
+    }
+    ExitCode::SUCCESS
 }
 
 /// Writes each finding of `verified` to `err` with its source, in colour
@@ -1203,6 +1327,104 @@ pub(crate) mod tests {
         let (_, _, err) = verified(&dir, Format::Human, &mut Broken);
         let last = err.lines().last().unwrap();
         assert_eq!(last, "product `basic`: no requirement to check");
+    }
+
+    #[test]
+    fn diagram_writes_the_ontology_and_each_subject_s_states_once_checked() {
+        let dir = verify_tree(
+            "diagram",
+            "",
+            "requirement A { when e the T shall be Off }\nrequirement B { when f the T shall x }",
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+            color: false,
+        };
+        let code = diagram(
+            &dir,
+            Path::new("drawn/d2"),
+            None::<(&mut Broken, usize)>,
+            &mut io,
+        );
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+        assert_eq!(out, "drawn/d2/ontology.d2\ndrawn/d2/T.states.d2\n");
+        let ontology = std::fs::read_to_string(dir.join("drawn/d2/ontology.d2")).unwrap();
+        assert!(
+            ontology.contains("\"T\" <-> \"D\": \"d?\" {class: optional}"),
+            "{ontology}"
+        );
+        let states = std::fs::read_to_string(dir.join("drawn/d2/T.states.d2")).unwrap();
+        assert!(
+            states.contains("  \"On\" -> \"Off\": \"e\\nA\"\n"),
+            "{states}"
+        );
+
+        // With z3, only the moves a step can make: `e` turns `T` Off, and
+        // nothing turns it On.
+        let mut z3 = entail_z3::Z3::on_path();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+            color: false,
+        };
+        let code = diagram(&dir, Path::new("solved"), Some((&mut z3, 2)), &mut io);
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+        assert!(
+            out.ends_with("solved/T.states.d2\nsolved/T.steps.d2\n"),
+            "{out}"
+        );
+        let steps = std::fs::read_to_string(dir.join("solved/T.steps.d2")).unwrap();
+        assert!(
+            steps.contains("  \"On\" -> \"Off\": \"e (A)\"\n"),
+            "{steps}"
+        );
+        assert!(!steps.contains("\"Off\" -> \"On\""), "{steps}");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+            color: false,
+        };
+        let code = diagram(&dir, Path::new("broken"), Some((&mut Broken, 2)), &mut io);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(
+            (code, err.as_str()),
+            (ExitCode::FAILURE, "error: cannot draw: no z3\n")
+        );
+        assert!(!dir.join("broken").exists());
+
+        let bad = verify_tree("diagram-bad", "", "requirement A { the T shall not q }");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+            color: false,
+        };
+        let code = diagram(
+            &bad,
+            Path::new("drawn"),
+            None::<(&mut Broken, usize)>,
+            &mut io,
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.contains("`q` is not an action of `T`"), "{err}");
+        assert!(
+            err.ends_with("error: fix these problems before drawing\n"),
+            "{err}"
+        );
+        assert!(!bad.join("drawn").exists());
     }
 
     #[test]

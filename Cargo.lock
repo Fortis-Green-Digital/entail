@@ -209,6 +209,7 @@ dependencies = [
  "ariadne",
  "clap",
  "entail-check",
+ "entail-diagram",
  "entail-dsl",
  "entail-verify",
  "entail-z3",
@@ -225,6 +226,14 @@ name = "entail-check"
 version = "0.1.0"
 dependencies = [
  "entail-dsl",
+]
+
+[[package]]
+name = "entail-diagram"
+version = "0.1.0"
+dependencies = [
+ "entail-dsl",
+ "entail-verify",
 ]
 
 [[package]]

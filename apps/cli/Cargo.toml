@@ -10,6 +10,7 @@ publish.workspace = true
 ariadne.workspace = true
 clap.workspace = true
 entail-check.workspace = true
+entail-diagram.workspace = true
 entail-dsl.workspace = true
 entail-verify.workspace = true
 entail-z3.workspace = true

@@ -865,6 +865,22 @@ impl Encoding {
             .collect()
     }
 
+    /// That some present subject `group` is about holds `from` in the
+    /// pre-state and `to` in the post-state.
+    pub(crate) fn moves(&mut self, group: &Group, from: &str, to: &str) -> Term {
+        let mut some = Vec::new();
+        for (when, holder) in self.holders(group) {
+            let fact = |value: &str| Fact::State {
+                subject: holder.clone(),
+                value: String::from(value),
+            };
+            let before = self.at(&fact(from), PRE);
+            let after = self.at(&fact(to), POST);
+            some.push(self.and(Vec::from([when, before, after])));
+        }
+        Term(self.or(some))
+    }
+
     /// That each of `groups` keeps its value through the step, for each
     /// subject it is about, unless one of `formals` that applies sets it
     /// there: the steps [`crate::moved`] accepts.

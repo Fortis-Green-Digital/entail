@@ -19,6 +19,8 @@ apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 `entail lsp` is a
                 language server that publishes check's diagnostics
                 and answers go-to-definition from check's links;
+                `entail diagram` writes libs/diagram's D2 files, and
+                with `--solve` asks can_move() of z3 for steps();
                 verify runs `ENTAIL_Z3`, else the z3 a release puts in
                 `libexec/entail/` beside `bin/`, else `z3` on `PATH`
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
@@ -36,8 +38,14 @@ libs/verify/    formalize() a checked requirement into what it reads in
                 conflict() whether some such state leaves the system no
                 answer to an event, and the smallest set of
                 requirements to blame; vacuity() whether a requirement
-                can apply beside the others in a product; slots() lays
+                can apply beside the others in a product; can_move()
+                whether some step that meets every requirement takes a
+                group from one value to another; slots() lays
                 out each kind's instance slots and where each may sit
+libs/diagram/   ontology() and states(): D2 text of the ontology and of
+                each subject's state groups, with a transition for each
+                value a formalized requirement moves a group from and to;
+                steps(): the same with only the moves a solver allows
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line,
                 with z3's cap on quantifier rounds lifted;
                 its tests run the real z3 and stand-in scripts in fixtures/

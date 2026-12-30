@@ -5,6 +5,7 @@ members = [
     "apps/cli",
     "fuzz",
     "libs/check",
+    "libs/diagram",
     "libs/dsl",
     "libs/verify",
     "xtask",
@@ -34,6 +35,7 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "parse"
 url = "2.5.9"
 
 entail-check = { path = "libs/check" }
+entail-diagram = { path = "libs/diagram" }
 entail-dsl = { path = "libs/dsl" }
 entail-verify = { path = "libs/verify" }
 entail-z3 = { path = "adapters/z3" }
