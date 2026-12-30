@@ -1,0 +1,10 @@
+import hvac.air-con
+object Fan-Unit {
+  heat-mode = Off | Low-Power
+  on start-up()
+  spin-up(Speed-Level)
+}
+subject Fan-Unit
+requirement FAN-1 { while Fan-Unit is Low-Power when start-up the Fan-Unit shall spin-up }
+requirement FAN-2 { while Old Bad-Thing is X when go the T shall stop }
+stray-word

@@ -154,8 +154,8 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
 
 /// The module name of the file at `relative`, a path under an ontology
 /// root, such as `hvac.sensors` for `hvac/sensors.onto.entail`. `None` when
-/// a part is not a name, such as one with `.` or `-` in it, because no
-/// import could name it.
+/// a part holds a `.` or is not a name an import can write, such as one
+/// with `-` in it or a keyword, because no import could name it.
 fn module_name(relative: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for part in relative.iter() {
@@ -163,14 +163,20 @@ fn module_name(relative: &Path) -> Option<String> {
     }
     let last = parts.last_mut()?;
     *last = last.strip_suffix(ONTOLOGY)?;
-    let invalid = |part: &&str| {
-        !part.starts_with(|c: char| c.is_ascii_alphabetic())
-            || !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    if parts.iter().any(invalid) {
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || part.contains('.'))
+    {
         return None;
     }
-    Some(parts.join("."))
+    let module = parts.join(".");
+    // The parser decides what an import can write, so the two never drift.
+    let (spec, diagnostics) = entail_dsl::parse(&format!("import {module}"));
+    let written = spec
+        .imports
+        .first()
+        .map(|import| import.module.text.as_str());
+    (diagnostics.is_empty() && written == Some(module.as_str())).then_some(module)
 }
 
 /// The ontology file `module` names under the first root that has it. Every
@@ -215,8 +221,8 @@ fn naming(canonical: &Path, roots: &[PathBuf]) -> Result<String, Diagnostic> {
     module_name(relative).ok_or_else(|| {
         problem(
             format!("no import can name `{}`", relative.display()),
-            "a module's folder and file names must start with a letter and hold \
-             only letters, digits, and `_`; write `hvac/sensors.onto.entail` for `hvac.sensors`",
+            "a module's folder and file names must be names that are not keywords: \
+             a letter, then letters, digits, and `_`; write `hvac/sensors.onto.entail` for `hvac.sensors`",
         )
     })
 }
@@ -464,6 +470,9 @@ mod tests {
             "/p/ontology/hvac-fan.onto.entail",
             "/p/ontology/air-con/fan.onto.entail",
             "/p/ontology/hvac/_fan.onto.entail",
+            "/p/ontology/if.onto.entail",
+            "/p/ontology/hvac/fan unit.onto.entail",
+            "/p/ontology/hvac/f\u{e9}n.onto.entail",
         ] {
             assert!(naming(path).is_err(), "{path}");
         }
