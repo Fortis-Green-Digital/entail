@@ -3,7 +3,7 @@
 # on macOS or Linux:
 #
 #   curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/latest/download/install.sh | sh
-#   curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/download/v0.1.0/install.sh | sh -s -- --version 0.1.0
+#   curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/download/v0.1.1/install.sh | sh -s -- --version 0.1.1
 #
 # It downloads the archive for this machine, checks it against the
 # release's SHA256SUMS, unpacks it into PREFIX/share/entail/VERSION, and

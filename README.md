@@ -40,7 +40,7 @@ On macOS 13 or later or on Linux, this installs the latest release, with the z3 
 curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/latest/download/install.sh | sh
 ```
 
-`--version 0.1.0` installs a given release. To use entail from another project and its coding agents, pin a version in that project's setup script, as [Other projects](site/src/content/docs/tools/projects.md) describes. The rest of this README is for working on entail itself.
+`--version 0.1.1` installs a given release. To use entail from another project and its coding agents, pin a version in that project's setup script, as [Other projects](site/src/content/docs/tools/projects.md) describes. The rest of this README is for working on entail itself.
 
 ## Prerequisites
 

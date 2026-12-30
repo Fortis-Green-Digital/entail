@@ -20,13 +20,13 @@ export PATH="$HOME/.local/bin:$PATH"
 Then check it:
 
 ```sh
-entail --version      # entail 0.1.0
+entail --version      # entail 0.1.1
 ```
 
 To install a given version, or somewhere else, pass options to the script:
 
 ```sh
-curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/download/v0.1.0/install.sh | sh -s -- --version 0.1.0 --prefix /opt/entail
+curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/download/v0.1.1/install.sh | sh -s -- --version 0.1.1 --prefix /opt/entail
 ```
 
 Running it again replaces that version. To remove entail, delete `~/.local/bin/entail` and `~/.local/share/entail/`.

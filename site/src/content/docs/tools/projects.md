@@ -10,7 +10,7 @@ A project that keeps its requirements in entail should name the release it uses,
 Put this in the script that sets up the project: a setup script such as `.agents/setup`, a CI step, or a line in the README for collaborators. It installs the release only when that version is missing, so running it again costs nothing:
 
 ```sh copy Copy Setup Lines
-ENTAIL_VERSION=0.1.0
+ENTAIL_VERSION=0.1.1
 if ! "$HOME/.local/bin/entail" --version 2>/dev/null | grep -qx "entail $ENTAIL_VERSION"; then
   curl -fsSL "https://github.com/Fortis-Green-Digital/entail/releases/download/v$ENTAIL_VERSION/install.sh" \
     | sh -s -- --version "$ENTAIL_VERSION"
