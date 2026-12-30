@@ -7,7 +7,7 @@ The repository's `editors/entail/` folder, which each release also ships as a VS
 
 Colour comes from one TextMate grammar, `syntaxes/entail.tmLanguage.json`. Problems and definitions come from `entail lsp`, a language server that checks each open file's whole project as `entail check` does. It reads unsaved changes from the editor, and checks again when a `.entail` file or `entail.toml` changes on disk.
 
-[Install entail](/start/install/) first, so that it is on `PATH`.
+[Install entail](/start/install/) first, so that it is on `PATH`. To try the language without installing anything, use the [online editor](/editor/), which checks the example projects in your browser.
 
 ## VS Code
 

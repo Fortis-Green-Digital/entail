@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "adapters/z3",
     "apps/cli",
+    "apps/web",
     "fuzz",
     "libs/check",
     "libs/diagram",

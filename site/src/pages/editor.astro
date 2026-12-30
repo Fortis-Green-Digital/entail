@@ -1,0 +1,288 @@
+---
+// The online editor: the example projects, checked in the browser by the
+// same checker as `entail check`, compiled to WebAssembly.
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import grammar from '../../../editors/entail/syntaxes/entail.tmLanguage.json';
+
+// Every example's `.entail` files and `entail.toml`, read when the site is
+// built.
+const raw = import.meta.glob<string>('../../../examples/**/*.{entail,toml}', {
+	query: '?raw',
+	import: 'default',
+	eager: true,
+});
+// Each example's title and what it shows, in the order the picker lists
+// them. An example not here still appears, after these, under its folder's
+// name.
+const about: Record<string, [string, string]> = {
+	thermostat: ['Thermostat', 'Singletons, a const group, and an optional display'],
+	drive: ['Drive', 'Folders and files that nest, through lists'],
+	lifts: ['Lifts', 'A dispatcher that sends a car, and what being sent does to it'],
+	access: ['Access', "A door's reference lists of the users it allows and denies"],
+};
+const files = Object.entries(raw).map(([path, text]) => {
+	const [name, ...rest] = path.split('/examples/')[1].split('/');
+	return { name, path: rest.join('/'), text };
+});
+const known = Object.keys(about);
+const names = [...new Set(files.map((f) => f.name))].sort((a, b) => {
+	const [i, j] = [known.indexOf(a), known.indexOf(b)].map((k) => (k < 0 ? known.length : k));
+	return i - j || (a < b ? -1 : 1);
+});
+const examples = names.map((name) => {
+	const [title, summary] = about[name] ?? [name[0].toUpperCase() + name.slice(1), ''];
+	return {
+		name,
+		title,
+		about: summary,
+		files: files
+			.filter((f) => f.name === name)
+			.map(({ path, text }) => ({ path, text }))
+			.sort((a, b) => (a.path < b.path ? -1 : 1)),
+	};
+});
+// Escaped so no file can end the script element that holds it.
+const data = JSON.stringify({ examples, grammar }).replaceAll('<', '\\u003c');
+---
+
+<StarlightPage
+	frontmatter={{
+		title: 'Online editor',
+		description: 'Edit the example projects and see what entail check reports as you type.',
+		template: 'splash',
+		tableOfContents: false,
+		prev: false,
+		next: false,
+	}}
+>
+	<div class="entail-editor not-content">
+		<div class="toolbar">
+			<label>
+				<span>Example</span>
+				<select id="entail-example"></select>
+			</label>
+			<p id="entail-about"></p>
+			<button id="entail-reset" type="button">Reset example</button>
+		</div>
+		<div class="workspace">
+			<nav id="entail-files" aria-label="Files"></nav>
+			<div class="pane">
+				<p id="entail-note" hidden>
+					<code>entail.toml</code> is read-only here. Its products are checked against the ontology.
+				</p>
+				<div id="entail-code"></div>
+			</div>
+		</div>
+		<section class="problems" aria-live="polite">
+			<h2 id="entail-status">Loading the checker…</h2>
+			<ul id="entail-problems"></ul>
+		</section>
+		<p id="entail-unsaved" class="hint" hidden>
+			This browser is not keeping your edits, so they last only until you close or reload the page.
+		</p>
+		<p class="hint">
+			Checks run in your browser as you type, with the same checker as <code>entail check</code>.
+			Ctrl-click or ⌘-click a name, or press F12 on it, to go to its definition.
+			<span id="entail-kept">{' '}Your edits stay in this browser until you reset the example.</span>
+			{' '}<a href="/start/install/">Install entail</a>
+			{' to run '}<code>entail verify</code>.
+		</p>
+	</div>
+	<script type="application/json" id="entail-editor-data" set:html={data} />
+	<script>
+		import '../editor/editor.ts';
+	</script>
+</StarlightPage>
+
+<style is:global>
+	.entail-editor {
+		--entail-border: var(--sl-color-gray-5);
+		width: min(88rem, 100vw - 2 * var(--sl-nav-pad-x, 1rem));
+		margin-inline: calc((100% - min(88rem, 100vw - 2 * var(--sl-nav-pad-x, 1rem))) / 2);
+		display: flex;
+		flex-direction: column;
+		gap: 1rem;
+	}
+	.entail-editor .toolbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem 1.25rem;
+	}
+	.entail-editor .toolbar label {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		font-weight: 600;
+	}
+	.entail-editor select,
+	.entail-editor button {
+		font: inherit;
+		color: var(--sl-color-white);
+		background: var(--sl-color-gray-6);
+		border: 1px solid var(--entail-border);
+		border-radius: 0.375rem;
+		padding: 0.25rem 0.625rem;
+	}
+	.entail-editor button:not(:disabled) {
+		cursor: pointer;
+	}
+	.entail-editor button:not(:disabled):hover,
+	.entail-editor select:hover {
+		border-color: var(--sl-color-gray-3);
+	}
+	.entail-editor button:disabled {
+		color: var(--sl-color-gray-3);
+	}
+	#entail-about {
+		flex: 1 1 16rem;
+		margin: 0;
+		color: var(--sl-color-gray-2);
+	}
+	.entail-editor .workspace {
+		display: grid;
+		grid-template-columns: 15rem minmax(0, 1fr);
+		border: 1px solid var(--entail-border);
+		border-radius: 0.5rem;
+		overflow: hidden;
+		height: min(36rem, 70vh);
+	}
+	#entail-files {
+		display: flex;
+		flex-direction: column;
+		padding: 0.5rem;
+		gap: 0.125rem;
+		background: var(--sl-color-gray-7, var(--sl-color-black));
+		border-right: 1px solid var(--entail-border);
+		overflow: auto;
+	}
+	#entail-files button {
+		display: flex;
+		justify-content: space-between;
+		gap: 0.5rem;
+		text-align: left;
+		border: none;
+		background: none;
+		padding: 0.3rem 0.5rem;
+		font-family: var(--__sl-font-mono);
+		font-size: var(--sl-text-xs);
+		color: var(--sl-color-gray-2);
+		white-space: nowrap;
+	}
+	#entail-files .folder {
+		padding: 0.5rem 0.5rem 0.125rem;
+		font-size: var(--sl-text-xs);
+		font-weight: 600;
+		color: var(--sl-color-gray-3);
+	}
+	#entail-files button:hover {
+		color: var(--sl-color-white);
+		background: var(--sl-color-gray-6);
+	}
+	#entail-files button[aria-current='true'] {
+		color: var(--sl-color-white);
+		background: var(--sl-color-accent-low);
+	}
+	#entail-files .count {
+		color: var(--sl-color-red-high, #ffb3b3);
+		background: var(--sl-color-red-low, #440);
+		border-radius: 1rem;
+		padding: 0 0.4rem;
+	}
+	#entail-files .edited::after {
+		content: ' •';
+		color: var(--sl-color-accent-high);
+	}
+	.entail-editor .pane {
+		display: flex;
+		flex-direction: column;
+		min-height: 0;
+	}
+	#entail-note {
+		margin: 0;
+		padding: 0.375rem 0.75rem;
+		font-size: var(--sl-text-xs);
+		color: var(--sl-color-gray-2);
+		border-bottom: 1px solid var(--entail-border);
+	}
+	#entail-code {
+		flex: 1;
+		min-height: 0;
+	}
+	#entail-code .cm-editor {
+		height: 100%;
+	}
+	/* Shiki's colours for the theme the reader picked. */
+	#entail-code .cm-content span[style] {
+		color: var(--shiki-light);
+	}
+	:root[data-theme='dark'] #entail-code .cm-content span[style] {
+		color: var(--shiki-dark);
+	}
+	.entail-editor .problems h2 {
+		font-size: var(--sl-text-lg);
+		margin: 0 0 0.5rem;
+	}
+	#entail-problems {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+	}
+	#entail-problems button {
+		display: block;
+		width: 100%;
+		text-align: left;
+		border-color: transparent;
+		background: none;
+		padding: 0.375rem 0.5rem;
+	}
+	#entail-problems button:hover {
+		background: var(--sl-color-gray-6);
+	}
+	.entail-editor .where {
+		font-family: var(--__sl-font-mono);
+		font-size: var(--sl-text-xs);
+		color: var(--sl-color-gray-3);
+		margin-right: 0.5rem;
+	}
+	.entail-editor .label {
+		display: block;
+		color: var(--sl-color-gray-2);
+		font-size: var(--sl-text-sm);
+	}
+	.entail-problem .related {
+		display: block;
+		margin-top: 0.25rem;
+		padding: 0;
+		border: none;
+		background: none;
+		color: var(--sl-color-text-accent);
+		font: inherit;
+		font-size: var(--sl-text-sm);
+		text-align: left;
+		cursor: pointer;
+	}
+	.entail-editor .hint {
+		margin: 0;
+		color: var(--sl-color-gray-2);
+		font-size: var(--sl-text-sm);
+	}
+	@media (max-width: 50rem) {
+		.entail-editor .workspace {
+			grid-template-columns: minmax(0, 1fr);
+			grid-template-rows: auto minmax(0, 1fr);
+			height: 75vh;
+		}
+		#entail-files {
+			flex-direction: row;
+			border-right: none;
+			border-bottom: 1px solid var(--entail-border);
+		}
+		#entail-files .folder {
+			display: none;
+		}
+	}
+</style>

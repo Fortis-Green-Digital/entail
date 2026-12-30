@@ -13,6 +13,7 @@ entail is a Rust workspace organised by product area. It follows hexagonal layer
 | `libs/diagram` | D2 text of the ontology, and of how each subject's state groups change: from the requirements as `formalize` reads them, or from what `can_move` in `libs/verify` asks the solver. |
 | `adapters/z3` | The Solver port, implemented by running `z3 -in`. |
 | `apps/cli` | The `entail` binary: reads files, wires the adapters to the core, and prints with ariadne. Also `entail lsp`, and `entail diagram`, which writes `libs/diagram`'s text to files. |
+| `apps/web` | `entail check` as WebAssembly for the site's online editor: a project in as JSON, each file's diagnostics and links out, with no file access. |
 | `xtask` | `cargo xtask`: the mutation ratchet, its guard, the architecture check, and coverage. |
 | `fuzz` | The `check_file` fuzz target. |
 | `editors/entail` | The TextMate grammar and the VS Code and JetBrains clients. |

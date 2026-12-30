@@ -6,6 +6,7 @@
 /site/node_modules/
 /site/dist/
 /site/.astro/
+/site/src/editor/entail.wasm
 /portal/node_modules/
 /portal/dist/
 /portal/.astro/

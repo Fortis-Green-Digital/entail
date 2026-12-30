@@ -4,13 +4,20 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/build-wasm.mjs",
     "dev": "astro dev",
+    "prebuild": "node scripts/build-wasm.mjs",
     "build": "astro build",
     "preview": "astro preview"
   },
   "dependencies": {
     "@astrojs/starlight": "0.43.4",
-    "astro": "7.5.3"
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lint": "6.9.8",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.5",
+    "astro": "7.5.3",
+    "shiki": "4.8.2"
   },
   "engines": {
     "node": ">=22.23.4"

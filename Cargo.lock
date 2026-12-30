@@ -262,6 +262,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "entail-web"
+version = "0.1.0"
+dependencies = [
+ "entail-check",
+ "entail-dsl",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "entail-z3"
 version = "0.1.0"
 dependencies = [

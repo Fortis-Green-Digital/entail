@@ -26,6 +26,8 @@ apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
 libs/check/     check_project(): parse + checks across files, returning
                 diagnostics and a link from each name to its definition;
+                product_entries() and check_products() read and check
+                `[products]` entries for the CLI and apps/web;
                 the CLI calls it, and imports() to learn which modules
                 to load
 libs/verify/    formalize() a checked requirement into what it reads in
@@ -46,6 +48,11 @@ libs/diagram/   ontology() and states(): D2 text of the ontology and of
                 each subject's state groups, with a transition for each
                 value a formalized requirement moves a group from and to;
                 steps(): the same with only the moves a solver allows
+apps/web/       `entail check` as a WebAssembly cdylib for the site's
+                online editor: a project in as JSON through exported
+                buffers, each file's diagnostics and links out, with
+                UTF-16 offsets; no wasm-bindgen, and no `unsafe` but
+                `#[unsafe(no_mangle)]` on the exports
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line,
                 with z3's cap on quantifier rounds lifted;
                 its tests run the real z3 and stand-in scripts in fixtures/
@@ -68,7 +75,9 @@ site/           the product site and user documentation: Astro with
                 Starlight, one Markdown or MDX page per file in
                 src/content/docs/; it colours `entail` code blocks with
                 editors/entail's grammar; copy diagnostics into it from
-                real runs. It covers using entail only
+                real runs. It covers using entail only. Its /editor/
+                page checks the examples in the browser with apps/web,
+                which its npm scripts build with cargo first
 portal/         the developer portal, built like site/: how entail is
                 built and how to change it (architecture, internals,
                 checks, the sites). A page about crates, tests, or how a
@@ -583,7 +592,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 (cd examples/lifts && cargo run --release -p entail -- verify)  # who sends which car
 (cd examples/access && cargo run --release -p entail -- verify)  # who the door allows
 release/release.sh                      # release archives into target/dist/; --publish uploads them
-(cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
+(cd site && npm ci && npm run build)    # the user docs and online editor, into site/dist/; needs cargo; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built

@@ -14,7 +14,7 @@ Put a page in `site/` when it helps someone use entail: the language, the comman
 
 ## Building
 
-Both need Node 22.23.4 or later, which Astro requires. They build with npm, outside Cargo, so `cargo` commands and the pre-push hook do not build or check them.
+Both need Node 22.23.4 or later, which Astro requires. They build with npm, outside Cargo, so `cargo` commands and the pre-push hook do not build or check them. The user docs also need Rust: before `dev` and `build`, `scripts/build-wasm.mjs` builds `apps/web` for `wasm32-unknown-unknown`, adding that target with rustup if it is missing, and copies it to `src/editor/entail.wasm`, which git ignores.
 
 ```sh
 (cd site && npm ci && npm run dev)      # user docs at http://localhost:4321
@@ -24,9 +24,13 @@ npm run build                           # in either folder: the static site, in 
 
 Each site links to the other in its header. The address comes from `social` in its `astro.config.mjs`, which reads `ENTAIL_PORTAL_URL` in `site/` and `ENTAIL_DOCS_URL` in `portal/`, and falls back to the local preview. Set both when you build for a real host. Each config's `site` holds its public address, which Starlight uses for canonical links and the sitemap; change it there if the site moves.
 
+## The online editor
+
+`/editor/` in the user docs edits the example projects and checks them in the browser. `src/pages/editor.astro` reads each example's `.entail` files and `entail.toml`, for every folder in `examples/`, and the editors' grammar when the site builds, and `src/editor/` holds the client: `checker.ts` passes a project to the WebAssembly module as JSON and reads back each file's diagnostics and links, and `editor.ts` shows them in CodeMirror, colours code with the grammar through Shiki, and keeps edits in the browser's localStorage. The module reads `entail.toml` only for `[products]`, whose entries it checks with `entail-check`'s `product_entries` as the CLI does, and assumes the default `specs` and `ontology` folders, which `apps/web`'s tests check every example keeps; the editor does not let anyone change `entail.toml`.
+
 ## Hosting
 
-Each site is its own project on a static host such as Cloudflare Pages, both built from this repository. The host clones the whole repository, so the portal can still read `../site/` and `../editors/`.
+Each site is its own project on a static host such as Cloudflare Pages, both built from this repository. The host clones the whole repository, so the portal can still read `../site/` and `../editors/`, and the user docs can build `../apps/web`. Cloudflare Pages has no Rust, so when `CF_PAGES` is set and `cargo` is missing, `scripts/build-wasm.mjs` installs rustup and only the toolchain `rust-toolchain.toml` pins, with the WebAssembly target. That adds a few minutes to each build of the user docs.
 
 | Setting | User documentation | Developer portal |
 | --- | --- | --- |
