@@ -152,8 +152,9 @@ pub fn parse(dir: &Path, text: &str) -> Result<Project, Vec<Diagnostic>> {
     }
 }
 
-/// The products of `[products]`, which must list at least one, each naming
-/// a component at most once.
+/// The products of `[products]`, which must list at least one, each named
+/// with letters, digits, `-`, and `_` only and naming a component at most
+/// once.
 fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Vec<Product> {
     let span = table.span();
     let table = table.into_inner();
@@ -164,6 +165,20 @@ fn products(table: Spanned<ProductsTable>, problems: &mut Vec<Diagnostic>) -> Ve
             span,
             related: Vec::new(),
         });
+    }
+    // `entail diagram` names files after products, so a name must be one
+    // part of a file name on any system.
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    for name in table.keys() {
+        let text = name.get_ref();
+        if text.is_empty() || !text.chars().all(allowed) {
+            problems.push(Diagnostic {
+                message: format!("`{text}` is not a product name"),
+                label: "use only letters, digits, `-`, and `_`, as in `with-display`".to_string(),
+                span: name.span(),
+                related: Vec::new(),
+            });
+        }
     }
     let entries: Vec<Entry> = table
         .iter()
@@ -656,6 +671,32 @@ mod tests {
         assert_eq!(
             found[0].1,
             "write a list of components, such as `[\"Display\"]`"
+        );
+        // A name is one part of a file name: never empty, and with no `.`,
+        // `/`, or other character that a file system may read.
+        let text =
+            format!("{base}[products]\n\"a+b\" = []\n\"\" = []\n\"../x\" = []\nok_1-A = []\n");
+        let label = "use only letters, digits, `-`, and `_`, as in `with-display`";
+        let shown: Vec<(String, String, &str)> = problems(&dir, &text);
+        assert_eq!(
+            shown,
+            [
+                (
+                    "`` is not a product name".to_string(),
+                    label.to_string(),
+                    "\"\""
+                ),
+                (
+                    "`../x` is not a product name".to_string(),
+                    label.to_string(),
+                    "\"../x\""
+                ),
+                (
+                    "`a+b` is not a product name".to_string(),
+                    label.to_string(),
+                    "\"a+b\""
+                ),
+            ]
         );
         // A table after `[products]` gets its own example back.
         let text = format!("{base}[products]\nfull = []\n[paths]\nspecs = \"s\"\n");

@@ -179,14 +179,7 @@ where
     let every = layout(&optional.components())?;
     let mut kept = Vec::new();
     for (file, subject, requirement) in &requirements {
-        // `entail check` flags every requirement this cannot formalize.
-        if let Some(mut formal) = entail_verify::formalize(requirement, subject.as_deref(), &kinds)
-        {
-            // A requirement needs every optional component at or above its
-            // `where` objects and its subject, which counts as a `where`.
-            let named = formal.components.iter().chain([&requirement.system.text]);
-            let needs: BTreeSet<String> = named.flat_map(|o| optional.needs(o)).collect();
-            formal.components = needs.into_iter().collect();
+        if let Some(formal) = read(requirement, subject.as_deref(), &kinds, &optional) {
             let id = requirement.id.clone();
             let file = *file;
             kept.push(Kept { file, id, formal });
@@ -225,25 +218,12 @@ where
     let mut unasked: Vec<Vec<Option<String>>> = vec![Vec::new(); kept.len()];
     let mut checked = Vec::new();
     for (name, components, pins) in products(project, &optional) {
-        // What the product's pins rule out holds at no tick, so each
-        // requirement and group keeps only what the product allows, and a
-        // requirement whose `where` the pins never meet is not in it.
-        let pinned: Vec<(&str, &str, &str)> = pins
-            .iter()
-            .map(|(o, g, v)| (o.as_str(), g.as_str(), v.as_str()))
-            .collect();
-        let ruled_out = entail_verify::ruled_out(&groups, &kinds, &pinned);
-        let groups = entail_verify::restrict_groups(&groups, &ruled_out);
-        let restricted: Vec<Option<Formal>> = formals
-            .iter()
-            .map(|f| entail_verify::restrict(f, &ruled_out))
-            .collect();
-        let members: Vec<usize> = (0..kept.len())
-            .filter(|&i| {
-                let has = |f: &String| components.contains(f);
-                restricted[i].is_some() && kept[i].formal.components.iter().all(has)
-            })
-            .collect();
+        let Scope {
+            ruled_out,
+            groups,
+            members,
+            formals: chosen,
+        } = scope(&formals, &groups, &kinds, &components, &pins);
         let pins: BTreeMap<String, String> = pins
             .into_iter()
             .map(|(o, g, v)| (format!("{o}.{g}"), v))
@@ -268,10 +248,6 @@ where
                 }
                 break 'check *outcome;
             }
-            let chosen: Vec<Formal> = members
-                .iter()
-                .flat_map(|&i| restricted[i].clone())
-                .collect();
             let global =
                 |local: &[usize]| -> Vec<usize> { local.iter().map(|&i| members[i]).collect() };
             let mut keys = Vec::new();
@@ -556,13 +532,79 @@ fn acts(facts: &[Fact]) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+/// `requirement`, in a file whose subject is `subject`, as `entail verify`
+/// reads it: formalized, needing every optional component at or above its
+/// `where` objects and its subject, which counts as a `where`. `None` for
+/// a requirement `entail check` flags.
+pub fn read(
+    requirement: &Requirement,
+    subject: Option<&str>,
+    kinds: &entail_verify::Kinds,
+    optional: &entail_verify::Optional,
+) -> Option<Formal> {
+    let mut formal = entail_verify::formalize(requirement, subject, kinds)?;
+    let named = formal.components.iter().chain([&requirement.system.text]);
+    let needs: BTreeSet<String> = named.flat_map(|o| optional.needs(o)).collect();
+    formal.components = needs.into_iter().collect();
+    Some(formal)
+}
+
+/// What one product checks, as [`scope`] gives it.
+pub struct Scope {
+    /// The facts its pins rule out, which hold at no tick.
+    pub ruled_out: BTreeSet<Fact>,
+    /// The groups, each keeping only the values the pins allow.
+    pub groups: Vec<Group>,
+    /// The indices of the requirements in it.
+    pub members: Vec<usize>,
+    /// Those requirements, in the same order, restricted to what the pins
+    /// allow.
+    pub formals: Vec<Formal>,
+}
+
+/// The product with `components` and `pins` of `formals`, read by
+/// [`read`], and their `groups`. What its pins rule out holds at no tick,
+/// so each requirement and group keeps only what the product allows; a
+/// requirement whose `where` the pins never meet is not in it, and
+/// neither is one that needs a component it lacks.
+pub fn scope(
+    formals: &[Formal],
+    groups: &[Group],
+    kinds: &entail_verify::Kinds,
+    components: &BTreeSet<String>,
+    pins: &Pins,
+) -> Scope {
+    let pinned: Vec<(&str, &str, &str)> = pins
+        .iter()
+        .map(|(o, g, v)| (o.as_str(), g.as_str(), v.as_str()))
+        .collect();
+    let ruled_out = entail_verify::ruled_out(groups, kinds, &pinned);
+    let mut members = Vec::new();
+    let mut kept = Vec::new();
+    for (i, formal) in formals.iter().enumerate() {
+        if !formal.components.iter().all(|c| components.contains(c)) {
+            continue;
+        }
+        if let Some(restricted) = entail_verify::restrict(formal, &ruled_out) {
+            members.push(i);
+            kept.push(restricted);
+        }
+    }
+    Scope {
+        groups: entail_verify::restrict_groups(groups, &ruled_out),
+        ruled_out,
+        members,
+        formals: kept,
+    }
+}
+
 /// A product's pins, each as a `const` group's owner, name, and value.
-type Pins = Vec<(String, String, String)>;
+pub type Pins = Vec<(String, String, String)>;
 
 /// The products to check, each with its name, components, and pins: those
 /// `[products]` lists, or one with every optional component and no pins,
 /// given `optional`.
-fn products(
+pub fn products(
     project: &Project,
     optional: &entail_verify::Optional,
 ) -> Vec<(Option<String>, BTreeSet<String>, Pins)> {

@@ -20,7 +20,8 @@ apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 language server that publishes check's diagnostics
                 and answers go-to-definition from check's links;
                 `entail diagram` writes libs/diagram's D2 files, and
-                with `--solve` asks can_move() of z3 for steps();
+                with `--solve` asks can_move() of z3 for steps(), per
+                product;
                 verify runs `ENTAIL_Z3`, else the z3 a release puts in
                 `libexec/entail/` beside `bin/`, else `z3` on `PATH`
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic

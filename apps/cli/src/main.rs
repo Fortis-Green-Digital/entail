@@ -99,8 +99,11 @@ enum Command {
     /// transition out keeps its value through every step. Each arrow shows
     /// what one requirement allows, whatever the others say.
     ///
-    /// With `--solve`, also writes `<Subject>.steps.d2`, drawn by the z3
-    /// solver in the product with every optional component: an arrow for
+    /// With `--solve`, also writes `<Subject>.<product>.steps.d2` for each
+    /// product `[products]` lists, or with none listed `<Subject>.steps.d2`
+    /// for the product with every optional component, for each subject the
+    /// product has, drawn by the z3 solver with the product's components
+    /// and pins: an arrow for
     /// each move some step can make while every requirement holds, with a
     /// line for each event that can start it and the requirements that set
     /// the state in such a step, and a faded value for each one no state
@@ -456,26 +459,8 @@ fn verify<S: Solver>(
 where
     S::Error: std::fmt::Display,
 {
-    let Some((toml, found)) = checked_project(cwd, "verify", "verifying", format, io) else {
+    let Some((project, found)) = checked_project(cwd, "verify", "verifying", format, io) else {
         return ExitCode::FAILURE;
-    };
-    // Checking read and parsed it already, so this fails only if it
-    // changed since.
-    let read = std::fs::read_to_string(&toml).map_err(|e| e.to_string());
-    let dir = toml.parent().unwrap_or(cwd);
-    let parsed = read.and_then(|text| {
-        config::parse(dir, &text).map_err(|_| "it changed while being read".to_string())
-    });
-    let project = match parsed {
-        Ok(project) => project,
-        Err(problem) => {
-            let _ = writeln!(
-                io.err,
-                "error: cannot read {}: {problem}",
-                load::shown(cwd, &toml)
-            );
-            return ExitCode::FAILURE;
-        }
     };
     let verified = match verify::verify(&found.files, &project, slots, solver) {
         Ok(verified) => verified,
@@ -501,16 +486,16 @@ where
     }
 }
 
-/// The `entail.toml` of the project around `cwd` and every file it
-/// checked, if it passes `entail check`. Otherwise writes why to `io`, as
-/// `command` would before `doing`, and the check's report in `format`.
+/// The settings of the project around `cwd` and every file it checked, if
+/// it passes `entail check`. Otherwise writes why to `io`, as `command`
+/// would before `doing`, and the check's report in `format`.
 fn checked_project(
     cwd: &Path,
     command: &str,
     doing: &str,
     format: Format,
     io: &mut Io<impl Write, impl Write>,
-) -> Option<(PathBuf, Found)> {
+) -> Option<(config::Project, Found)> {
     let Some(toml) = config::find(cwd) else {
         let _ = writeln!(
             io.err,
@@ -533,7 +518,24 @@ fn checked_project(
         let _ = writeln!(io.err, "error: fix these problems before {doing}");
         return None;
     }
-    Some((toml, found))
+    // Checking read and parsed it already, so this fails only if it
+    // changed since.
+    let read = std::fs::read_to_string(&toml).map_err(|e| e.to_string());
+    let dir = toml.parent().unwrap_or(cwd);
+    let parsed = read.and_then(|text| {
+        config::parse(dir, &text).map_err(|_| "it changed while being read".to_string())
+    });
+    match parsed {
+        Ok(project) => Some((project, found)),
+        Err(problem) => {
+            let _ = writeln!(
+                io.err,
+                "error: cannot read {}: {problem}",
+                load::shown(cwd, &toml)
+            );
+            None
+        }
+    }
 }
 
 /// Writes the D2 diagrams of the project around `cwd` into `out`, a folder
@@ -551,10 +553,11 @@ fn diagram<S: Solver>(
 where
     S::Error: std::fmt::Display,
 {
-    let Some((_, found)) = checked_project(cwd, "diagram", "drawing", Format::Human, io) else {
+    let Some((project, found)) = checked_project(cwd, "diagram", "drawing", Format::Human, io)
+    else {
         return ExitCode::FAILURE;
     };
-    let drawn = match diagram::diagrams(&found.files, solve) {
+    let drawn = match diagram::diagrams(&found.files, &project, solve) {
         Ok(drawn) => drawn,
         Err(problem) => {
             let _ = writeln!(io.err, "error: {problem}");
@@ -1328,6 +1331,87 @@ pub(crate) mod tests {
         let (_, _, err) = verified(&dir, Format::Human, &mut Broken);
         let last = err.lines().last().unwrap();
         assert_eq!(last, "product `basic`: no requirement to check");
+    }
+
+    #[test]
+    fn diagram_draws_each_listed_product_s_steps_apart() {
+        let dir = tree(
+            "diagram-products",
+            &[
+                (
+                    "entail.toml",
+                    &format!(
+                        "{}[products]\nus = [\"T.market = US\"]\neu-d = [\"D\", \
+                         \"T.market = EU\"]\n",
+                        TOML.1
+                    ),
+                ),
+                (
+                    "ontology/t.onto.entail",
+                    "object T {\n  mode = On | Off\n  const market = EU | US\n  on e()\n  \
+                     on f()\n  on g()\n  has d?: D\n}\n\
+                     object D {\n  glow = Dim | Bright\n  on h()\n  has items: I[]\n}\n\
+                     object I {\n  lit = Lit | Dark\n  on k()\n}",
+                ),
+                (
+                    "specs/d.spec.entail",
+                    "import t\nsubject D\nrequirement E { when h the D shall be Bright }",
+                ),
+                (
+                    "specs/i.spec.entail",
+                    "import t\nsubject I\nrequirement G { when k the I shall be Lit }",
+                ),
+                (
+                    "specs/a.spec.entail",
+                    "import t\nsubject T\nobject D\n\
+                     requirement A { when e the T shall be Off }\n\
+                     requirement B { where D when f the T shall be On }\n\
+                     requirement C { where T is EU when g the T shall be On }",
+                ),
+            ],
+        );
+        let mut z3 = entail_z3::Z3::on_path();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+            color: false,
+        };
+        let code = diagram(&dir, Path::new("d"), Some((&mut z3, 2)), &mut io);
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+        // Each product in turn, sorted by name, with only the subjects it
+        // has: `us` lacks `D`, and so the `I`s that `D` holds.
+        let written: Vec<&str> = out.lines().filter(|l| l.contains(".steps.")).collect();
+        assert_eq!(
+            written,
+            [
+                "d/D.eu-d.steps.d2",
+                "d/I.eu-d.steps.d2",
+                "d/T.eu-d.steps.d2",
+                "d/T.us.steps.d2",
+            ]
+        );
+        let read = |name: &str| std::fs::read_to_string(dir.join("d").join(name)).unwrap();
+        // Only `eu-d` has `D` and starts in `EU`, so only it turns `T` On.
+        let us = read("T.us.steps.d2");
+        assert!(us.contains("  \"On\" -> \"Off\": \"e (A)\"\n"), "{us}");
+        assert!(!us.contains("\"Off\" -> \"On\""), "{us}");
+        let eu = read("T.eu-d.steps.d2");
+        assert!(
+            eu.contains("  \"Off\" -> \"On\": \"f (B)\\ng (C)\"\n"),
+            "{eu}"
+        );
+        let items = read("I.eu-d.steps.d2");
+        assert!(
+            items.contains("  \"Dark\" -> \"Lit\": \"k (G)\"\n"),
+            "{items}"
+        );
+        assert!(!dir.join("d/D.us.steps.d2").exists());
+        assert!(!dir.join("d/I.us.steps.d2").exists());
     }
 
     #[test]
