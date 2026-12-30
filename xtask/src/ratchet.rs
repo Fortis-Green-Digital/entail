@@ -119,7 +119,7 @@ pub fn count_listed(list: &str) -> usize {
 
 /// Baseline lines that no longer survive, which must be deleted. A run of only
 /// the mutants in a diff cannot tell, because it skips most listed mutants, so
-/// it reports none; the full run, nightly and on request, does.
+/// it reports none; the full run, weekly and on request, does.
 pub fn stale(baseline: &Survivors, survivors: &Survivors, whole_run: bool) -> Vec<String> {
     if whole_run {
         difference(baseline, survivors)

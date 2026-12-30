@@ -466,7 +466,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   mutants, takes about 2¼ hours on a 4-CPU orb, so the pre-push hook runs `cargo xtask mutants --in-diff
   origin/main`: only mutants in code changed since the merge base, which
   still fails on a new survivor but cannot see a stale baseline line or an
-  untouched mutant that a removed test lets survive. The nightly check runs
+  untouched mutant that a removed test lets survive. The weekly check runs
   the full set and catches those. Agents test only the diff and never
   start a full run unless someone asks for one. A change that deletes or
   weakens a test, or leaves other code with no effect, can let a mutant in
@@ -526,7 +526,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   clone, run `git config core.hooksPath .githooks` once. `--no-verify` skips
   the hook, Amp-hosted repositories have no server-side hooks, and the guard
   is built from the code it checks, so a commit can switch it off. An Amp
-  schedule therefore checks `origin/main` every night at 02:00 London time:
+  schedule therefore checks `origin/main` every Sunday at 02:00 London time:
   it runs `cargo xtask guard --all`, `cargo xtask arch`, and the full
   mutation run, and separately
   checks with plain git, not the repository's code, that every commit
