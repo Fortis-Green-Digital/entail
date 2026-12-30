@@ -35,7 +35,7 @@ Exits 0 when everything is valid, and 1 when it finds a problem.
 entail verify [--format human|json] [--timeout SECONDS] [--slots N]
 ```
 
-Verifies the whole project around the current folder, after checking it as `entail check` does; it stops if that finds a problem. Needs `z3` on `PATH`. [What verify checks](/verify/overview/) explains its questions.
+Verifies the whole project around the current folder, after checking it as `entail check` does; it stops if that finds a problem. Runs Z3 5.5.0: the program `ENTAIL_Z3` names, else the one a release installed beside entail, else `z3` on `PATH`; see [Install](/start/install/#which-z3-verify-runs). [What verify checks](/verify/overview/) explains its questions.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

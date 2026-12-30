@@ -18,7 +18,9 @@ apps/cli/       `entail` binary: `entail check [files]`, printed with ariadne;
                 in each product with entail-z3;
                 `entail lsp` is a
                 language server that publishes check's diagnostics
-                and answers go-to-definition from check's links
+                and answers go-to-definition from check's links;
+                verify runs `ENTAIL_Z3`, else the z3 a release puts in
+                `libexec/entail/` beside `bin/`, else `z3` on `PATH`
 libs/dsl/       logos lexer, chumsky parser, spanned AST, Diagnostic
 libs/check/     check_project(): parse + checks across files, returning
                 diagnostics and a link from each name to its definition;
@@ -63,6 +65,10 @@ portal/         the developer portal, built like site/: how entail is
                 built and how to change it (architecture, internals,
                 checks, the sites). A page about crates, tests, or how a
                 check works inside goes here, not in site/
+release/        `release.sh` builds the release archives on Linux with
+                cargo-zigbuild, each with z3 5.5.0, and with `--publish`
+                uploads them to GitHub; `install.sh` installs one on
+                macOS or Linux; nothing in Cargo or the hook runs them
 ```
 
 Planned packages: `libs/ears` (EARS printer, then a prose EARS importer into
@@ -131,6 +137,16 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   folders that are not Rust, `editors/entail/`, `site/`, and `portal/`,
   build with npm on their own; nothing in Cargo or the pre-push hook builds them.
 - **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
+- **MIT, without outside contributions.** entail is open source under the
+  MIT licence in `LICENSE` (copied into `editors/entail/` for the
+  extension), and CONTRIBUTING.md says pull requests are not accepted.
+- **Releases ship z3 with entail.** `entail verify` needs exactly z3
+  5.5.0, which package managers rarely have, so each release archive
+  holds it in `libexec/entail/`, and the CLI runs that before any z3 on
+  `PATH`. Releases live on GitHub, built from a tag by
+  `release/release.sh`; the z3 downloads it pins match `SETUP.md` and
+  `.agents/setup`, so change the three together. Other projects pin a
+  release in their setup script, as `site/`'s Other projects page shows.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
   an importer and goes out through a printer. **Requirements are strict:**
   every clause names formal terms (subject, action, value, states, events,
@@ -558,6 +574,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 (cd examples/drive && cargo run --release -p entail -- verify --slots 2)  # every tree up to 2 of each
 (cd examples/lifts && cargo run --release -p entail -- verify)  # who sends which car
 (cd examples/access && cargo run --release -p entail -- verify)  # who the door allows
+release/release.sh                      # release archives into target/dist/; --publish uploads them
 (cd site && npm ci && npm run build)    # the user docs, into site/dist/; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the

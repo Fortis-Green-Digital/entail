@@ -3,19 +3,22 @@ title: Editor support
 description: Colour, problems as you type, and go-to-definition in VS Code and JetBrains IDEs.
 ---
 
-The repository's `editors/entail/` folder gives `.entail` files colour, `entail check`'s problems as you type, and go-to-definition, in VS Code and every JetBrains IDE, such as RustRover and IntelliJ IDEA.
+The repository's `editors/entail/` folder, which each release also ships as a VS Code extension, gives `.entail` files colour, `entail check`'s problems as you type, and go-to-definition, in VS Code and every JetBrains IDE, such as RustRover and IntelliJ IDEA.
 
 Colour comes from one TextMate grammar, `syntaxes/entail.tmLanguage.json`. Problems and definitions come from `entail lsp`, a language server that checks each open file's whole project as `entail check` does. It reads unsaved changes from the editor, and checks again when a `.entail` file or `entail.toml` changes on disk.
 
-Install `entail` first, so that it is on `PATH`:
-
-```sh
-cargo install --path apps/cli
-```
+[Install entail](/start/install/) first, so that it is on `PATH`.
 
 ## VS Code
 
-Install the client's one dependency, link the folder into VS Code's extensions folder, and restart VS Code:
+Each release has the extension as `entail-vscode.vsix`. Download it and install it:
+
+```sh
+curl -fsSLO https://github.com/Fortis-Green-Digital/entail/releases/latest/download/entail-vscode.vsix
+code --install-extension entail-vscode.vsix
+```
+
+To run the extension from a clone instead, install the client's one dependency, link the folder into VS Code's extensions folder, and restart VS Code:
 
 ```sh
 (cd editors/entail && npm ci)

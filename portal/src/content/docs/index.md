@@ -12,5 +12,6 @@ entail is a Rust workspace. Its core checks and verifies specs without any I/O, 
 - [Slots and trees](/slots/) explains how `entail verify` lays out instances in slots, encodes the tree, and what a proof up to the bound covers.
 - [Checks](/checks/) lists what every push must pass: formatting, lints, tests, the mutation ratchet, and the architecture check, plus fuzzing.
 - [Editing the sites](/sites/) covers this portal and the user documentation.
+- [Releases](/releases/) covers what a release holds and how to publish one.
 
 AGENTS.md, at the root of the repository, records every design decision in full. These pages explain the parts a new contributor needs first.

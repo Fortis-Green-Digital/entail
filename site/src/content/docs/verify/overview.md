@@ -12,7 +12,7 @@ description: The questions entail verify asks about each product, why the answer
 [Conflicts](/verify/conflicts/) shows what each finding looks like and how to fix it.
 
 ```sh
-entail verify                     # needs z3 on PATH
+entail verify                     # runs the Z3 a release installs, or z3 on PATH
 entail verify --timeout 30        # give each solver query at most 30 s
 entail verify --format json       # one JSON document on stdout
 entail verify --slots 2           # every tree of up to 2 instances of each kind

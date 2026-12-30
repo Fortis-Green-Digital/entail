@@ -32,6 +32,16 @@ The user documentation lives in [site/](site), and the developer portal, on how 
 
 For the design decisions, layout, and the rules the checks enforce, read [AGENTS.md](AGENTS.md).
 
+## Install
+
+On macOS 13 or later or on Linux, this installs the latest release, with the z3 5.5.0 that `entail verify` runs, into `~/.local`:
+
+```sh
+curl -fsSL https://github.com/Fortis-Green-Digital/entail/releases/latest/download/install.sh | sh
+```
+
+`--version 0.1.0` installs a given release. To use entail from another project and its coding agents, pin a version in that project's setup script, as [Other projects](site/src/content/docs/tools/projects.md) describes. The rest of this README is for working on entail itself.
+
 ## Prerequisites
 
 You need Git, rustup, a C and C++ compiler, the cargo tools cargo-mutants, cargo-llvm-cov, and cargo-fuzz, and the z3 5.5.0 solver. [SETUP.md](SETUP.md) installs them on Linux and macOS at the pinned versions. Amp orbs run `.agents/setup` instead, which installs the same versions.
@@ -78,3 +88,7 @@ cargo fuzz run -s none check_file /tmp/entail-fuzz fuzz/seeds/check_file -- \
 ```
 
 `-s none` builds without a sanitizer, so the pinned stable toolchain is enough. libFuzzer prints three `__sanitizer_*` warnings at startup; they are harmless. A finding lands in `fuzz/artifacts/check_file/`. AGENTS.md describes how to minimise it, fix it, and add it to the seeds.
+
+## Licence and contributions
+
+entail is open source under the [MIT licence](LICENSE). Issues are welcome, but pull requests are not accepted; [CONTRIBUTING.md](CONTRIBUTING.md) says why.

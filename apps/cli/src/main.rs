@@ -70,7 +70,9 @@ enum Command {
     /// invariant that rules out its state fixes it. A requirement can
     /// never apply when, in every product that has it, no step that meets
     /// the others lets it apply. Exits non-zero on a conflict or a
-    /// requirement that can never apply. Needs `z3` on `PATH`.
+    /// requirement that can never apply. Runs z3 5.5.0: the program
+    /// `ENTAIL_Z3` names, else the one a release installs beside entail,
+    /// else `z3` on `PATH`.
     Verify {
         /// How to print the results.
         #[arg(long, value_enum, default_value_t = Results::Human)]
@@ -309,7 +311,10 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // Through symlinks, such as the one a release puts on `PATH`.
+            let exe = std::env::current_exe().and_then(std::fs::canonicalize);
             let mut z3 = entail_z3::Z3::on_path();
+            z3.program = solver(std::env::var_os("ENTAIL_Z3"), exe.ok().as_deref());
             z3.timeout_secs = Some(timeout);
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
             let stderr = std::io::stderr();
@@ -341,6 +346,22 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+/// The z3 program `entail verify` runs: `env`, the value of `ENTAIL_Z3`,
+/// unless it is unset or empty; else the z3 a release installs beside the
+/// binary `exe`, as `libexec/entail/z3` next to its `bin` folder; else
+/// `z3`, found on `PATH`. The bundled z3 comes before `PATH` so that a z3
+/// other than 5.5.0, such as Homebrew's, cannot take its place.
+fn solver(env: Option<std::ffi::OsString>, exe: Option<&Path>) -> PathBuf {
+    if let Some(program) = env.filter(|program| !program.is_empty()) {
+        return PathBuf::from(program);
+    }
+    let prefix = exe.and_then(Path::parent).and_then(Path::parent);
+    match prefix.map(|prefix| prefix.join("libexec/entail/z3")) {
+        Some(bundled) if bundled.is_file() => bundled,
+        _ => PathBuf::from("z3"),
     }
 }
 
@@ -967,6 +988,27 @@ pub(crate) mod tests {
             std::fs::write(path, text).unwrap();
         }
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn verify_runs_the_bundled_z3_unless_entail_z3_names_one() {
+        let release = tree("release", &[("libexec/entail/z3", "")]);
+        let exe = release.join("bin/entail");
+        let bundled = release.join("libexec/entail/z3");
+        let set = Some(std::ffi::OsString::from("/opt/z3"));
+        assert_eq!(solver(set, Some(&exe)), PathBuf::from("/opt/z3"));
+        // An empty `ENTAIL_Z3` counts as unset.
+        let empty = Some(std::ffi::OsString::new());
+        assert_eq!(solver(empty, Some(&exe)), bundled);
+        assert_eq!(solver(None, Some(&exe)), bundled);
+        // A build from source has no z3 beside it, and a folder named z3
+        // is not the program.
+        let built = release.join("target/release/entail");
+        assert_eq!(solver(None, Some(&built)), PathBuf::from("z3"));
+        std::fs::create_dir_all(release.join("target/libexec/entail/z3")).unwrap();
+        assert_eq!(solver(None, Some(&built)), PathBuf::from("z3"));
+        assert_eq!(solver(None, Some(Path::new("/"))), PathBuf::from("z3"));
+        assert_eq!(solver(None, None), PathBuf::from("z3"));
     }
 
     const TOML: (&str, &str) = (
