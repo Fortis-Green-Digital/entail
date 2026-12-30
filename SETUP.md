@@ -30,6 +30,7 @@ Install rustup from [rustup.rs](https://rustup.rs). `rust-toolchain.toml` pins R
 
 ```sh copy Copy Cargo Commands
 cargo install --locked cargo-mutants --version 27.1.0   # mutation ratchet (required for push)
+cargo install --locked cargo-nextest --version 0.9.154  # runs each mutant's tests (required for push)
 cargo install --locked cargo-llvm-cov --version 0.9.4   # coverage report
 cargo install --locked cargo-fuzz --version 0.13.2      # fuzzing
 ```

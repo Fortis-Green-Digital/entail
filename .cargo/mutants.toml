@@ -8,3 +8,8 @@ exclude_globs = ["xtask/src/main.rs"]
 # Build with the `mutants` profile in the root Cargo.toml, which optimises
 # entail-verify so its slow tests do not dominate the run.
 profile = "mutants"
+
+# Run each mutant's tests with cargo-nextest, pinned in .agents/setup. It
+# stops at the first failing test, so a caught mutant ends sooner. nextest
+# runs no doctests; no crate has any.
+test_tool = "nextest"

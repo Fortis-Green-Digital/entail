@@ -470,7 +470,11 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   the full set and catches those. cargo-mutants builds with the `mutants`
   profile in the root `Cargo.toml`, which builds `entail-verify` at
   opt-level 1, because each of its mutants reruns that crate's
-  brute-force encoding tests.
+  brute-force encoding tests. It runs each mutant's tests with
+  cargo-nextest, pinned in `.agents/setup`, which stops at the first
+  failing test; on a sample of verify and check mutants that took 27% less
+  time than `cargo test`. nextest runs no doctests, so tests belong in
+  `#[cfg(test)]` modules, never in doc comments.
 - **Wait for a long run inside the turn.** An orb pauses soon after its
   thread goes idle, and a running service does not keep it awake, so a
   full mutation run, or anything else that takes longer than a few

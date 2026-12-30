@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prepares a fresh Amp orb to build entail: the Rust toolchain pinned in
-# rust-toolchain.toml, pinned cargo-mutants, cargo-llvm-cov, z3, the crates in
+# rust-toolchain.toml, pinned cargo-mutants and cargo-nextest, cargo-llvm-cov,
+# z3, the crates in
 # Cargo.lock, and the repository's git hooks.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -20,10 +21,12 @@ rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
 # Installs a release binary of a cargo subcommand into ~/.local/bin unless that
 # version is already there. Upgrading cargo-mutants can add mutants, so do it
 # in its own commit with a `Ratchet-Exemption:` trailer, and keep its version
-# equal to CARGO_MUTANTS_VERSION in xtask/src/main.rs, which checks it.
+# equal to CARGO_MUTANTS_VERSION in xtask/src/main.rs, which checks it. A
+# version line may go on after the version, as cargo-nextest's names its
+# commit and date.
 install_tool() {
   local name=$1 version=$2 url=$3 sha256=$4 tmp
-  if "$HOME/.local/bin/$name" "${name#cargo-}" --version 2>/dev/null | grep -qx "$name $version"; then
+  if "$HOME/.local/bin/$name" "${name#cargo-}" --version 2>/dev/null | grep -qE "^$name $version( |$)"; then
     return
   fi
   tmp=$(mktemp -d)
@@ -34,10 +37,15 @@ install_tool() {
   rm -rf "$tmp"
 }
 
-step "cargo-mutants, cargo-llvm-cov, and cargo-fuzz"
+step "cargo-mutants, cargo-nextest, cargo-llvm-cov, and cargo-fuzz"
 install_tool cargo-mutants 27.1.0 \
   https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz \
   dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+# cargo-mutants runs each mutant's tests with nextest (.cargo/mutants.toml),
+# which stops at the first failing test.
+install_tool cargo-nextest 0.9.154 \
+  https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz \
+  4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
 install_tool cargo-llvm-cov 0.9.4 \
   https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz \
   d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482

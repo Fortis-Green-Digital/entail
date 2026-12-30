@@ -17,7 +17,7 @@ git config core.hooksPath .githooks
 | Commit guard | `cargo xtask guard` | yes | Requires a `Ratchet-Exemption:` trailer on commits that loosen the mutation gate. |
 | Architecture | `cargo xtask arch` | yes | Keeps the core `no_std` and its dependencies inside the allowlist. |
 | Mutations, changed code | `cargo xtask mutants --in-diff origin/main` | yes | Fails if a test misses a new mutant. A change to `libs/verify` takes 15 to 50 minutes, because each of its mutants reruns that crate's tests, 20 to 40 seconds. |
-| Mutations, all | `cargo xtask mutants` | no, nightly | The full run: about 1,660 mutants, over 500 of them in `libs/verify`. |
+| Mutations, all | `cargo xtask mutants` | no, nightly | The full run: about 1,660 mutants, over 500 of them in `libs/verify`. cargo-mutants runs each mutant's tests with cargo-nextest, which stops at the first failing test. |
 | Coverage | `cargo xtask coverage` | no | A per-file table and HTML in `target/llvm-cov/`. Reports only. |
 
 Run `git fetch origin` before the guard and the in-diff mutation run, because they compare against `origin/main`.
