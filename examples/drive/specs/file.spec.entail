@@ -1,7 +1,18 @@
-// What a file does when it is edited and saved.
+// What a file does when it is edited, saved, moved, and deleted.
 import filesystem
 subject File
+object Folder
 
 requirement FS-020 { while File is Writable when edit the File shall be Dirty }
 requirement FS-021 { when save the File shall be Clean }
 requirement FS-022 { when save the File shall backup }
+
+requirement FS-050 { while File is Writable when trash the File shall delete }
+requirement FS-051 { while File is ReadOnly the File shall not delete }
+
+// Without a Writable folder, a dropped file has nowhere to go.
+requirement FS-060 {
+  while File is Writable and some Folder is Writable
+  when drop
+  the File shall moveTo one Folder
+}

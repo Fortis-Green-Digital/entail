@@ -1,4 +1,4 @@
-// What a folder does when it is locked and unlocked.
+// What a folder does when it is locked, unlocked, given a file, and deleted.
 import filesystem
 subject Folder
 object File
@@ -14,3 +14,8 @@ requirement FS-002 {
 
 #[note = "unsaved changes"]
 requirement FS-003 { while some descendant File of the Folder is Dirty when lock the Folder shall warn }
+
+requirement FS-040 { while Folder is Writable when newFile the Folder shall createFile }
+requirement FS-041 { while Folder is ReadOnly the Folder shall not createFile }
+requirement FS-042 { while Folder is Writable when trash the Folder shall delete }
+requirement FS-043 { while Folder is ReadOnly the Folder shall not delete }

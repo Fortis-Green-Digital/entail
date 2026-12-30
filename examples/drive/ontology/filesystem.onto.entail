@@ -1,5 +1,9 @@
 // The module `filesystem`. `has items: Item[]` owns any number of items,
 // each a folder or a file, so a folder may hold folders to any depth.
+//
+// `createFile`, `delete`, and `moveTo` are actions like `backup`: a step
+// records that the system did them, and the tree stays as it was, because
+// a run keeps the tree it starts with.
 enum Access = Writable | ReadOnly
 enum Changes = Clean | Dirty
 
@@ -16,7 +20,11 @@ object Folder {
   has items: Item[]
   on lock()
   on unlock()
+  on newFile()
+  on trash()
   warn()
+  createFile()
+  delete()
 }
 
 object File {
@@ -24,5 +32,9 @@ object File {
   changes: Changes
   on edit()
   on save()
+  on drop()
+  on trash()
   backup()
+  moveTo(Folder)
+  delete()
 }

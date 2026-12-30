@@ -25,7 +25,11 @@ object Folder {
   has items: Item[]
   on lock()
   on unlock()
+  on newFile()
+  on trash()
   warn()
+  createFile()
+  delete()
 }
 
 object File {
@@ -33,9 +37,15 @@ object File {
   changes: Changes
   on edit()
   on save()
+  on drop()
+  on trash()
   backup()
+  moveTo(Folder)
+  delete()
 }
 ```
+
+A run keeps the tree it starts with, so `createFile`, `delete`, and `moveTo` are actions like `backup`: a requirement can say the system does them, and the folders and files stay where they were. `verify` does not check what holds after a move, such as whether a file moved into a read-only folder is read-only.
 
 `union Item = Folder | File` is a choice between objects: an item is a folder or a file. A union lists objects only, all of them kinds or none. An object may sit in several unions.
 
