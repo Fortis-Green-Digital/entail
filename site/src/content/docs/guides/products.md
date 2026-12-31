@@ -51,7 +51,7 @@ eu = ["Thermostat.market = EU"]
 with-display = ["Display"]
 ```
 
-A product's name may use only letters, digits, `-`, and `_`, because `entail diagram --solve` names a file after each product. A product that leaves a setting open, as `with-display` does here, is checked for every value, each fixed for the whole run. Without a `[products]` table, entail checks one product with every optional component and every setting open.
+A product's name may use only letters, digits, `-`, and `_`, because [`entail diagram --solve`](/tools/diagrams/#the-steps-diagram) draws each product's states in a file named after it. A product that leaves a setting open, as `with-display` does here, is checked for every value, each fixed for the whole run. Without a `[products]` table, entail checks one product with every optional component and every setting open.
 
 Every name a product lists must be an optional component the ontology defines, a product that lists a component below another optional one must list that one too, and each pin must give a `const` group one of its values:
 

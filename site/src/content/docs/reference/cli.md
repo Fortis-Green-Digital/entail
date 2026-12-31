@@ -55,7 +55,7 @@ entail diagram [--out FOLDER] [--solve] [--timeout SECONDS] [--slots N]
 
 Writes [D2](https://d2lang.com) diagrams of the whole project around the current folder, after checking it as `entail check` does; it stops if that finds a problem. It prints the path of each file it writes:
 
-- `ontology.d2`, a class diagram of the objects, enums, and unions. A diamond marks a component or an owning list, a dashed line an optional component or a reference list, and a dotted line a state group's enum or an action's argument.
+- `ontology.d2`, a class diagram of the objects, enums, and unions. A diamond marks a component or an owning list, a dashed line an optional component or a reference list, and a finely dashed line a state group's enum or an action's argument.
 - `<Subject>.states.d2` for each subject whose states a requirement names, with a box for each state group. Each requirement with a trigger and a `shall be` response draws an arrow from each value its `while` clause allows to each value it sets. The arrow is labelled with the trigger, the other conditions in brackets, and the requirement's ID. A value stands for the kinds below it, as `entail verify` reads it. Invariants are listed below the boxes.
 
 An arrow shows what one requirement allows, not what the others let happen: `LIFT-012` draws `OutOfService` to `Busy` even though `LIFT-002` never sends an unavailable car. A value with no arrow out keeps its value through every step.
@@ -69,7 +69,7 @@ With `--solve`, it also writes a diagram that Z3 draws for each product, with th
 | `--timeout SECONDS` | `60` | With `--solve`, the most seconds Z3 may take over one move, after which it counts as undecided. `0` means no limit. |
 | `--slots N` | `3` | With `--solve`, the most instances of each kind a step may hold. |
 
-Render a file with `d2 diagrams/ontology.d2`, which writes an SVG beside it. Exits 1 if the project fails `entail check`, a file cannot be written, or Z3 cannot be run.
+Render a file with `d2 diagrams/ontology.d2`, which writes an SVG beside it. [Diagrams](/tools/diagrams/) shows each kind and how to read it. Exits 1 if the project fails `entail check`, a file cannot be written, or Z3 cannot be run.
 
 ## entail lsp
 

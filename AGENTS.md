@@ -78,7 +78,9 @@ site/           the product site and user documentation: Astro with
                 editors/entail's grammar; copy diagnostics into it from
                 real runs. It covers using entail only. Its /editor/
                 page checks the examples in the browser with apps/web,
-                which its npm scripts build with cargo first
+                which its npm scripts build with cargo first; its
+                diagrams are SVGs that scripts/render-diagrams.sh
+                draws with d2 0.12.1, which `.agents/setup` installs
 portal/         the developer portal, built like site/: how entail is
                 built and how to change it (architecture, internals,
                 checks, the sites). A page about crates, tests, or how a
@@ -595,6 +597,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 release/release.sh                      # release archives into target/dist/; --publish uploads them
 (cd site && npm ci && npm run build)    # the user docs and online editor, into site/dist/; needs cargo; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
+site/scripts/render-diagrams.sh         # redraw the docs' committed diagram SVGs; needs d2 0.12.1 and z3
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built
 # for musl, so --target picks the gnu toolchain the orb has.

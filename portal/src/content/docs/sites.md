@@ -22,6 +22,8 @@ Both need Node 22.23.4 or later, which Astro requires. They build with npm, outs
 npm run build                           # in either folder: the static site, in dist/
 ```
 
+The user docs' diagrams are committed SVGs, so neither build needs D2. Redraw them with `site/scripts/render-diagrams.sh` after changing an example or the diagram code; [Diagrams](/diagrams/) says when and how.
+
 Each site links to the other in its header. The address comes from `social` in its `astro.config.mjs`, which reads `ENTAIL_PORTAL_URL` in `site/` and `ENTAIL_DOCS_URL` in `portal/`, and falls back to the local preview. Set both when you build for a real host. Each config's `site` holds its public address, which Starlight uses for canonical links and the sitemap; change it there if the site moves.
 
 ## The online editor

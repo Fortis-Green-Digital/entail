@@ -52,7 +52,12 @@ export default defineConfig({
 				},
 				{
 					label: 'Tools',
-					items: [{ label: 'Online editor', link: '/editor/' }, 'tools/editors', 'tools/projects'],
+					items: [
+						{ label: 'Online editor', link: '/editor/' },
+						'tools/editors',
+						'tools/diagrams',
+						'tools/projects',
+					],
 				},
 				{
 					label: 'Reference',

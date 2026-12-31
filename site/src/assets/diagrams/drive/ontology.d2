@@ -1,0 +1,61 @@
+direction: right
+classes: {
+  component: {source-arrowhead.shape: diamond; source-arrowhead.style.filled: true}
+  optional: {source-arrowhead.shape: diamond; source-arrowhead.style.filled: true; style.stroke-dash: 4}
+  owns: {source-arrowhead.shape: diamond; source-arrowhead.style.filled: false}
+  refers: {style.stroke-dash: 4}
+  typed: {style.stroke-dash: 2}
+  takes: {style.stroke-dash: 2}
+  is-one-of: {style.stroke-dash: 3; target-arrowhead.shape: triangle; target-arrowhead.style.filled: false}
+}
+"Access": {
+  label: "enum Access"
+  "Writable"
+  "ReadOnly"
+}
+"Changes": {
+  label: "enum Changes"
+  "Clean"
+  "Dirty"
+}
+"Item": {
+  shape: hexagon
+  label: "union Item"
+}
+"Drive": {
+  shape: class
+  tooltip: "A shared drive"
+  "has items": "Item[]"
+}
+"Folder": {
+  shape: class
+  "access": "Access"
+  "has items": "Item[]"
+  "on lock()": ""
+  "on unlock()": ""
+  "on newFile()": ""
+  "on trash()": ""
+  "warn()": ""
+  "createFile()": ""
+  "delete()": ""
+}
+"File": {
+  shape: class
+  "access": "Access"
+  "changes": "Changes"
+  "on edit()": ""
+  "on save()": ""
+  "on drop()": ""
+  "on trash()": ""
+  "backup()": ""
+  "moveTo(Folder)": ""
+  "delete()": ""
+}
+"Item" -> "Folder": "is one of" {class: is-one-of}
+"Item" -> "File": "is one of" {class: is-one-of}
+"Drive" <-> "Item": "items[]" {class: owns}
+"Folder" -> "Access": "access" {class: typed}
+"Folder" <-> "Item": "items[]" {class: owns}
+"File" -> "Access": "access" {class: typed}
+"File" -> "Changes": "changes" {class: typed}
+"File" -> "Folder": "moveTo" {class: takes}

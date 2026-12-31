@@ -1,0 +1,11 @@
+direction: right
+"status": {
+  "Idle"
+  "Busy"
+  "OutOfService"
+  "Idle" -> "Busy": "arrive (LIFT-012)\nfail (LIFT-010, LIFT-012)\nrepair (LIFT-012)\nFloor.call (LIFT-012)\nno event (LIFT-012)"
+  "Idle" -> "OutOfService": "fail (LIFT-010)"
+  "Busy" -> "Idle": "arrive (LIFT-013)"
+  "Busy" -> "OutOfService": "fail (LIFT-010)"
+  "OutOfService" -> "Idle": "repair (LIFT-011)"
+}

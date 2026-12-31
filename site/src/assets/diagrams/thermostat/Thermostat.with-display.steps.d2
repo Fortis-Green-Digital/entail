@@ -1,0 +1,23 @@
+direction: right
+"health": {
+  "Healthy"
+  "Faulted"
+  "Healthy" -> "Faulted": "sensorFault (THERM-007)"
+  "Faulted" -> "Healthy": "reset (THERM-012)"
+}
+"mode": {
+  "Idle"
+  "Heating"
+  "Idle" -> "Heating": "reading (THERM-003)"
+  "Heating" -> "Idle": "sensorFault (THERM-006)"
+}
+"power": {
+  "On"
+  "Off"
+  "On" -> "Off": "sensorFault (THERM-005)"
+  "Off" -> "On": "reset (THERM-011)"
+}
+"(invariants)": "THERM-001: while Thermostat is Off, Thermostat is Idle" {
+  shape: text
+  near: bottom-center
+}

@@ -1,0 +1,12 @@
+direction: right
+"status": {
+  "Idle"
+  "Busy"
+  "OutOfService"
+  "Idle" -> "OutOfService": "fail\nLIFT-010"
+  "Busy" -> "OutOfService": "fail\nLIFT-010"
+  "OutOfService" -> "Idle": "repair\nLIFT-011"
+  "Idle" -> "Busy": "Dispatcher.send(Car)\nLIFT-012"
+  "OutOfService" -> "Busy": "Dispatcher.send(Car)\nLIFT-012"
+  "Busy" -> "Idle": "arrive\nLIFT-013"
+}

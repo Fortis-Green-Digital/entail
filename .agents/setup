@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares a fresh Amp orb to build entail: the Rust toolchain pinned in
 # rust-toolchain.toml, pinned cargo-mutants and cargo-nextest, cargo-llvm-cov,
-# z3, the crates in
+# z3, d2, the crates in
 # Cargo.lock, and the repository's git hooks.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -67,6 +67,20 @@ if ! "$HOME/.local/bin/z3" --version 2>/dev/null | grep -q "^Z3 version $Z3_VERS
   echo "fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060  $tmp/z3.whl" | sha256sum --check --quiet
   unzip -q -j -d "$tmp" "$tmp/z3.whl" "z3_solver-$Z3_VERSION.0.data/data/bin/z3"
   install -m 755 "$tmp/z3" "$HOME/.local/bin/z3"
+  rm -rf "$tmp"
+fi
+
+step "d2"
+# Renders the diagrams `entail diagram` writes, for site/scripts/render-diagrams.sh.
+# Nothing in Cargo or the hook runs it. SETUP.md pins the same release.
+D2_VERSION=0.12.1
+if ! "$HOME/.local/bin/d2" --version 2>/dev/null | grep -qx "v$D2_VERSION"; then
+  tmp=$(mktemp -d)
+  curl -fsSL -o "$tmp/d2.tar.gz" \
+    "https://github.com/d2lang/d2/releases/download/v$D2_VERSION/d2-v$D2_VERSION-linux-amd64.tar.gz"
+  echo "a8f0d81ba6f9899ea077abdb50e8dde210de012c0f9234ae1d1aee15e6165bfe  $tmp/d2.tar.gz" | sha256sum --check --quiet
+  tar xzf "$tmp/d2.tar.gz" -C "$tmp"
+  install -m 755 "$tmp/d2-v$D2_VERSION/bin/d2" "$HOME/.local/bin/d2"
   rm -rf "$tmp"
 fi
 

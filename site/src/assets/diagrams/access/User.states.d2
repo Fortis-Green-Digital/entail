@@ -1,0 +1,16 @@
+direction: right
+"allowed of Door": {
+  "in allowed of Door"
+  "not in allowed of Door"
+  "not in allowed of Door" -> "in allowed of Door": "grant\n[User is not in denied of Door]\nACC-001"
+  "in allowed of Door" -> "not in allowed of Door": "ban\nACC-003"
+}
+"denied of Door": {
+  "in denied of Door"
+  "not in denied of Door"
+  "not in denied of Door" -> "in denied of Door": "ban\nACC-002"
+}
+"(invariants)": "ACC-010: while User is in denied of Door, User is not in allowed of Door" {
+  shape: text
+  near: bottom-center
+}

@@ -1,0 +1,45 @@
+direction: right
+classes: {
+  component: {source-arrowhead.shape: diamond; source-arrowhead.style.filled: true}
+  optional: {source-arrowhead.shape: diamond; source-arrowhead.style.filled: true; style.stroke-dash: 4}
+  owns: {source-arrowhead.shape: diamond; source-arrowhead.style.filled: false}
+  refers: {style.stroke-dash: 4}
+  typed: {style.stroke-dash: 2}
+  takes: {style.stroke-dash: 2}
+  is-one-of: {style.stroke-dash: 3; target-arrowhead.shape: triangle; target-arrowhead.style.filled: false}
+}
+"Health": {
+  label: "enum Health"
+  "Healthy"
+  "Faulted"
+}
+"Message": {
+  label: "enum Message"
+  "Reading"
+  "Error": {
+    "SensorError"
+  }
+}
+"Thermostat": {
+  shape: class
+  tooltip: "Wall-mounted controller"
+  "health": "Health"
+  "mode": "Idle | Heating"
+  "power": "On | Off"
+  "const market": "EU | US"
+  "on reading()": ""
+  "on sensorFault()": ""
+  "on reset()": ""
+  "log(Message)": ""
+  "heat()": ""
+  "shutDown()": ""
+  "has display?": "Display"
+}
+"Display": {
+  shape: class
+  "show(Message)": ""
+}
+"Thermostat" -> "Health": "health" {class: typed}
+"Thermostat" -> "Message": "log" {class: takes}
+"Thermostat" <-> "Display": "display?" {class: optional}
+"Display" -> "Message": "show" {class: takes}
