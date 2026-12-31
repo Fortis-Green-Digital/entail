@@ -8,47 +8,47 @@ import thermostat
 subject Thermostat
 
 // Ubiquitous. An invariant has no trigger: every state meets it.
-invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while the Thermostat is Off, the Thermostat shall be Idle }
 
 // Event-driven, with an unchecked note in an attribute. The action happens
 // in the event's step; entail does not check how long it takes.
 #[note = "to the audit log, within 1 s"]
-requirement THERM-002 { when reading the Thermostat shall log Reading }
+requirement THERM-002 { when reading, the Thermostat shall log a Reading }
 
 // State-driven. `while` reads the state before the event, and `shall be`
 // the state after it, so this is a state change.
 requirement THERM-003 {
-  while Thermostat is On and Thermostat is Idle
-  when reading
+  while the Thermostat is On and Idle,
+  when reading,
   the Thermostat shall be Heating
 }
 
 // Unwanted behaviour
-requirement THERM-004 { if sensorFault then the Thermostat shall shutDown }
+requirement THERM-004 { if sensorFault, then the Thermostat shall shutDown }
 
 // A state keeps its value through a step unless a requirement on that
 // event sets it. Without THERM-006, a fault while Heating would leave the
 // Thermostat Off but still Heating, which THERM-001 forbids, and
 // `entail verify` would say that `Thermostat` keeps `Heating`.
-requirement THERM-005 { when sensorFault the Thermostat shall be Off }
-requirement THERM-006 { when sensorFault the Thermostat shall be Idle }
+requirement THERM-005 { when sensorFault, the Thermostat shall be Off }
+requirement THERM-006 { when sensorFault, the Thermostat shall be Idle }
 
 // Health is the thermostat's own diagnosis, so it sets it, and this says when
-requirement THERM-007 { when sensorFault the Thermostat shall be Faulted }
+requirement THERM-007 { when sensorFault, the Thermostat shall be Faulted }
 
 // Never. With no trigger, `shall not` reads its `while` states before
 // each step.
-requirement THERM-010 { while Thermostat is Off the Thermostat shall not heat }
+requirement THERM-010 { while the Thermostat is Off, the Thermostat shall not heat }
 
 // Optional feature. `where` reads how the product is built: a `const`
 // state, which `entail.toml` pins per product, or an optional component.
 #[note = "EU product rules ask for a fault record"]
 requirement THERM-013 {
-  where Thermostat is EU
-  when sensorFault
+  where the Thermostat is EU,
+  when sensorFault,
   the Thermostat shall log some Error
 }
 
 // Reset turns the Thermostat back on and clears the fault; its mode stays.
-requirement THERM-011 { when reset the Thermostat shall be On }
-requirement THERM-012 { when reset the Thermostat shall be Healthy }
+requirement THERM-011 { when reset, the Thermostat shall be On }
+requirement THERM-012 { when reset, the Thermostat shall be Healthy }

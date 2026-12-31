@@ -74,7 +74,7 @@ This is the second of the three diagnostics for the quickstart's `specs/bad.spec
             {
               "path": "specs/thermostat.spec.entail",
               "label": "conflicts with it",
-              "span": { "start": 2319, "end": 2328 },
+              "span": { "start": 2333, "end": 2342 },
               "line": 53, "column": 13, "end_line": 53, "end_column": 22
             }
           ],
@@ -92,7 +92,7 @@ This is the second of the three diagnostics for the quickstart's `specs/bad.spec
           "severity": "warning",
           "message": "`THERM-012` was not checked for whether it can apply",
           "label": "it could not be checked in `basic`, `eu`, `with-display`, because of the conflict there; resolve it and verify again",
-          "span": { "start": 2383, "end": 2392 },
+          "span": { "start": 2398, "end": 2407 },
           "line": 54, "column": 13, "end_line": 54, "end_column": 22,
           "related": [],
           "notes": []

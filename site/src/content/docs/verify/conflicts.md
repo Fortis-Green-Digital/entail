@@ -38,7 +38,7 @@ With lists, entail asks twice: over every tree, and with at least one instance o
 A conflict is a state that meets the invariants and an event from it that the system cannot answer: every choice of actions and next state breaks some requirement. The state and the event are the environment's; the actions and the next state are the system's.
 
 ```entail
-requirement THERM-011 { when reset the Thermostat shall be On }
+requirement THERM-011 { when reset, the Thermostat shall be On }
 requirement THERM-030 { when reset the Thermostat shall be Off }
 ```
 
@@ -52,7 +52,7 @@ Error: `THERM-030` and `THERM-011` conflict on `Thermostat.reset`
     │
     ├─[ specs/thermostat.spec.entail:53:13 ]
     │
- 53 │ requirement THERM-011 { when reset the Thermostat shall be On }
+ 53 │ requirement THERM-011 { when reset, the Thermostat shall be On }
     │             ────┬────
     │                 ╰────── conflicts with it
     │
@@ -76,11 +76,11 @@ A state keeps its value through a step unless a requirement that applies in the 
 Error: `THERM-001` and `THERM-005` conflict on `Thermostat.sensorFault`
     ╭─[ specs/thermostat.spec.entail:11:11 ]
     │
- 11 │ invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+ 11 │ invariant THERM-001 { while the Thermostat is Off, the Thermostat shall be Idle }
     │           ────┬────
     │               ╰────── change one of these, or add an invariant that rules out this state, so that the system can answer `Thermostat.sensorFault`
     │
- 32 │ requirement THERM-005 { when sensorFault the Thermostat shall be Off }
+ 33 │ requirement THERM-005 { when sensorFault, the Thermostat shall be Off }
     │             ────┬────
     │                 ╰────── conflicts with it
     │
@@ -92,7 +92,7 @@ Error: `THERM-001` and `THERM-005` conflict on `Thermostat.sensorFault`
 ────╯
 ```
 
-The fix is usually a requirement that sets the state on that event, here `when sensorFault the Thermostat shall be Idle`. The same goes for each instance of a kind, and for who is on a reference list, as in "`User 2` keeps `in allowed of Door`". [Steps and state](/guides/steps/#states-keep-their-value) explains the rule.
+The fix is usually a requirement that sets the state on that event, here `when sensorFault, the Thermostat shall be Idle`. The same goes for each instance of a kind, and for who is on a reference list, as in "`User 2` keeps `in allowed of Door`". [Steps and state](/guides/steps/#states-keep-their-value) explains the rule.
 
 ## Requirements that can never apply
 
@@ -120,7 +120,7 @@ A conflict can keep a requirement from being asked: in a product whose invariant
 Warning: `THERM-012` was not checked for whether it can apply
     ╭─[ specs/thermostat.spec.entail:54:13 ]
     │
- 54 │ requirement THERM-012 { when reset the Thermostat shall be Healthy }
+ 54 │ requirement THERM-012 { when reset, the Thermostat shall be Healthy }
     │             ────┬────
     │                 ╰────── it could not be checked in `basic`, `eu`, `with-display`, because of the conflict there; resolve it and verify again
 ────╯

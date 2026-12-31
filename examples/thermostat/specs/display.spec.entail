@@ -6,13 +6,13 @@ import thermostat
 subject Display
 object Thermostat
 
-requirement THERM-008 { when Thermostat.reading the Display shall show Reading }
+requirement THERM-008 { when Thermostat.reading, the Display shall show Reading }
 
 // Complex: conditions go in the order `where`, `while`, then `when` or `if`.
 // `Error` has kinds below it, so the response says how many to show: `some`
 // lets the system pick one, and stays true when more kinds are added.
 requirement THERM-009 {
-  while Thermostat is Heating and Thermostat is Healthy
-  when Thermostat.sensorFault
+  while the Thermostat is Heating and Healthy,
+  when Thermostat.sensorFault,
   the Display shall show some Error
 }

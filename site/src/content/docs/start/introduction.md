@@ -11,7 +11,7 @@ A requirement written in prose, such as "the thermostat shall log every reading"
 
 ```entail
 #[note = "to the audit log"]
-requirement THERM-002 { when reading the Thermostat shall log Reading }
+requirement THERM-002 { when reading, the Thermostat shall log a Reading }
 ```
 
 The `#[note = "…"]` attribute above it is for people. entail never reads it, so `shall "log every reading"` is an error that asks for an action.

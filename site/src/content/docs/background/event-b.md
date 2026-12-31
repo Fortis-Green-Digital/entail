@@ -18,7 +18,7 @@ For each event, the author proves that it keeps the invariants true. Most work i
 ## What entail borrows
 
 - **One event per step.** Event-B runs one event at a time, and so does entail: every step has exactly one event.
-- **Invariants.** A requirement with no trigger and a state response, such as `while Thermostat is Off the Thermostat shall be Idle`, is an invariant. Like an Event-B invariant, the states before and after every step must meet it.
+- **Invariants.** A requirement with no trigger and a state response, such as `while the Thermostat is Off, the Thermostat shall be Idle`, is an invariant. Like an Event-B invariant, the states before and after every step must meet it.
 - **The frame rule.** In Event-B, a variable that an event's actions don't assign keeps its value. In entail, a state keeps its value unless a requirement that applies in the step sets it.
 - **Proof for runs of any length.** Event-B proves that each event keeps the invariants, so they hold however long the system runs. `entail verify` proves the same kind of thing: from every state that meets the invariants, the system can answer every event and land in another such state.
 
@@ -27,17 +27,17 @@ For each event, the author proves that it keeps the invariants true. Most work i
 Here is part of the example thermostat in entail:
 
 ```entail
-invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while the Thermostat is Off, the Thermostat shall be Idle }
 
 requirement THERM-003 {
-  while Thermostat is On and Thermostat is Idle
-  when reading
+  while the Thermostat is On and Idle,
+  when reading,
   the Thermostat shall be Heating
 }
 
-requirement THERM-005 { when sensorFault the Thermostat shall be Off }
-requirement THERM-006 { when sensorFault the Thermostat shall be Idle }
-requirement THERM-007 { when sensorFault the Thermostat shall be Faulted }
+requirement THERM-005 { when sensorFault, the Thermostat shall be Off }
+requirement THERM-006 { when sensorFault, the Thermostat shall be Idle }
+requirement THERM-007 { when sensorFault, the Thermostat shall be Faulted }
 ```
 
 And roughly the same model in Event-B. Each entail state group becomes a variable, and its values become constants in a context:
@@ -85,7 +85,7 @@ The `reading` event shows the first difference below. In Event-B, its guard mean
 
 - **A failed `while` doesn't block the event.** In Event-B, an event whose guard is false can't happen. In entail, the environment chooses the event, and a requirement whose `while` states don't hold simply doesn't apply in that step.
 - **One good answer is enough.** In Event-B, every state change an event's actions allow must keep the invariants. In entail, the system only needs some state after the step, and some actions, that meet every requirement.
-- **Actions are part of the step.** entail's actions, such as `shall log Reading`, are things the system does in a step. Event-B has no counterpart; its actions are assignments to variables.
+- **Actions are part of the step.** entail's actions, such as `shall log a Reading`, are things the system does in a step. Event-B has no counterpart; its actions are assignments to variables.
 - **No refinement.** An entail spec is one level of detail, with nothing to prove it refines.
 - **Products.** A `where` clause makes a requirement apply only in products with an optional component or a product setting, and `entail verify` checks each product. Event-B has nothing built in for product lines.
 - **Bounded trees.** When lists hold instances, `entail verify` proves its results for every tree up to a fixed number of instances of each kind. An Event-B proof covers carrier sets of any size.

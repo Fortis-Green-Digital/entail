@@ -180,6 +180,20 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   (action Object? | be State)`; the parser accepts any
   order and reports what is wrong afterwards, so authors get a targeted
   message instead of a token list.
+- **Some words only aid reading.** `the` before any object or kind, a
+  comma after any condition or before `then`, and `its` before the list
+  `add` and `remove` change mean nothing. `and Value` after a state
+  repeats its subject, copied with its span so the check resolves it
+  once, and is refused after a quantifier or scope, where English reads
+  one instance and entail would check another. `the` before a value is
+  flagged, because it marks a thing; the parser keeps its span as an
+  `Article` for that, since only the ontology tells a value from an
+  instance. `a` and `an` read as English does: `some` in a `while` state
+  and a `shall be` value, `one` before an action's argument or an `add`
+  or `remove` member, with the quantifier at the span of `a`, and every
+  message quotes the word written (`quantifier_word`). Before a trigger's
+  argument or a response's subject `a` cannot say which, so the check
+  refuses it with a label offering `the` or `each`.
 - **Requirements read one step, with Event-B's frame rule.** A step is a
   pre-state, exactly one event, the system's actions, and a post-state,
   like one request to a web app; `libs/verify` holds it as a `Trace` of
@@ -425,7 +439,7 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   `be`, and `not` and `or`, and the object model's words (`object`,
   `subject`, `enum`, `union`, `has`, `on`, `const`, `each`, `some`, `one`,
   `child`, `descendant`, `parent`, `ancestor`, `in`, `add`, `remove`,
-  `to`, `from`) and its `?` token, so a later feature never turns a name some spec already
+  `to`, `from`), the reading words `a`, `an`, and `its`, and its `?` token, so a later feature never turns a name some spec already
   uses into a keyword. It keeps the time words (`within`,
   `every`, `after`, `between`, `before`, `for`, `until`, `immediately`,
   `eventually`, `always`) and `input`, so the parser can point at a

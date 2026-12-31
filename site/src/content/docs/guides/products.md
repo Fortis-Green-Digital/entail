@@ -32,8 +32,8 @@ No requirement may set it, so it keeps its value through every step of a run. `w
 ```entail
 #[note = "EU product rules ask for a fault record"]
 requirement THERM-013 {
-  where Thermostat is EU
-  when sensorFault
+  where the Thermostat is EU,
+  when sensorFault,
   the Thermostat shall log some Error
 }
 ```

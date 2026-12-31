@@ -3,19 +3,19 @@ import filesystem
 subject Folder
 object File
 
-requirement FS-001 { when lock the Folder shall be ReadOnly }
+requirement FS-001 { when lock, the Folder shall be ReadOnly }
 
 // A folder inside a read-only one stays read-only.
 requirement FS-002 {
-  while each ancestor Folder of the Folder is Writable
-  when unlock
+  while each ancestor Folder of the Folder is Writable,
+  when unlock,
   the Folder shall be Writable
 }
 
 #[note = "unsaved changes"]
-requirement FS-003 { while some descendant File of the Folder is Dirty when lock the Folder shall warn }
+requirement FS-003 { while a descendant File of the Folder is Dirty, when lock, the Folder shall warn }
 
-requirement FS-040 { while Folder is Writable when newFile the Folder shall createFile }
-requirement FS-041 { while Folder is ReadOnly the Folder shall not createFile }
-requirement FS-042 { while Folder is Writable when trash the Folder shall delete }
-requirement FS-043 { while Folder is ReadOnly the Folder shall not delete }
+requirement FS-040 { while the Folder is Writable, when newFile, the Folder shall createFile }
+requirement FS-041 { while the Folder is ReadOnly, the Folder shall not createFile }
+requirement FS-042 { while the Folder is Writable, when trash, the Folder shall delete }
+requirement FS-043 { while the Folder is ReadOnly, the Folder shall not delete }

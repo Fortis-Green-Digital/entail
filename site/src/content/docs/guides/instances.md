@@ -59,16 +59,16 @@ A bare kind in a requirement is the one instance the requirement is about:
 import filesystem
 subject File
 
-requirement FS-020 { while File is Writable when edit the File shall be Dirty }
+requirement FS-020 { while the File is Writable, when edit, the File shall be Dirty }
 ```
 
 The trigger `edit` is a file's event, so the requirement binds the file that receives it, and `File` means that file throughout. Without such a trigger, a requirement binds the first bare kind it names and holds for each instance in turn. It binds only one, so a second bare kind is an error:
 
 ```text
 Error: `File` would bind a second instance
-    ╭─[ specs/folder.spec.entail:18:28 ]
+    ╭─[ specs/folder.spec.entail:22:28 ]
     │
- 18 │ requirement FS-030 { while File is Dirty when lock the Folder shall warn }
+ 22 │ requirement FS-030 { while File is Dirty when lock the Folder shall warn }
     │                            ──┬─               ──┬─
     │                              ╰────────────────────── a requirement binds one instance; write `each File` or `some File`
     │                                                 │
@@ -78,13 +78,13 @@ Error: `File` would bind a second instance
 
 ## Quantifiers and scopes reach the others
 
-`each`, `some`, and `one` reach other instances, and a scope says where they are, from the bound instance or from a single object:
+`each`, `some`, `one`, and `a` reach other instances, and a scope says where they are, from the bound instance or from a single object. [How many a requirement means](/guides/requirements/#how-many-a-requirement-means) says what each word means where it stands:
 
 | Scope | Reaches |
 | --- | --- |
 | `each child Item of the Folder` | The items in the folder's own lists. |
 | `each items Item of the Folder` | The items in its list named `items`. Name the list when the folder has two lists of that kind. |
-| `some descendant File of the Folder` | Files in its lists, their lists, and so on. |
+| `a descendant File of the Folder` | Files in its lists, their lists, and so on. |
 | `the parent Folder of the File` | The folder that holds the file. An instance has one parent, so `parent` takes no quantifier. |
 | `each ancestor Folder of the Folder` | Its parent, that one's parent, and so on. |
 
@@ -93,20 +93,20 @@ import filesystem
 subject Folder
 object File
 
-requirement FS-001 { when lock the Folder shall be ReadOnly }
+requirement FS-001 { when lock, the Folder shall be ReadOnly }
 
 // A folder inside a read-only one stays read-only.
 requirement FS-002 {
-  while each ancestor Folder of the Folder is Writable
-  when unlock
+  while each ancestor Folder of the Folder is Writable,
+  when unlock,
   the Folder shall be Writable
 }
 
 #[note = "unsaved changes"]
-requirement FS-003 { while some descendant File of the Folder is Dirty when lock the Folder shall warn }
+requirement FS-003 { while a descendant File of the Folder is Dirty, when lock, the Folder shall warn }
 ```
 
-A state response over instances takes the bound instance or `each`, as in `when lock each descendant Item of the Folder shall be ReadOnly`. `some` and `one` are errors there, because which instances change would be the system's guess.
+A state response over instances takes the bound instance or `each`, as in `when lock, each descendant Item of the Folder shall be ReadOnly`. `some`, `one`, and `a` are errors there, because which instances change would be the system's guess.
 
 ## Verify checks every tree up to a size
 
@@ -137,16 +137,18 @@ subject Dispatcher
 object Car
 object Floor
 
-requirement LIFT-001 { while some Car is Idle when Floor.call the Dispatcher shall send one Car }
+requirement LIFT-001 { while a Car is Idle, when Floor.call, the Dispatcher shall send a Car }
 
 // Busy and out-of-service cars alike, through the refinement of `Unavailable`.
-requirement LIFT-002 { while Car is Unavailable the Dispatcher shall not send Car }
+requirement LIFT-002 { while the Car is Unavailable, the Dispatcher shall not send the Car }
 ```
+
+`a Car` reads as English does: in the `while` state, at least one car is idle, and in the response, the dispatcher sends exactly one car, whichever it picks. `send some Car` would also let it send two. LIFT-002 binds the car it names, so it holds for each car in turn and forbids sending any unavailable one.
 
 What being sent does to a car is the car's business, so the car's own spec says it. Another object's action can trigger a requirement in the same step, and binds the instance it is done with:
 
 ```entail
-requirement LIFT-012 { when Dispatcher.send Car the Car shall be Busy }
+requirement LIFT-012 { when Dispatcher.send the Car, the Car shall be Busy }
 ```
 
 ## Reference lists pick from instances owned elsewhere
@@ -179,19 +181,19 @@ The same user can be on both lists at once, and that is the state an access poli
 | --- | --- |
 | `while the User is in allowed of the Door` | The user is on the list before the step. |
 | `while the User is not in denied of the Door` | The user is not on it before the step. |
-| `the Door shall add the User to allowed` | The user is on it after the step. |
-| `the Door shall remove the User from allowed` | The user is not on it after the step. |
+| `the Door shall add the User to its allowed` | The user is on it after the step. |
+| `the Door shall remove the User from its allowed` | The user is not on it after the step. |
 | `each allowed User of the Door` | Every user on the list, as a scope. |
 
 The list's owner changes it, so these responses go in the owner's spec. `add` and `remove` say what holds after the step, whether or not it held before, and take the bound user or `each`. `shall not add` is an error whose label offers `shall remove`. In the first version, a reference list belongs to a single object, never to a kind.
 
 ```entail
-requirement ACC-002 { when User.ban the Door shall add the User to denied }
+requirement ACC-002 { when User.ban, the Door shall add the User to its denied }
 
 #[note = "No user is allowed and denied at once"]
 invariant ACC-010 {
-  while the User is in denied of the Door
-  the Door shall remove the User from allowed
+  while the User is in denied of the Door,
+  the Door shall remove the User from its allowed
 }
 ```
 
@@ -201,7 +203,7 @@ A user's membership keeps its value unless a requirement names it. The example's
 Error: `ACC-002` and `ACC-010` conflict on `User.ban`
     ╭─[ specs/door.spec.entail:12:13 ]
     │
- 12 │ requirement ACC-002 { when User.ban the Door shall add the User to denied }
+ 12 │ requirement ACC-002 { when User.ban, the Door shall add the User to its denied }
     │             ───┬───
     │                ╰───── change one of these, or add an invariant that rules out this state, so that the system can answer `User.ban`
     │

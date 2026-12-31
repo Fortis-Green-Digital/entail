@@ -5,9 +5,9 @@ subject Dispatcher
 object Car
 object Floor
 
-requirement LIFT-001 { while some Car is Idle when Floor.call the Dispatcher shall send one Car }
+requirement LIFT-001 { while a Car is Idle, when Floor.call, the Dispatcher shall send a Car }
 
 // Busy and out-of-service cars alike, through the refinement of `Unavailable`.
-requirement LIFT-002 { while Car is Unavailable the Dispatcher shall not send Car }
+requirement LIFT-002 { while the Car is Unavailable, the Dispatcher shall not send the Car }
 
-requirement LIFT-003 { while each Car is Unavailable when Floor.call the Dispatcher shall refuse }
+requirement LIFT-003 { while each Car is Unavailable, when Floor.call, the Dispatcher shall refuse }

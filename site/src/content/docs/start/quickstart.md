@@ -56,15 +56,15 @@ import thermostat
 subject Thermostat
 
 // Ubiquitous. An invariant has no trigger: every state meets it.
-invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while the Thermostat is Off, the Thermostat shall be Idle }
 
 // Event-driven, with an unchecked note in an attribute.
 #[note = "to the audit log, within 1 s"]
-requirement THERM-002 { when reading the Thermostat shall log Reading }
+requirement THERM-002 { when reading, the Thermostat shall log a Reading }
 
 // A fault turns the Thermostat Off, and so Idle too.
-requirement THERM-005 { when sensorFault the Thermostat shall be Off }
-requirement THERM-006 { when sensorFault the Thermostat shall be Idle }
+requirement THERM-005 { when sensorFault, the Thermostat shall be Off }
+requirement THERM-006 { when sensorFault, the Thermostat shall be Idle }
 ```
 
 `subject Thermostat` says which object the file's requirements are about. A short trigger such as `when reading` names one of its events.
@@ -156,11 +156,11 @@ Warning: `THERM-009` was not checked for whether it can apply
 Error: `THERM-001` and `THERM-005` conflict on `Thermostat.sensorFault`
     ╭─[ specs/thermostat.spec.entail:11:11 ]
     │
- 11 │ invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+ 11 │ invariant THERM-001 { while the Thermostat is Off, the Thermostat shall be Idle }
     │           ────┬────
     │               ╰────── change one of these, or add an invariant that rules out this state, so that the system can answer `Thermostat.sensorFault`
     │
- 32 │ requirement THERM-005 { when sensorFault the Thermostat shall be Off }
+ 33 │ requirement THERM-005 { when sensorFault, the Thermostat shall be Off }
     │             ────┬────
     │                 ╰────── conflicts with it
     │

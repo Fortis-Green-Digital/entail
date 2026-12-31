@@ -11,6 +11,12 @@ A file is a flat list of items, each starting with its own keyword: `import`, `r
 
 Recovery skips flat to the next `}`, item keyword, or `#`, never by balancing braces, so a broken block never swallows the ones after it. An object's block is one item, and its properties sit one level down and never open a block of their own: a broken property skips to the next property start (`#`, `on`, `has`, `input`, `const`, or a name followed by `:`, `?`, `(`, or `=`), the block's `}`, or an item keyword. Recovery stays iterative, because recursive recovery made memory grow with each `{`.
 
+## The parser reads the words that only aid reading
+
+`the`, commas, and `its` leave nothing in the syntax tree but the span of `the`, which `Value`, `Reach`, and `EventName` keep as an `Article` so the check can report `the` before a value: whether an action's argument is a value or an instance depends on the ontology, which the parser cannot see. `and Idle` after a state becomes a second `StateCondition` that copies the subject, its span included, and the check resolves a subject once per span, so a problem with it shows once. The parser refuses the shorthand after a quantifier or a scope, where the second state would be about another instance.
+
+`a` and `an` become a quantifier by clause: `some` in a `while` state and a `shall be` value, `one` before an action's argument or an `add` or `remove` member. The quantifier takes the span of `a`, and `Article::A` sits at the same span, so `Value::quantifier_word` and `Reach::quantifier_word` give back the word written, and every message that names a quantifier quotes it. Before a trigger's argument and a response's subject, `a` parses with no quantifier, so the check can refuse it with a label that says what to write, as `Reach::bare_a` finds it. The rest of the verifier sees only `some` and `one`.
+
 ## The checker's walks stay linear
 
 `libs/check` resolves names across every file it is given, then checks the ontology: components form a forest, lists make kinds, a union's objects are all kinds or none, and each scope follows lists that connect its kinds. Every walk is iterative, with memory linear in the input, because deep chains are the fuzzer's easiest way past its bound of 1024 bytes of memory per input byte. A diagnostic that can repeat at every reference names only text written at that reference, so many references cannot make the output grow with the square of the input.

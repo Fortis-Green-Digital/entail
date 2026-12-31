@@ -26,8 +26,8 @@ So a triggered requirement with `while` and `shall be` describes a state change:
 
 ```entail
 requirement THERM-003 {
-  while Thermostat is On and Thermostat is Idle
-  when reading
+  while the Thermostat is On and Idle,
+  when reading,
   the Thermostat shall be Heating
 }
 ```
@@ -39,7 +39,7 @@ A requirement applies in a step when its event is the step's event, its `while` 
 A requirement with no trigger and a state response is an invariant. The state before and the state after every step must meet it:
 
 ```entail
-invariant THERM-001 { while Thermostat is Off the Thermostat shall be Idle }
+invariant THERM-001 { while the Thermostat is Off, the Thermostat shall be Idle }
 ```
 
 Invariants only constrain states. They never set one.
@@ -51,15 +51,15 @@ Nothing changes unless a requirement says so. A state keeps its value through a 
 It also means a requirement must say everything an event changes. In the example, a fault turns the thermostat Off:
 
 ```entail
-requirement THERM-005 { when sensorFault the Thermostat shall be Off }
-requirement THERM-006 { when sensorFault the Thermostat shall be Idle }
+requirement THERM-005 { when sensorFault, the Thermostat shall be Off }
+requirement THERM-006 { when sensorFault, the Thermostat shall be Idle }
 ```
 
 Without `THERM-006`, a fault while Heating would leave the thermostat Off and still Heating, which `THERM-001` forbids. `entail verify` reports that as a conflict and names the state that kept its value. See [Conflicts](/verify/conflicts/#states-that-keep-their-value).
 
 ## Instances keep their state too
 
-When lists hold instances, such as the folders of a drive, each instance has its own states, and the frame rule holds for each one: `when lock the Folder shall be ReadOnly` frees the locked folder's access, and every other folder keeps its own. Which instances exist, and where each sits, stays fixed through a step. So does who is on a reference list, unless a requirement adds or removes someone. [Lists and instances](/guides/instances/) explains them.
+When lists hold instances, such as the folders of a drive, each instance has its own states, and the frame rule holds for each one: `when lock, the Folder shall be ReadOnly` frees the locked folder's access, and every other folder keeps its own. Which instances exist, and where each sits, stays fixed through a step. So does who is on a reference list, unless a requirement adds or removes someone. [Lists and instances](/guides/instances/) explains them.
 
 ## Where this model comes from
 

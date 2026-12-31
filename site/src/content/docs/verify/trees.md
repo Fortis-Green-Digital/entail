@@ -44,7 +44,7 @@ Larger bounds take longer, and nesting makes them grow fastest. On the examples:
 
 Instances have no names in a spec, so verify gives each kind a fixed number of numbered slots, `Folder 1`, `Folder 2`, `Folder 3`, and lets each slot be **present**, sitting in one list of a parent, or **absent**. Every tree up to the bound is one choice of which slots are present and where each sits. Where each instance sits is fixed for the whole run: no instance is created, deleted, or moved.
 
-Absent slots are not part of the tree. A requirement never reaches one: not as the instance it binds, not through `each`, `some`, or `one`, not through a scope, and not as an action's argument, so `send one Car` always sends a car that exists. An event always goes to a present instance, and a present instance always sits in a present parent, so every instance hangs from a single object such as the drive. A finding never mentions an absent slot.
+Absent slots are not part of the tree. A requirement never reaches one: not as the instance it binds, not through `each`, `some`, or `one`, not through a scope, and not as an action's argument, so `send a Car` always sends a car that exists. An event always goes to a present instance, and a present instance always sits in a present parent, so every instance hangs from a single object such as the drive. A finding never mentions an absent slot.
 
 So the numbers in a finding carry little meaning. A finding may mention `File 2` and `File 3` and no `File 1`: that tree has two files, and slot 1 was not used. One rule shows in the numbers: a folder sits in the drive or in a folder with a lower number, so `Folder 3` may sit in `Folder 1`, and `Folder 1` never sits in `Folder 3`. That rules out a folder inside itself without leaving out any tree. Files may sit in any folder, whatever its number.
 
@@ -56,32 +56,35 @@ Take the FS-011 requirement out of `examples/drive`, and locking a folder breaks
 Error: `FS-001` and `FS-010` conflict on `Folder.lock`
    ╭─[ specs/folder.spec.entail:6:13 ]
    │
- 6 │ requirement FS-001 { when lock the Folder shall be ReadOnly }
+ 6 │ requirement FS-001 { when lock, the Folder shall be ReadOnly }
    │             ───┬──
    │                ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.lock`
    │
    ├─[ specs/item.spec.entail:6:11 ]
    │
- 6 │ invariant FS-010 { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }
+ 6 │ invariant FS-010 { while the Folder is ReadOnly, each child Item of the Folder shall be ReadOnly }
    │           ───┬──
    │              ╰──── conflicts with it
    │
-   │ Note 1: from the state where File 2 is Writable, File 3 is ReadOnly, File 2 is Clean, File 3 is Clean, Folder 1 is Writable, Folder 2 is Writable and Folder 3 is Writable
+   │ Note 1: from the state where Folder 1 is Writable, Folder 2 is Writable and Folder 3 is Writable
    │
-   │ Note 2: with `File 2` in `Folder 1`, `File 3` in `Folder 2`, `Folder 1` in `Drive`, `Folder 2` in `Drive` and `Folder 3` in `Folder 1`
+   │ Note 2: with `Folder 1` in `Drive`, `Folder 2` in `Folder 1` and `Folder 3` in `Folder 1`
    │
-   │ Note 3: `Folder 1` receives the event
+   │ Note 3: with no `File`
    │
-   │ Note 4: in every product
+   │ Note 4: `Folder 1` receives the event
+   │
+   │ Note 5: in every product
 ───╯
 ```
 
 Read the notes in order:
 
 1. **The state** lists every present instance's states before the event. Only present instances appear.
-2. **The tree** says where each present instance sits. Here the drive holds `Folder 1` and `Folder 2`, `Folder 1` holds `File 2` and `Folder 3`, and `Folder 2` holds `File 3`.
-3. **The receiver** is the instance the event happens to. `Folder 1` is locked, becomes ReadOnly, and its `File 2` stays Writable, which FS-010 forbids.
-4. **The products** the conflict appears in.
+2. **The tree** says where each present instance sits. Here the drive holds `Folder 1`, and `Folder 1` holds `Folder 2` and `Folder 3`.
+3. **The empty kinds**: "with no `File`" names each kind the tree has no instance of.
+4. **The receiver** is the instance the event happens to. `Folder 1` is locked, becomes ReadOnly, and its `Folder 2` and `Folder 3` stay Writable, which FS-010 forbids.
+5. **The products** the conflict appears in.
 
 Draw the tree from note 2 when a finding is hard to follow; most of a conflict is visible in it.
 
@@ -97,17 +100,17 @@ When the frame rule keeps a state that blocks the step, a note names the instanc
 
 ## Empty lists are checked too
 
-Because "up to three" includes none, verify checks steps where a list is empty. In `examples/lifts`, `LIFT-001` sends an idle car to each call only `while some Car is Idle`. Without that guard, a call to an empty bank has no car to send:
+Because "up to three" includes none, verify checks steps where a list is empty. In `examples/lifts`, `LIFT-001` sends an idle car to each call only `while a Car is Idle`. Without that guard, a call to an empty bank has no car to send:
 
 ```entail
-requirement LIFT-001 { when Floor.call the Dispatcher shall send one Car }
+requirement LIFT-001 { when Floor.call, the Dispatcher shall send a Car }
 ```
 
 ```text
 Error: `LIFT-001` conflicts with itself on `Floor.call`
    ╭─[ specs/dispatch.spec.entail:8:13 ]
    │
- 8 │ requirement LIFT-001 { when Floor.call the Dispatcher shall send one Car }
+ 8 │ requirement LIFT-001 { when Floor.call, the Dispatcher shall send a Car }
    │             ────┬───
    │                 ╰───── change one of these, or add an invariant that rules out this state, so that the system can answer `Floor.call`
    │
@@ -194,8 +197,8 @@ product `with-display`: no conflict, for runs of any length with up to 3 `Button
 This example follows one mistake through verify at `--slots 2`, from the slots it lays out to the finding it reports and the fix. It starts from `examples/drive` with one word changed in FS-011, `child` where the example says `descendant`:
 
 ```entail
-invariant FS-010 { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }
-requirement FS-011 { when lock each child Item of the Folder shall be ReadOnly }
+invariant FS-010 { while the Folder is ReadOnly, each child Item of the Folder shall be ReadOnly }
+requirement FS-011 { when lock, each child Item of the Folder shall be ReadOnly }
 ```
 
 FS-010 says a read-only folder's own items are read-only. FS-011 is meant to keep that true when a folder is locked, but it reaches only one level down.
@@ -227,10 +230,10 @@ For the event `Folder.lock`, verify asks: is there a tree, a state that meets ev
 Error: `FS-010` and `FS-011` conflict on `Folder.lock`
    ╭─[ specs/item.spec.entail:6:11 ]
    │
- 6 │ invariant FS-010 { while Folder is ReadOnly each child Item of the Folder shall be ReadOnly }
+ 6 │ invariant FS-010 { while the Folder is ReadOnly, each child Item of the Folder shall be ReadOnly }
    │           ───┬──
    │              ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.lock`
- 7 │ requirement FS-011 { when lock each child Item of the Folder shall be ReadOnly }
+ 7 │ requirement FS-011 { when lock, each child Item of the Folder shall be ReadOnly }
    │             ───┬──
    │                ╰──── conflicts with it
    │

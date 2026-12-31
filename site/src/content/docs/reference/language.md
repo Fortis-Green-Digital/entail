@@ -40,32 +40,33 @@ Each property may have attributes above it. [Ontology](/guides/ontology/) and [L
 ```text
 Attribute*
 (requirement | invariant) ID {
-  (where Condition (and Condition)*)?
-  (while State (and State)*)?
-  (when Trigger | if Trigger then)?
+  (where Condition (and Condition)* ,?)?
+  (while State (and (State | Value))* ,?)?
+  (when Trigger ,? | if Trigger ,? then ,?)?
   Target shall not? Response
 }
 
-Condition = Component | Object is Value
-State     = Reach is (name | not? in list of the? Object)
-Trigger   = (Owner.)? event | (Owner.)? action Argument?
-Response  = action Value? | be Value
-          | add Member to list | remove Member from list
-Reach     = the? Name
+Condition = the? Component | the? Object is Value
+State     = Reach is (Value | not? in list of the? Object)
+Trigger   = (Owner.)? event | (Owner.)? action (the? Argument)?
+Response  = action Instance? | be (Quantifier | a)? Value
+          | add Instance to its? list | remove Instance from its? list
+Reach     = (the | a)? Name
           | Quantifier Name
-          | Quantifier (child | descendant | ancestor | list) Kind of the? Object
+          | (Quantifier | a) (child | descendant | ancestor | list) Kind of the? Object
           | the parent Kind of the? Object
 Target    = the Name
           | Quantifier Name
           | Quantifier (child | descendant | ancestor | list) Kind of the? Object
           | the parent Kind of the? Object
 Quantifier = each | some | one
-Value     = Quantifier? name
-Member    = (the | each)? Kind
+Instance  = (the | a | Quantifier)? name
 Attribute = #[key = "text" (, key = "text")*]
 ```
 
 An attribute holds text entail does not check. The keys are `note`, for a reader's note such as `#[note = "within 1 s"]`, which only a requirement or invariant takes, and `description`; each key appears once per item. A requirement answers a trigger, or forbids an action with `shall not`; a rule with no trigger and a state response is an `invariant`, which holds in every state.
+
+`the`, commas, and `its` mean nothing, and `and Value` repeats the subject of the state before it. `a` and `an` are the same word: `some` in a `while` state and before a `shall be` value, and `one` before an action's argument or an `add` or `remove` member. A quantifier, `a`, or `the` is refused where it cannot mean anything, such as `the` before a value; [Requirements](/guides/requirements/#how-many-a-requirement-means) has a table of where each word may stand and what it means there.
 
 The parser accepts conditions in any order and number, then reports what is wrong with them, so you get a message about the order instead of a list of tokens. [Requirements](/guides/requirements/) and [Steps and state](/guides/steps/) explain what each part means.
 
@@ -79,7 +80,7 @@ These words are keywords, so none can be a name. Some are reserved for later ver
 
 ```text
 import  requirement  invariant  object  subject  enum  union
-the  shall  be  not  is  of  and  or
+the  a  an  its  shall  be  not  is  of  and  or
 when  while  if  then  where
 has  on  const  each  some  one
 child  descendant  parent  ancestor  in  add  remove  to  from

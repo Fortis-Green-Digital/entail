@@ -57,19 +57,19 @@ Only the most specific values happen: a state holds one of them, and an action i
 
 ```entail
 requirement THERM-009 {
-  while Thermostat is Heating and Thermostat is Healthy
-  when Thermostat.sensorFault
+  while the Thermostat is Heating and Healthy,
+  when Thermostat.sensorFault,
   the Display shall show some Error
 }
 ```
 
-`some Error` lets the system pick at least one, `each Error` asks for every kind, and `one Error` for exactly one. `shall be` takes only `some`, since a state holds one value. A requirement written with `some` stays true when someone adds another kind of error.
+`some Error` lets the system pick at least one, `each Error` asks for every kind, and `one Error` or `an Error` for exactly one. `shall be` takes only `some` or `a`, which mean the same there, since a state holds one value. A requirement written with `some` stays true when someone adds another kind of error. [How many a requirement means](/guides/requirements/#how-many-a-requirement-means) compares the words everywhere they may stand.
 
 ## Events and actions
 
 An event, `on reading()`, belongs to the object that receives it. A requirement in that object's spec names it short, as in `when reading`. One in another object's spec names its owner too, as in `when Thermostat.reading`.
 
-An action belongs to the object that does it. `log(Message)` takes one value of `Message`, so a requirement must name one, as in `shall log Reading`. An action can also take an object, as in `send(Car)`, which [Lists and instances](/guides/instances/#actions-that-take-an-instance) covers. A requirement may only make its file's subject act, so `the Thermostat shall show Reading` is an error:
+An action belongs to the object that does it. `log(Message)` takes one value of `Message`, so a requirement must name one, as in `shall log a Reading`. An action can also take an object, as in `send(Car)`, which [Lists and instances](/guides/instances/#actions-that-take-an-instance) covers. A requirement may only make its file's subject act, so `the Thermostat shall show Reading` is an error:
 
 ```text
 Error: `show` is not an action of `Thermostat`
@@ -92,7 +92,7 @@ Error: `show` is not an action of `Thermostat`
 The system sets every state, except a `const` one. To record a change the system doesn't make, such as a sensor failing, add an event and a requirement that sets the state when it occurs:
 
 ```entail
-requirement THERM-007 { when sensorFault the Thermostat shall be Faulted }
+requirement THERM-007 { when sensorFault, the Thermostat shall be Faulted }
 ```
 
 ## Components
