@@ -792,6 +792,9 @@ where
             },
         );
     let and = just(keyword(Keyword::And));
+    // A comma after a clause, or before `then`, as in EARS's "When E, the S
+    // shall R". It means nothing, and no label suggests it.
+    let comma = just(Token::Comma).labelled(UNLISTED);
     // `event`, or `Owner.event` for another object's, then the argument
     // of an action, as in `Dispatcher.send Car` or `Dispatcher.send the
     // Car`. A response starts with `the` or a quantifier, so a name here
@@ -879,7 +882,12 @@ where
             }),
         at(Keyword::If)
             .then(event_name)
-            .then(just(keyword(Keyword::Then)).or_not())
+            .then(
+                comma
+                    .or_not()
+                    .ignore_then(just(keyword(Keyword::Then)))
+                    .or_not(),
+            )
             .map(|((keyword, event), then)| Condition {
                 keyword,
                 clause: Clause::If(event, then.is_some()),
@@ -966,7 +974,8 @@ where
         });
 
     // A timing may stray before or among the conditions too.
-    let lead = choice((condition.map(Ok), time.labelled(UNLISTED).map(Err)));
+    let lead =
+        choice((condition.map(Ok), time.labelled(UNLISTED).map(Err))).then_ignore(comma.or_not());
     let body = lead
         .repeated()
         .collect::<Vec<Result<Condition, RawTiming>>>()
@@ -2774,6 +2783,56 @@ union Item = Folder | File
             ("requirement A { when e each child Item shall x }", "shall"),
         ] {
             assert_eq!(flagged(src, &broken(src)), [at], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_comma_may_follow_each_clause_and_stand_before_then() {
+        let src = "requirement A { where Display, while the T is On and T is Idle, when e, \
+                   the T shall x }";
+        let req = one(src);
+        let components: Vec<&str> = req.components.iter().map(|f| at(src, f)).collect();
+        let states: Vec<&str> = req.states.iter().map(|s| at(src, &s.value)).collect();
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        assert_eq!(
+            (
+                components,
+                states,
+                at(src, &event.name),
+                at(src, &req.system)
+            ),
+            (Vec::from(["Display"]), Vec::from(["On", "Idle"]), "e", "T")
+        );
+        for src in [
+            "requirement A { if e, then the T shall x }",
+            "requirement A { if e then, the T shall x }",
+            "requirement A { if e, then, the T shall x }",
+        ] {
+            assert!(matches!(one(src).trigger, Some(Trigger::If(_))), "{src}");
+        }
+        // A comma does not stand in for `then`.
+        let src = "requirement A { if e, the T shall x }";
+        let found = broken(src);
+        assert_eq!(flagged(src, &found), ["e"]);
+        assert_eq!(found[0].message, "`if` needs `then` after its event");
+        // A timing before a comma is reported, and keeps the requirement.
+        let src = "requirement A { when e within 1 s, the T shall x }";
+        let (spec, found) = parse(src);
+        assert_eq!(spec.requirements.len(), 1);
+        assert_eq!(flagged(src, &found), ["within 1 s"]);
+        // One comma at a time, and none in place of a clause, and the
+        // labels do not suggest one.
+        for (src, at) in [
+            ("requirement A { when e,, the T shall x }", ","),
+            ("requirement A { , when e the T shall x }", ","),
+            // `the T` before a comma is the trigger's argument.
+            ("requirement A { when e the T, shall x }", "shall"),
+        ] {
+            let found = broken(src);
+            assert_eq!(flagged(src, &found), [at], "{src}");
+            assert!(!found[0].label.contains("`,`"), "{found:?}");
         }
     }
 
