@@ -353,8 +353,9 @@ struct Condition {
 
 #[derive(Clone)]
 enum Clause {
-    /// Each optional component, and each `const` state.
-    Where(Vec<Text>, Vec<StateCondition>),
+    /// Each optional component, each `const` state, and the problems
+    /// with them.
+    Where(Vec<Text>, Vec<StateCondition>, Vec<Diagnostic>),
     /// Each state, with any timing after it, and the problems with each
     /// `and Value` that shares the subject before it.
     While(Vec<(StateCondition, Option<RawTiming>)>, Vec<Diagnostic>),
@@ -448,7 +449,8 @@ fn requirement(
         // not reveal new errors. Any diagnostic but a timing's drops the
         // requirement, so what it stores here does not matter then.
         match clause {
-            Clause::Where(names, pins) => {
+            Clause::Where(names, pins, problems) => {
+                diagnostics.extend(problems);
                 components = names;
                 configured = pins;
             }
@@ -489,6 +491,14 @@ fn requirement(
             span: not.start..verb.end,
             related: Vec::new(),
         });
+    }
+    if let Response::State(Value {
+        article: Some((Article::The, span)),
+        name,
+        ..
+    }) = &draft.response
+    {
+        diagnostics.push(unarticled(span.clone(), &name.text));
     }
     // A timing is reported, but leaves the requirement to the checks after
     // parsing, so that removing it reveals nothing new.
@@ -556,6 +566,17 @@ fn unshared(before: &StateCondition, value: &Text) -> Option<Diagnostic> {
         format!("`and {}` would not mean the same `{subject}`", value.text),
         format!("repeat the subject: `and {lead} is {}`", value.text),
     ))
+}
+
+/// The problem with `the`, at `span`, before `value`: `the` marks a
+/// thing, and a value is a state or a message. The check says the same
+/// of an action's argument, where only the ontology tells which it is.
+fn unarticled(span: Span, value: &str) -> Diagnostic {
+    problem(
+        span,
+        format!("`{value}` is a value, which takes no `the`"),
+        "remove `the`".to_string(),
+    )
 }
 
 /// A diagnostic at `span` with no related labels.
@@ -730,6 +751,16 @@ where
     }
     .map_with(|article, e| (article, SimpleSpan::into_range(e.span())))
     .labelled(UNLISTED);
+    // A value where only a value may stand, as in `is Idle`, with the
+    // problem with `the` before it, if it has one.
+    let valued = |label| {
+        the.or_not()
+            .then(name.labelled(label))
+            .map(|(the, value): (_, Text)| {
+                let problem = the.map(|(_, span)| unarticled(span, &value.text));
+                (value, problem)
+            })
+    };
     // What may stand before a name: `the`, which reaches no further than
     // the name, a quantifier, or `a`, which reads as `read` at its span.
     // Each gives the quantifier and the article.
@@ -813,7 +844,7 @@ where
                 negated: not.is_some(),
                 of,
             };
-            (list, Some(membership))
+            (list, Some(membership), None)
         });
     // `a Car is Idle` says at least one car is.
     let state = lead(Quantifier::Some)
@@ -821,10 +852,10 @@ where
         .map(Option::unwrap_or_default)
         .then(reached(OBJECT_NAME, Keyword::Is))
         .then_ignore(just(keyword(Keyword::Is)))
-        .then(membership.or(name.labelled(VALUE_NAME).map(|value| (value, None))))
+        .then(membership.or(valued(VALUE_NAME).map(|(value, problem)| (value, None, problem))))
         .then(time.labelled(UNLISTED).or_not())
         .map(
-            |((((quantifier, article), (subject, scope)), (value, membership)), time)| {
+            |((((quantifier, article), (subject, scope)), (value, membership, problem)), time)| {
                 let reach = Reach {
                     quantifier,
                     scope,
@@ -838,16 +869,16 @@ where
                         membership,
                     },
                     time,
+                    problem,
                 )
             },
         );
     let and = just(keyword(Keyword::And));
     // `and Value` after a state, for the same subject: `while the T is On
     // and Idle`. A name followed by `is` starts a state of its own.
-    let shared = name
-        .labelled(UNLISTED)
+    let shared = valued(UNLISTED)
         .then(time.labelled(UNLISTED).or_not())
-        .map(|(value, time)| (Stated::Shared(value), time));
+        .map(|((value, problem), time)| (Stated::Shared(value), time, problem));
     // A comma after a clause, or before `then`, as in EARS's "When E, the S
     // shall R". It means nothing, and no label suggests it.
     let comma = just(Token::Comma).labelled(UNLISTED);
@@ -907,7 +938,7 @@ where
                     .ignore_then(name.labelled(OBJECT_NAME))
                     .then(
                         just(keyword(Keyword::Is))
-                            .ignore_then(name.labelled(VALUE_NAME))
+                            .ignore_then(valued(VALUE_NAME))
                             .or_not(),
                     )
                     .separated_by(and)
@@ -917,36 +948,44 @@ where
             .map(|(keyword, items)| {
                 let mut components = Vec::new();
                 let mut configured = Vec::new();
+                let mut problems = Vec::new();
                 for (subject, value) in items {
                     match value {
                         None => components.push(subject),
-                        Some(value) => configured.push(StateCondition {
-                            subject,
-                            reach: Reach::default(),
-                            value,
-                            membership: None,
-                        }),
+                        Some((value, problem)) => {
+                            problems.extend(problem);
+                            configured.push(StateCondition {
+                                subject,
+                                reach: Reach::default(),
+                                value,
+                                membership: None,
+                            });
+                        }
                     }
                 }
                 Condition {
                     keyword,
-                    clause: Clause::Where(components, configured),
+                    clause: Clause::Where(components, configured, problems),
                 }
             }),
         at(Keyword::While)
             .then(state)
             .then(
                 and.ignore_then(choice((
-                    state.map(|(state, time)| (Stated::Full(Box::new(state)), time)),
+                    state.map(|(state, time, problem)| {
+                        (Stated::Full(Box::new(state)), time, problem)
+                    }),
                     shared,
                 )))
                 .repeated()
                 .collect::<Vec<_>>(),
             )
-            .map(|((keyword, first), rest)| {
-                let mut states: Vec<(StateCondition, Option<RawTiming>)> = Vec::from([first]);
-                let mut problems = Vec::new();
-                for (stated, time) in rest {
+            .map(|((keyword, (first, time, problem)), rest)| {
+                let mut states: Vec<(StateCondition, Option<RawTiming>)> =
+                    Vec::from([(first, time)]);
+                let mut problems = Vec::from_iter(problem);
+                for (stated, time, problem) in rest {
+                    problems.extend(problem);
                     let state = match stated {
                         Stated::Full(state) => *state,
                         Stated::Shared(value) => {
@@ -989,9 +1028,10 @@ where
     ))
     .labelled(CONDITION);
     // The value of `shall be`, where `a` reads as `some`: a state holds
-    // one value at a time, so the two agree.
+    // one value at a time, so the two agree. `requirement` reports `the`.
     let value = |label| {
         choice((
+            the.map(|the| (None, Some(the))),
             quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
             a.map(|(article, span)| {
                 (
@@ -2970,6 +3010,39 @@ union Item = Folder | File
                 (found[0].message.as_str(), found[0].label.as_str()),
                 (message, label)
             );
+        }
+    }
+
+    #[test]
+    fn the_before_a_value_says_to_remove_it() {
+        // Each place only a value may stand, with the value `the` stands
+        // before; the subject's own `the` is fine.
+        for (src, value) in [
+            (
+                "requirement A { while the T is the On when e the T shall x }",
+                "On",
+            ),
+            (
+                "requirement A { while the T is On and the Idle when e the T shall x }",
+                "Idle",
+            ),
+            (
+                "requirement A { where the T is the EU when e the T shall x }",
+                "EU",
+            ),
+            (
+                "invariant A { while the T is On the T shall be the Idle }",
+                "Idle",
+            ),
+        ] {
+            let found = broken(src);
+            let at = src.find(&format!("the {value}")).unwrap();
+            let got: Vec<(&str, &str, usize)> = found
+                .iter()
+                .map(|d| (d.message.as_str(), d.label.as_str(), d.span.start))
+                .collect();
+            let message = format!("`{value}` is a value, which takes no `the`");
+            assert_eq!(got, [(message.as_str(), "remove `the`", at)], "{src}");
         }
     }
 

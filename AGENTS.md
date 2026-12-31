@@ -186,10 +186,12 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   repeats its subject, copied with its span so the check resolves it
   once, and is refused after a quantifier or scope, where English reads
   one instance and entail would check another. `the` before a value is
-  flagged, because it marks a thing; the parser keeps its span as an
-  `Article` for that, since only the ontology tells a value from an
-  instance. `a` and `an` read as English does: `some` in a `while` state
-  and a `shall be` value, `one` before an action's argument or an `add`
+  flagged, because it marks a thing: the parser flags it where only a
+  value stands (`is`, `and Value`, `shall be`), and keeps its span as an
+  `Article` before an action's argument, where only the ontology tells a
+  value from an instance, for the check to flag. `a` and `an` read as
+  English does: `some` in a `while` state and a `shall be` value, `one`
+  before an action's argument or an `add`
   or `remove` member, and `one` before a response's subject, which a
   state or membership response refuses as it refuses `one`, with the
   quantifier at the span of `a`, and every message quotes the word
