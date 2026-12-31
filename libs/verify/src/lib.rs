@@ -30,6 +30,10 @@
 //! tests a requirement rather than meeting it vacuously, and [`vacuity`]
 //! asks the solver whether one can apply and hold beside the others.
 //!
+//! [`project::verify`] asks all of these for every product of a whole
+//! project, as `entail verify` does, and says what it found at requirement
+//! IDs.
+//!
 //! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 
 #![no_std]
@@ -45,6 +49,7 @@ mod formal;
 mod groups;
 mod kinds;
 mod moves;
+pub mod project;
 mod slots;
 mod smt;
 mod solve;

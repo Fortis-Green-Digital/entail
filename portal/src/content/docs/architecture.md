@@ -9,7 +9,7 @@ entail is a Rust workspace organised by product area. It follows hexagonal layer
 | --- | --- |
 | `libs/dsl` | The lexer (logos), parser (chumsky), spanned syntax tree, and diagnostics. |
 | `libs/check` | `check_project()`: parsing and every check across files, with a link from each name to its definition. |
-| `libs/verify` | Formalising a requirement over one step, with each value as its leaves; the slots that hold each kind's instances; the evaluator; the SMT encoding; and the contradiction, conflict, vacuity, and move searches. |
+| `libs/verify` | Formalising a requirement over one step, with each value as its leaves; the slots that hold each kind's instances; the evaluator; the SMT encoding; the contradiction, conflict, vacuity, and move searches; and `project::verify`, which asks them for every product of a whole project and words what they find, for the CLI. |
 | `libs/diagram` | D2 text of the ontology, and of how each subject's state groups change: from the requirements as `formalize` reads them, or from what `can_move` in `libs/verify` asks the solver. |
 | `adapters/z3` | The Solver port, implemented by running `z3 -in`. |
 | `apps/cli` | The `entail` binary: reads files, wires the adapters to the core, and prints with ariadne. Also `entail lsp`, and `entail diagram`, which writes `libs/diagram`'s text to files. |

@@ -44,7 +44,9 @@ libs/verify/    formalize() a checked requirement into what it reads in
                 can apply beside the others in a product; can_move()
                 whether some step that meets every requirement takes a
                 group from one value to another; slots() lays
-                out each kind's instance slots and where each may sit
+                out each kind's instance slots and where each may sit;
+                project::verify() asks all of these for every product
+                of a project and words the findings, for the CLI
 libs/diagram/   ontology() and states(): D2 text of the ontology and of
                 each subject's state groups, with a transition for each
                 value a formalized requirement moves a group from and to;

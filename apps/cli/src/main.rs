@@ -595,33 +595,7 @@ fn print_verified(files: &[File], verified: &Verified, err: &mut impl Write, col
             .ok();
     }
     for product in &verified.products {
-        let name = match &product.name {
-            Some(name) => format!("product `{name}`"),
-            None => "the product with every component".to_string(),
-        };
-        // What its proof covers: every tree up to the bound, of the kinds
-        // it can hold.
-        let kinds: Vec<String> = product
-            .slots
-            .iter()
-            .map(|(kind, n)| format!("{n} `{kind}`"))
-            .collect();
-        let bound = if kinds.is_empty() {
-            String::new()
-        } else {
-            let kinds = kinds.join(" and ");
-            format!(" with up to {kinds} instances")
-        };
-        let found = match product.outcome {
-            verify::Outcome::Clear => &format!("no conflict, for runs of any length{bound}"),
-            verify::Outcome::Conflict => "a conflict",
-            verify::Outcome::Unknown => "no conflict found, but none proven",
-            verify::Outcome::Empty => {
-                let _ = writeln!(err, "{name}: no requirement to check");
-                continue;
-            }
-        };
-        let _ = writeln!(err, "{name}: {found}");
+        let _ = writeln!(err, "{}", product.summary());
     }
 }
 

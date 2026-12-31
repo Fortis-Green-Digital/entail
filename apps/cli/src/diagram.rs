@@ -6,7 +6,7 @@ use entail_verify::{Formal, Move, Solver};
 
 use crate::config::Project;
 use crate::load::File;
-use crate::verify::{Scope, products, read, scope};
+use crate::verify::{Scope, listed, products, read, scope};
 
 /// The diagrams of `files`, a project that `entail check` passes with
 /// settings `project`, as `(file name, D2 text)`: `ontology.d2`, then
@@ -67,7 +67,7 @@ where
     let Some((solver, bound)) = solve else {
         return Ok(written);
     };
-    for (name, components, pins) in products(project, &optional) {
+    for (name, components, pins) in products(&listed(project), &optional) {
         // As `entail verify` checks the product.
         let Scope {
             groups,
