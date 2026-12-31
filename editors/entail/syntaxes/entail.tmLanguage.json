@@ -148,7 +148,7 @@
     },
     "trigger": {
       "comment": "`when reading`, `if Thermostat.sensorFault then`, or `when Dispatcher.send Car`: the event or action, and the object that receives or does it.",
-      "match": "(?<![A-Za-z0-9_-])(when|if)(?![A-Za-z0-9_-])\\s+(?:([A-Za-z][A-Za-z0-9_-]*)\\s*(\\.)\\s*)?(?!(?:the|is)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*)",
+      "match": "(?<![A-Za-z0-9_-])(when|if)(?![A-Za-z0-9_-])\\s+(?:([A-Za-z][A-Za-z0-9_-]*)\\s*(\\.)\\s*)?(?!(?:the|a|an|is)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*)",
       "captures": {
         "1": { "name": "keyword.control.conditional.entail" },
         "2": { "name": "entity.name.type.object.entail" },
@@ -158,7 +158,7 @@
     },
     "response": {
       "comment": "`shall log Reading` and `shall not heat` name an action; `shall be Off` names a state, which the keyword rule colours.",
-      "match": "(?<![A-Za-z0-9_-])(shall)(?![A-Za-z0-9_-])(?:\\s+(not)(?![A-Za-z0-9_-]))?(?:\\s+(?!(?:the|be|not|is|of|and|or|in|to|from|on|has|const|add|remove|each|some|one|child|descendant|parent|ancestor|within|every|after|between|before|for|until|immediately|eventually|always)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*))?",
+      "match": "(?<![A-Za-z0-9_-])(shall)(?![A-Za-z0-9_-])(?:\\s+(not)(?![A-Za-z0-9_-]))?(?:\\s+(?!(?:the|a|an|its|be|not|is|of|and|or|in|to|from|on|has|const|add|remove|each|some|one|child|descendant|parent|ancestor|within|every|after|between|before|for|until|immediately|eventually|always)(?![A-Za-z0-9_-]))([A-Za-z][A-Za-z0-9_-]*))?",
       "captures": {
         "1": { "name": "keyword.other.shall.entail" },
         "2": { "name": "keyword.other.word.entail" },
@@ -196,11 +196,11 @@
         },
         {
           "name": "keyword.other.word.entail",
-          "match": "(?<![A-Za-z0-9_-])(?:and|or|not|is|of|in|to|from|add|remove|each|some|one|child|descendant|parent|ancestor)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:and|or|not|is|of|in|to|from|its|add|remove|each|some|one|child|descendant|parent|ancestor)(?![A-Za-z0-9_-])"
         },
         {
           "name": "keyword.other.entail",
-          "match": "(?<![A-Za-z0-9_-])(?:the|shall|be)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:the|a|an|shall|be)(?![A-Za-z0-9_-])"
         },
         {
           "name": "storage.type.entail",
