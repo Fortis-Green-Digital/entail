@@ -12,9 +12,9 @@ use chumsky::prelude::*;
 use logos::Logos;
 
 use crate::ast::{
-    Definition, Diagnostic, Enum, EventName, Import, Membership, Object, Property, PropertyKind,
-    Quantifier, Reach, Refinement, Related, Relation, Requirement, Response, Scope, Span, Spec,
-    StateCondition, Text, Trigger, Union, Value,
+    Article, Definition, Diagnostic, Enum, EventName, Import, Membership, Object, Property,
+    PropertyKind, Quantifier, Reach, Refinement, Related, Relation, Requirement, Response, Scope,
+    Span, Spec, StateCondition, Text, Trigger, Union, Value,
 };
 use crate::lexer::{Keyword, Token};
 
@@ -685,6 +685,10 @@ where
         Token::Keyword(Keyword::One) => Quantifier::One,
     }
     .map_with(|quantifier, e| (quantifier, SimpleSpan::into_range(e.span())));
+    // `the` before a name, with its span. It adds nothing to the name.
+    let the = just(keyword(Keyword::The))
+        .map_with(|_, e| (Article::The, SimpleSpan::into_range(e.span())))
+        .labelled(UNLISTED);
     // `the`, which reaches no further than the name after it, or a
     // quantifier.
     let article =
@@ -788,14 +792,17 @@ where
             },
         );
     let and = just(keyword(Keyword::And));
-    // `event`, or `Owner.event` for another object's, then the bare
-    // argument of an action, as in `Dispatcher.send Car`. A response
-    // starts with `the` or a quantifier, so a name here is the argument,
-    // unless `shall` follows it: then it is a response that lacks `the`,
-    // reported at the name.
-    let argument = name
-        .labelled(ARGUMENT_NAME)
-        .and_is(name.then(just(keyword(Keyword::Shall))).not());
+    // `event`, or `Owner.event` for another object's, then the argument
+    // of an action, as in `Dispatcher.send Car` or `Dispatcher.send the
+    // Car`. A response starts with `the` or a quantifier, so a name here
+    // is the argument, unless `shall` follows it: then it is a response,
+    // which lacks `the` when the name is bare, reported at the name.
+    let argument = the.or_not().then(name.labelled(ARGUMENT_NAME)).and_is(
+        the.or_not()
+            .then(name)
+            .then(just(keyword(Keyword::Shall)))
+            .not(),
+    );
     let event_name = name
         .labelled(EVENT_NAME)
         .then(
@@ -804,17 +811,23 @@ where
                 .or_not(),
         )
         .then(argument.or_not())
-        .map(|((first, second), argument)| match second {
-            Some(name) => EventName {
-                owner: Some(first),
-                name,
-                argument,
-            },
-            None => EventName {
-                owner: None,
-                name: first,
-                argument,
-            },
+        .map(|((first, second), argument)| {
+            let (article, argument) = argument.unzip();
+            let article = article.flatten();
+            match second {
+                Some(name) => EventName {
+                    owner: Some(first),
+                    name,
+                    argument,
+                    article,
+                },
+                None => EventName {
+                    owner: None,
+                    name: first,
+                    argument,
+                    article,
+                },
+            }
         });
     // Clauses parse in any order and number, so `requirement` can say what
     // is wrong with them rather than what token was expected.
@@ -822,7 +835,8 @@ where
         // An optional component, or `Object is Value` for a `const` state.
         at(Keyword::Where)
             .then(
-                name.labelled(OBJECT_NAME)
+                the.or_not()
+                    .ignore_then(name.labelled(OBJECT_NAME))
                     .then(
                         just(keyword(Keyword::Is))
                             .ignore_then(name.labelled(VALUE_NAME))
@@ -877,19 +891,28 @@ where
             .labelled(UNLISTED)
             .or_not()
             .then(name.labelled(label))
-            .map(|(quantifier, name)| Value { quantifier, name })
+            .map(|(quantifier, name)| Value {
+                quantifier,
+                article: None,
+                name,
+            })
     };
-    // The member an `add` or `remove` names: `the User`, or with a
-    // quantifier; `the` may be left out, as before a state's subject.
-    let member = |label| {
+    // What an action takes or an `add` or `remove` names: `the User`, or
+    // with a quantifier; `the` may be left out, as before a state's
+    // subject. The check flags `the` before a value.
+    let instance = |label| {
         choice((
-            just(keyword(Keyword::The)).to(None),
-            quantifier.labelled(UNLISTED).map(Some),
+            the.map(|the| (None, Some(the))),
+            quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
         ))
         .or_not()
-        .map(Option::flatten)
+        .map(Option::unwrap_or_default)
         .then(name.labelled(label))
-        .map(|(quantifier, name)| Value { quantifier, name })
+        .map(|((quantifier, article), name)| Value {
+            quantifier,
+            article,
+            name,
+        })
     };
     // `the System shall not? action Value?`, or `be Value` for the
     // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
@@ -909,11 +932,11 @@ where
             // `add the User to allowed`, or `remove … from`.
             choice((
                 at(Keyword::Add)
-                    .then(member(OBJECT_NAME))
+                    .then(instance(OBJECT_NAME))
                     .then_ignore(just(keyword(Keyword::To)))
                     .map(|(verb, member)| (true, verb, member)),
                 at(Keyword::Remove)
-                    .then(member(OBJECT_NAME))
+                    .then(instance(OBJECT_NAME))
                     .then_ignore(just(keyword(Keyword::From)))
                     .map(|(verb, member)| (false, verb, member)),
             ))
@@ -926,7 +949,7 @@ where
                 list,
             }),
             name.labelled(ACTION_NAME)
-                .then(value(ARGUMENT_NAME).or_not())
+                .then(instance(ARGUMENT_NAME).or_not())
                 .map(|(action, object)| Response::Action { action, object }),
         )))
         .then(time.labelled(UNLISTED).or_not())
@@ -2348,8 +2371,8 @@ mod tests {
                 "expected value name",
             ),
             (
-                "requirement A { the T shall log the }",
-                "the",
+                "requirement A { the T shall log is }",
+                "is",
                 "expected argument or `}`",
             ),
             ("import of", "of", "expected module name"),
@@ -2752,6 +2775,62 @@ union Item = Folder | File
         ] {
             assert_eq!(flagged(src, &broken(src)), [at], "{src}");
         }
+    }
+
+    #[test]
+    fn the_may_stand_before_any_object() {
+        let src = "requirement A { where the Display and the T is EU \
+                   when Dispatcher.send the Car the T shall send the Car }";
+        let req = one(src);
+        let components: Vec<&str> = req.components.iter().map(|f| at(src, f)).collect();
+        assert_eq!(components, ["Display"]);
+        let configured: Vec<(&str, &str)> = req
+            .configured
+            .iter()
+            .map(|s| (at(src, &s.subject), at(src, &s.value)))
+            .collect();
+        assert_eq!(configured, [("T", "EU")]);
+        // Each `the` is kept with its span, the trigger's and the response's.
+        let the = |n: usize| {
+            let start = src.match_indices("the Car").nth(n).unwrap().0;
+            Some((Article::The, start..start + 3))
+        };
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        let argument = event.argument.as_ref().map(|a| at(src, a));
+        assert_eq!((argument, event.article.clone()), (Some("Car"), the(0)));
+        let Response::Action { object, .. } = &req.response else {
+            panic!("{:?}", req.response);
+        };
+        let object = object.as_ref().unwrap();
+        assert_eq!(
+            (
+                at(src, &object.name),
+                object.article.clone(),
+                &object.quantifier
+            ),
+            ("Car", the(1), &None)
+        );
+        // `the Name shall` after a trigger starts the response, as a bare
+        // name followed by `shall` does.
+        let src = "requirement A { when reading the T shall not send the Car }";
+        let req = one(src);
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        assert_eq!((&event.argument, &event.article), (&None, &None));
+        assert!(req.negated);
+        assert_eq!(at(src, &req.system), "T");
+        let src = "requirement A { when grant the Door shall add the User to allowed }";
+        let Response::Member { member, .. } = &one(src).response else {
+            panic!("{src}");
+        };
+        let start = src.find("the User").unwrap();
+        assert_eq!(member.article, Some((Article::The, start..start + 3)));
+        // A state is a value, never a thing.
+        let src = "requirement A { when e the T shall be the Idle }";
+        assert_eq!(flagged(src, &broken(src)), ["the"]);
     }
 
     #[test]

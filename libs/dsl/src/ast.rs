@@ -194,12 +194,32 @@ pub enum Response {
     },
 }
 
-/// A value a response names, such as `Reading` or `some Error`.
+/// A value a response names, such as `Reading` or `some Error`, or the
+/// instance an action takes, such as `the Car`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Value {
     /// The quantifier before it, if any, with its span.
     pub quantifier: Option<(Quantifier, Span)>,
+    /// The article before it, if any, with its span. `the` adds nothing,
+    /// so only an instance takes it.
+    pub article: Option<(Article, Span)>,
     pub name: Text,
+}
+
+/// A word before a name that reads as English.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Article {
+    /// `the`, which means the same as the bare name.
+    The,
+}
+
+impl Article {
+    /// The word, as written.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::The => "the",
+        }
+    }
 }
 
 /// How many of the kinds below a value a response needs.
@@ -320,9 +340,11 @@ impl Trigger {
 pub struct EventName {
     pub owner: Option<Text>,
     pub name: Text,
-    /// The argument after it, bare: a kind, an object, or a value. Only an
+    /// The argument after it: a kind, an object, or a value. Only an
     /// action that takes one has it.
     pub argument: Option<Text>,
+    /// The article before the argument, if any, with its span.
+    pub article: Option<(Article, Span)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -33,8 +33,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use entail_dsl::{
-    Definition, Diagnostic, Enum, Membership, Object, Property, PropertyKind, Quantifier, Reach,
-    Refinement, Related, Relation, Requirement, Response, StateCondition, Text, Union, Value,
+    Article, Definition, Diagnostic, Enum, Membership, Object, Property, PropertyKind, Quantifier,
+    Reach, Refinement, Related, Relation, Requirement, Response, Span, StateCondition, Text, Union,
+    Value,
 };
 
 use crate::Link;
@@ -1581,6 +1582,7 @@ impl<'a> Names<'a> {
                         self.instances(context, &mut needs, negated, object, target, ontology);
                     }
                     (Some(Argument::Value(kinds)), Some(object)) => {
+                        self.unarticled(file, object.article.as_ref(), &object.name);
                         self.quantified(file, negated, object, kinds, false);
                     }
                     (None, Some(object)) => self.quantified(file, negated, object, None, false),
@@ -2198,12 +2200,17 @@ impl<'a> Names<'a> {
                         let argument = argument.as_ref();
                         let taken = (owner, property, takes);
                         let found = self.argument(file, taken, name, argument, ontology);
-                        let (Some(Argument::Object(target)), Some(text)) = (found, argument) else {
-                            return None;
-                        };
-                        self.named(context, text, target, ontology);
-                        self.needs(file, needs, target, text, ontology);
-                        return Some(target);
+                        match (found, argument) {
+                            (Some(Argument::Object(target)), Some(text)) => {
+                                self.named(context, text, target, ontology);
+                                self.needs(file, needs, target, text, ontology);
+                                return Some(target);
+                            }
+                            (Some(Argument::Value(_)), Some(text)) => {
+                                self.unarticled(file, event.article.as_ref(), text);
+                            }
+                            _ => {}
+                        }
                     }
                     _ => {
                         let message = format!(
@@ -2288,6 +2295,22 @@ impl<'a> Names<'a> {
         let found = Diagnostic {
             message,
             label,
+            span: span.clone(),
+            related: Vec::new(),
+        };
+        self.found.push((file, found));
+    }
+
+    /// Flags `the` before `value`, an action's argument that names a
+    /// value: `the` marks a thing, and a value is a state or a message.
+    fn unarticled(&mut self, file: usize, article: Option<&(Article, Span)>, value: &Text) {
+        let Some((Article::The, span)) = article else {
+            return;
+        };
+        let name = &value.text;
+        let found = Diagnostic {
+            message: format!("`{name}` is a value, which takes no `the`"),
+            label: "remove `the`".to_string(),
             span: span.clone(),
             related: Vec::new(),
         };
@@ -3624,6 +3647,36 @@ mod tests {
                          has lobby?: Lobby\n send(Car)\n park(Lobby)\n refuse()\n log(Status) }\n\
                          object Car { status: Status\n tow(Car)\n on arrive() }\n\
                          object Floor { on call() }\nobject Lobby {}\n";
+
+    #[test]
+    fn the_names_an_instance_or_an_object_never_a_value() {
+        let car = format!(
+            "{LIFTS}subject Car\nobject Dispatcher\n\
+             requirement A {{ when Dispatcher.send the Car the Car shall be Busy }}\n\
+             requirement B {{ when Dispatcher.log the Busy each Car shall be Idle }}"
+        );
+        let dispatch = format!(
+            "{LIFTS}subject Dispatcher\nobject Car\nobject Floor\nobject Lobby\n\
+             requirement A {{ while the Car is Busy the Dispatcher shall not send the Car }}\n\
+             requirement B {{ where the Lobby when Floor.call the Dispatcher shall park the Lobby }}\n\
+             requirement C {{ when Floor.call the Dispatcher shall log the Idle }}"
+        );
+        let shown = |src: &str| {
+            let found = checked(src);
+            let at = |d: &Diagnostic| (d.message.clone(), d.span.start, d.label.clone());
+            found.iter().map(at).collect::<Vec<_>>()
+        };
+        let the = |src: &str, before: &str| src.find(&format!("the {before}")).unwrap();
+        let value = |name: &str, at| {
+            (
+                format!("`{name}` is a value, which takes no `the`"),
+                at,
+                "remove `the`".to_string(),
+            )
+        };
+        assert_eq!(shown(&car), [value("Busy", the(&car, "Busy"))]);
+        assert_eq!(shown(&dispatch), [value("Idle", the(&dispatch, "Idle"))]);
+    }
 
     #[test]
     fn an_action_takes_an_object_and_may_trigger_a_requirement() {

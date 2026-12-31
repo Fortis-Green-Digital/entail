@@ -199,11 +199,15 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
                 reached.push((span, quantifier.word().to_string(), true));
             }
         }
+        let mut words = Vec::new();
+        // An article is its word, before the name it stands before.
+        let mut articles = Vec::new();
         if let Some(trigger) = &r.trigger {
             let event = trigger.event();
             terms.extend(event.owner.iter().chain([&event.name]));
+            terms.extend(&event.argument);
+            articles.extend(event.article.as_ref().zip(event.argument.as_ref()));
         }
-        let mut words = Vec::new();
         let value = match &r.response {
             Response::Action { action, object } => {
                 terms.push(action);
@@ -231,6 +235,13 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
                 return Err(format!("this quantifier is not before its value: {r:?}"));
             }
             words.push((span, quantifier.word().to_string(), true));
+        }
+        articles.extend(value.and_then(|v| v.article.as_ref().zip(Some(&v.name))));
+        for ((article, span), name) in articles {
+            if span.start >= name.span.start {
+                return Err(format!("this article is not before its name: {r:?}"));
+            }
+            words.push((span, article.word().to_string(), true));
         }
         let texts = terms.iter().map(|t| (&t.span, t.text.clone(), true));
         let texts = texts.chain(words).chain(reached);
@@ -279,7 +290,7 @@ fn recovery_reaches_the_sentinel(
 mod tests {
     use super::*;
     use entail_dsl::{
-        EventName, Import, Quantifier, Reach, Refinement, Related, Requirement, Scope,
+        Article, EventName, Import, Quantifier, Reach, Refinement, Related, Requirement, Scope,
         StateCondition, Trigger, Value,
     };
 
@@ -348,6 +359,7 @@ mod tests {
                 owner: Some(term("O")),
                 name: term("E"),
                 argument: None,
+                article: None,
             })),
             system: term("H"),
             reach: Reach::default(),
@@ -356,6 +368,7 @@ mod tests {
                 action: term("log"),
                 object: Some(Value {
                     quantifier: Some((Quantifier::Some, term("some").span)),
+                    article: None,
                     name: term("R"),
                 }),
             },
@@ -598,6 +611,52 @@ mod tests {
     }
 
     #[test]
+    fn arguments_and_articles_must_match_their_source() {
+        const SRC: &str = "requirement A-1 { when O.go the K the H shall go the K }";
+        let (parsed, diagnostics) = entail_dsl::parse(SRC);
+        assert_eq!(diagnostics, []);
+        let [r] = <[_; 1]>::try_from(parsed.requirements).unwrap();
+        let matches = |r: Requirement| {
+            let mut spec = holding(vec![]);
+            spec.requirements = vec![r];
+            requirements_match_the_source(SRC, &spec).is_ok()
+        };
+        assert!(matches(r.clone()));
+        let event = |r: &mut Requirement| match &mut r.trigger {
+            Some(Trigger::When(event)) => event.clone(),
+            _ => panic!(),
+        };
+        let mut moved = r.clone();
+        let mut e = event(&mut moved);
+        e.argument.as_mut().unwrap().span.start += 1;
+        moved.trigger = Some(Trigger::When(e));
+        assert!(!matches(moved), "argument span");
+        let mut moved = r.clone();
+        let mut e = event(&mut moved);
+        // Both texts match the source, so only their order flags it.
+        let the = e.article.clone().unwrap().1;
+        e.argument = Some(text("the", the));
+        moved.trigger = Some(Trigger::When(e));
+        assert!(!matches(moved), "an article at its argument");
+        let mut moved = r.clone();
+        let Response::Action { object, .. } = &mut moved.response else {
+            panic!()
+        };
+        let value = object.as_mut().unwrap();
+        let start = value.article.as_ref().unwrap().1.start;
+        value.article = Some((Article::The, start + 1..start + 4));
+        assert!(!matches(moved), "article span");
+        let mut moved = r;
+        let Response::Action { object, .. } = &mut moved.response else {
+            panic!()
+        };
+        let value = object.as_mut().unwrap();
+        let after = value.name.span.end + 1;
+        value.article = Some((Article::The, after..after + 3));
+        assert!(!matches(moved), "an article after its name");
+    }
+
+    #[test]
     fn requirements_must_match_their_source() {
         let spec = |r: Requirement| Spec {
             imports: vec![],
@@ -651,6 +710,7 @@ mod tests {
             action: name,
             object: Some(Value {
                 quantifier: None,
+                article: None,
                 name: text("Q", 0..1),
             }),
         };
@@ -665,6 +725,7 @@ mod tests {
                 action,
                 object: Some(Value {
                     quantifier,
+                    article: None,
                     name: text(name, start..start + name.len()),
                 }),
             };
@@ -692,6 +753,7 @@ mod tests {
         let mut r = requirement();
         r.response = Response::State(Value {
             quantifier: None,
+            article: None,
             name: text("log", 0..3),
         });
         assert!(!matches(r), "state response span");
@@ -735,6 +797,7 @@ mod tests {
         let mut r = requirement();
         r.response = Response::State(Value {
             quantifier: None,
+            article: None,
             name: text("X", SRC.find("X").unwrap()..SRC.find("X").unwrap() + 1),
         });
         assert!(matches(r), "a state response at its value");
