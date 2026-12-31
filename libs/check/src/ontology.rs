@@ -1484,13 +1484,19 @@ impl<'a> Names<'a> {
         }
         let configured = requirement.configured.iter().map(|c| (c, true));
         let states = requirement.states.iter().map(|c| (c, false));
+        // `and Idle` shares the subject before it, at the same span, so it
+        // takes what that resolved to, and a problem with it shows once.
+        let mut before: Option<(&Span, Option<Target>)> = None;
         for (condition, configured) in configured.chain(states) {
             let reference = &condition.subject;
             let label = "a state's subject must be an object or a union";
             let reach = &condition.reach;
-            let Some(target) =
-                self.reference(context, &mut needs, reference, reach, label, ontology)
-            else {
+            let target = match before {
+                Some((span, target)) if *span == reference.span => target,
+                _ => self.reference(context, &mut needs, reference, reach, label, ontology),
+            };
+            before = Some((&reference.span, target));
+            let Some(target) = target else {
                 continue;
             };
             let value = &condition.value;
@@ -3647,6 +3653,36 @@ mod tests {
                          has lobby?: Lobby\n send(Car)\n park(Lobby)\n refuse()\n log(Status) }\n\
                          object Car { status: Status\n tow(Car)\n on arrive() }\n\
                          object Floor { on call() }\nobject Lobby {}\n";
+
+    #[test]
+    fn a_shared_subject_is_checked_once() {
+        let src = spec(
+            "Thermostat",
+            "requirement A { while Thermostat is Idle and Healthy when reading \
+             the Thermostat shall heat }\n\
+             requirement B { while Ghost is On and Idle when reading the Thermostat shall heat }\n\
+             requirement C { while Display is Lit and Dark when reading the Thermostat shall heat }",
+        );
+        assert_eq!(
+            brief(&src),
+            [
+                pair("`Ghost` is not defined", "Ghost"),
+                pair("`Display` is not named in this file", "Display"),
+                pair(
+                    "`Display` is optional, so this requirement needs `where Display`",
+                    "Display"
+                ),
+            ]
+        );
+        // A subject written again is checked again.
+        let src = spec(
+            "Thermostat",
+            "requirement A { while Ghost is On and Ghost is Idle when reading \
+             the Thermostat shall heat }",
+        );
+        let ghost = pair("`Ghost` is not defined", "Ghost");
+        assert_eq!(brief(&src), [ghost.clone(), ghost]);
+    }
 
     #[test]
     fn the_names_an_instance_or_an_object_never_a_value() {

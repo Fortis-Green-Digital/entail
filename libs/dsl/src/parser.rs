@@ -355,11 +355,20 @@ struct Condition {
 enum Clause {
     /// Each optional component, and each `const` state.
     Where(Vec<Text>, Vec<StateCondition>),
-    /// Each state, with any timing after it.
-    While(Vec<(StateCondition, Option<RawTiming>)>),
+    /// Each state, with any timing after it, and the problems with each
+    /// `and Value` that shares the subject before it.
+    While(Vec<(StateCondition, Option<RawTiming>)>, Vec<Diagnostic>),
     When(EventName),
     /// The event, and whether `then` follows it.
     If(EventName, bool),
+}
+
+/// A state in a `while` clause, as written.
+#[derive(Clone)]
+enum Stated {
+    Full(Box<StateCondition>),
+    /// `and Value`, a value of the subject of the state before it.
+    Shared(Text),
 }
 
 impl Clause {
@@ -368,7 +377,7 @@ impl Clause {
     fn keyword(&self) -> (&'static str, u8) {
         match self {
             Self::Where(..) => ("where", 0),
-            Self::While(_) => ("while", 1),
+            Self::While(..) => ("while", 1),
             Self::When(_) => ("when", 2),
             Self::If(..) => ("if", 2),
         }
@@ -443,7 +452,8 @@ fn requirement(
                 components = names;
                 configured = pins;
             }
-            Clause::While(timed) => {
+            Clause::While(timed, problems) => {
+                diagnostics.extend(problems);
                 for (state, time) in timed {
                     if let Some(time) = time {
                         let message = "entail does not check how long a state has held";
@@ -522,6 +532,27 @@ fn requirement(
         description,
         span: draft.span,
     })
+}
+
+/// The problem with `and value` after `before`, if any: a quantifier or
+/// scope reaches each instance on its own, so `some Car is Idle and Busy`
+/// would not mean the same car twice, as English reads it.
+fn unshared(before: &StateCondition, value: &Text) -> Option<Diagnostic> {
+    let subject = &before.subject.text;
+    let lead = match (&before.reach.quantifier, &before.reach.scope) {
+        (None, None) => return None,
+        (Some((quantifier, _)), None) => format!("{} {subject}", quantifier.word()),
+        (quantifier, Some(scope)) => {
+            let quantifier = quantifier.as_ref().map_or("the", |(q, _)| q.word());
+            let relation = scope.relation.word();
+            format!("{quantifier} {relation} {subject} of the {}", scope.of.text)
+        }
+    };
+    Some(problem(
+        value.span.clone(),
+        format!("`and {}` would not mean the same `{subject}`", value.text),
+        format!("repeat the subject: `and {lead} is {}`", value.text),
+    ))
 }
 
 /// A diagnostic at `span` with no related labels.
@@ -792,6 +823,12 @@ where
             },
         );
     let and = just(keyword(Keyword::And));
+    // `and Value` after a state, for the same subject: `while the T is On
+    // and Idle`. A name followed by `is` starts a state of its own.
+    let shared = name
+        .labelled(UNLISTED)
+        .then(time.labelled(UNLISTED).or_not())
+        .map(|(value, time)| (Stated::Shared(value), time));
     // A comma after a clause, or before `then`, as in EARS's "When E, the S
     // shall R". It means nothing, and no label suggests it.
     let comma = just(Token::Comma).labelled(UNLISTED);
@@ -869,10 +906,39 @@ where
                 }
             }),
         at(Keyword::While)
-            .then(state.separated_by(and).at_least(1).collect())
-            .map(|(keyword, states)| Condition {
-                keyword,
-                clause: Clause::While(states),
+            .then(state.clone())
+            .then(
+                and.ignore_then(choice((
+                    state.map(|(state, time)| (Stated::Full(Box::new(state)), time)),
+                    shared,
+                )))
+                .repeated()
+                .collect::<Vec<_>>(),
+            )
+            .map(|((keyword, first), rest)| {
+                let mut states: Vec<(StateCondition, Option<RawTiming>)> = Vec::from([first]);
+                let mut problems = Vec::new();
+                for (stated, time) in rest {
+                    let state = match stated {
+                        Stated::Full(state) => *state,
+                        Stated::Shared(value) => {
+                            // The state before it, which the first always is.
+                            let before = &states[states.len() - 1].0;
+                            problems.extend(unshared(before, &value));
+                            StateCondition {
+                                subject: before.subject.clone(),
+                                reach: before.reach.clone(),
+                                value,
+                                membership: None,
+                            }
+                        }
+                    };
+                    states.push((state, time));
+                }
+                Condition {
+                    keyword,
+                    clause: Clause::While(states, problems),
+                }
             }),
         at(Keyword::When)
             .then(event_name)
@@ -2783,6 +2849,75 @@ union Item = Folder | File
             ("requirement A { when e each child Item shall x }", "shall"),
         ] {
             assert_eq!(flagged(src, &broken(src)), [at], "{src}");
+        }
+    }
+
+    #[test]
+    fn and_value_shares_the_subject_before_it() {
+        let src = "requirement A { while the T is On and Idle and Door is Open and Shut \
+                   when e the T shall x }";
+        let req = one(src);
+        let states: Vec<(&str, usize, &str)> = req
+            .states
+            .iter()
+            .map(|s| (at(src, &s.subject), s.subject.span.start, at(src, &s.value)))
+            .collect();
+        let t = src.find("T is").unwrap();
+        let door = src.find("Door").unwrap();
+        assert_eq!(
+            states,
+            [
+                ("T", t, "On"),
+                ("T", t, "Idle"),
+                ("Door", door, "Open"),
+                ("Door", door, "Shut")
+            ]
+        );
+        // After a membership, the value is the member's own state.
+        let src = "requirement A { while the User is in allowed of the Door and Active \
+                   when e the Door shall x }";
+        let req = one(src);
+        let shared = &req.states[1];
+        assert_eq!(
+            (
+                at(src, &shared.subject),
+                at(src, &shared.value),
+                &shared.membership
+            ),
+            ("User", "Active", &None)
+        );
+        // A timing after a shared value is reported as after any state.
+        let src = "requirement A { while T is On and Idle for 5 s when e the T shall x }";
+        let (spec, found) = parse(src);
+        assert_eq!(spec.requirements[0].states.len(), 2);
+        assert_eq!(flagged(src, &found), ["for 5 s"]);
+        // A quantifier or a scope reaches each instance on its own, so the
+        // subject must be repeated.
+        for (src, message, label) in [
+            (
+                "requirement A { while some Car is Idle and Busy when e the T shall x }",
+                "`and Busy` would not mean the same `Car`",
+                "repeat the subject: `and some Car is Busy`",
+            ),
+            (
+                "requirement A { while each child Car of the Bank is Idle and Busy \
+                 when e the T shall x }",
+                "`and Busy` would not mean the same `Car`",
+                "repeat the subject: `and each child Car of the Bank is Busy`",
+            ),
+            (
+                "requirement A { while the parent Car of the Car is Idle and Busy \
+                 when e the T shall x }",
+                "`and Busy` would not mean the same `Car`",
+                "repeat the subject: `and the parent Car of the Car is Busy`",
+            ),
+        ] {
+            let found = broken(src);
+            assert_eq!(flagged(src, &found), ["Busy"], "{src}");
+            assert_eq!(
+                (found[0].message.as_str(), found[0].label.as_str()),
+                (message, label)
+            );
         }
     }
 
