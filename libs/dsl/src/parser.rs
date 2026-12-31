@@ -368,8 +368,9 @@ enum Clause {
 #[derive(Clone)]
 enum Stated {
     Full(Box<StateCondition>),
-    /// `and Value`, a value of the subject of the state before it.
-    Shared(Text),
+    /// `and Value`, or `and not? in list of Owner`, for the subject of the
+    /// state before it: the value or list, and the membership.
+    Shared(Text, Option<Membership>),
 }
 
 impl Clause {
@@ -544,10 +545,15 @@ fn requirement(
     })
 }
 
-/// The problem with `and value` after `before`, if any: a quantifier or
-/// scope reaches each instance on its own, so `some Car is Idle and Busy`
-/// would not mean the same car twice, as English reads it.
-fn unshared(before: &StateCondition, value: &Text) -> Option<Diagnostic> {
+/// The problem with `and value` after `before`, or `and in value of …`
+/// with its `membership`, if any: a quantifier or scope reaches each
+/// instance on its own, so `some Car is Idle and Busy` would not mean the
+/// same car twice, as English reads it.
+fn unshared(
+    before: &StateCondition,
+    value: &Text,
+    membership: Option<&Membership>,
+) -> Option<Diagnostic> {
     let subject = &before.subject.text;
     let lead = match (&before.reach.quantifier, &before.reach.scope) {
         (None, None) => return None,
@@ -561,10 +567,17 @@ fn unshared(before: &StateCondition, value: &Text) -> Option<Diagnostic> {
             format!("{quantifier} {relation} {subject} of the {}", scope.of.text)
         }
     };
+    let stated = match membership {
+        None => value.text.clone(),
+        Some(Membership { negated, of }) => {
+            let not = if *negated { "not " } else { "" };
+            format!("{not}in {} of the {}", value.text, of.text)
+        }
+    };
     Some(problem(
         value.span.clone(),
-        format!("`and {}` would not mean the same `{subject}`", value.text),
-        format!("repeat the subject: `and {lead} is {}`", value.text),
+        format!("`and {stated}` would not mean the same `{subject}`"),
+        format!("repeat the subject: `and {lead} is {stated}`"),
     ))
 }
 
@@ -875,10 +888,14 @@ where
         );
     let and = just(keyword(Keyword::And));
     // `and Value` after a state, for the same subject: `while the T is On
-    // and Idle`. A name followed by `is` starts a state of its own.
-    let shared = valued(UNLISTED)
+    // and Idle`, or `and not in denied of the Door`. A name followed by
+    // `is` starts a state of its own.
+    let shared = membership
+        .or(valued(UNLISTED).map(|(value, problem)| (value, None, problem)))
         .then(time.labelled(UNLISTED).or_not())
-        .map(|((value, problem), time)| (Stated::Shared(value), time, problem));
+        .map(|((value, membership, problem), time)| {
+            (Stated::Shared(value, membership), time, problem)
+        });
     // A comma after a clause, or before `then`, as in EARS's "When E, the S
     // shall R". It means nothing, and no label suggests it.
     let comma = just(Token::Comma).labelled(UNLISTED);
@@ -887,21 +904,26 @@ where
     // Car`. A response starts with `the` or a quantifier, so a name here
     // is the argument, unless `shall` follows it: then it is a response,
     // which lacks `the` when the name is bare, reported at the name.
-    // `a` is reported after parsing, since a trigger's argument is the
-    // one the action is done with. `the` and two names, as in `the cars
-    // Car of …`, start a response, so its own checks report what is wrong.
-    let argument = the
-        .or(a)
+    // `a` and a quantifier are reported after parsing, since a trigger's
+    // argument is the one the action is done with. A lead and two names,
+    // as in `the cars Car of …`, start a response, so its own checks
+    // report what is wrong.
+    let before = choice((
+        the.or(a).map(|article| (None, Some(article))),
+        quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
+    ));
+    let argument = before
         .or_not()
+        .map(Option::unwrap_or_default)
         .then(name.labelled(ARGUMENT_NAME))
         .and_is(
-            the.or(a)
+            before
                 .or_not()
                 .then(name)
                 .then(just(keyword(Keyword::Shall)))
                 .not(),
         )
-        .and_is(the.or(a).then(name).then(name).not());
+        .and_is(before.then(name).then(name).not());
     let event_name = name
         .labelled(EVENT_NAME)
         .then(
@@ -911,20 +933,22 @@ where
         )
         .then(argument.or_not())
         .map(|((first, second), argument)| {
-            let (article, argument) = argument.unzip();
-            let article = article.flatten();
+            let (lead, argument) = argument.unzip();
+            let (quantifier, article) = lead.unwrap_or_default();
             match second {
                 Some(name) => EventName {
                     owner: Some(first),
                     name,
                     argument,
                     article,
+                    quantifier,
                 },
                 None => EventName {
                     owner: None,
                     name: first,
                     argument,
                     article,
+                    quantifier,
                 },
             }
         });
@@ -988,15 +1012,15 @@ where
                     problems.extend(problem);
                     let state = match stated {
                         Stated::Full(state) => *state,
-                        Stated::Shared(value) => {
+                        Stated::Shared(value, membership) => {
                             // The state before it, which the first always is.
                             let before = &states[states.len() - 1].0;
-                            problems.extend(unshared(before, &value));
+                            problems.extend(unshared(before, &value, membership.as_ref()));
                             StateCondition {
                                 subject: before.subject.clone(),
                                 reach: before.reach.clone(),
                                 value,
-                                membership: None,
+                                membership,
                             }
                         }
                     };
@@ -2978,6 +3002,21 @@ union Item = Folder | File
             ),
             ("User", "Active", &None)
         );
+        // `and not in` shares the subject of a membership too.
+        let src = "requirement A { while the User is in allowed of the Door \
+                   and not in denied of Site when e the Door shall x }";
+        let shared = &one(src).states[1];
+        assert_eq!(
+            (
+                at(src, &shared.subject),
+                at(src, &shared.value),
+                shared
+                    .membership
+                    .as_ref()
+                    .map(|m| (m.negated, at(src, &m.of)))
+            ),
+            ("User", "denied", Some((true, "Site")))
+        );
         // A timing after a shared value is reported as after any state.
         let src = "requirement A { while T is On and Idle for 5 s when e the T shall x }";
         let (spec, found) = parse(src);
@@ -3002,6 +3041,12 @@ union Item = Folder | File
                  when e the T shall x }",
                 "`and Busy` would not mean the same `Car`",
                 "repeat the subject: `and the parent Car of the Car is Busy`",
+            ),
+            (
+                "requirement A { while some Car is Idle and not in Busy of the Bank \
+                 when e the T shall x }",
+                "`and not in Busy of the Bank` would not mean the same `Car`",
+                "repeat the subject: `and some Car is not in Busy of the Bank`",
             ),
         ] {
             let found = broken(src);
@@ -3043,6 +3088,43 @@ union Item = Folder | File
                 .collect();
             let message = format!("`{value}` is a value, which takes no `the`");
             assert_eq!(got, [(message.as_str(), "remove `the`", at)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_quantifier_before_a_trigger_argument_is_kept_for_the_check() {
+        let src = "requirement A { when D.send some Car, the Car shall x }";
+        let req = one(src);
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        let some = src.find("some").unwrap();
+        assert_eq!(
+            (
+                event.argument.as_ref().map(|a| at(src, a)),
+                event.quantifier.clone()
+            ),
+            (Some("Car"), Some((Quantifier::Some, some..some + 4)))
+        );
+        // A quantifier, then a name and `shall` or a second name, starts
+        // the response instead.
+        for (src, subject) in [
+            ("requirement A { when e some Car shall x }", "Car"),
+            (
+                "requirement A { when e each cars Car of the D shall x }",
+                "Car",
+            ),
+        ] {
+            let req = one(src);
+            let Some(Trigger::When(event)) = &req.trigger else {
+                panic!("{:?}", req.trigger);
+            };
+            assert_eq!(
+                (&event.argument, &event.quantifier, at(src, &req.system)),
+                (&None, &None, subject),
+                "{src}"
+            );
+            assert!(req.reach.quantifier.is_some(), "{src}");
         }
     }
 

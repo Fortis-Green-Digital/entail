@@ -9,7 +9,7 @@ An entail file is a flat list of items. Each starts with its own keyword, and an
 
 | Item | Form | Allowed in |
 | --- | --- | --- |
-| Import | `import a.b.c` | both |
+| Import | `import hvac.sensors` | both |
 | Object | `object Name { property* }` | `.onto.entail` |
 | Enum | `enum Name = A \| B …` | `.onto.entail` |
 | Refinement | `enum Name.Value = A \| B …`, in the enum's own file | `.onto.entail` |
@@ -41,13 +41,14 @@ Each property may have attributes above it. [Ontology](/guides/ontology/) and [L
 Attribute*
 (requirement | invariant) ID {
   (where Condition (and Condition)* ,?)?
-  (while State (and (State | Value))* ,?)?
+  (while State (and (State | Value | Listed))* ,?)?
   (when Trigger ,? | if Trigger ,? then ,?)?
   Target shall not? Response
 }
 
 Condition = the? Component | the? Object is Value
-State     = Reach is (Value | not? in list of the? Object)
+State     = Reach is (Value | Listed)
+Listed    = not? in list of the? Object
 Trigger   = (Owner.)? event | (Owner.)? action (the? Argument)?
 Response  = action Instance? | be (Quantifier | a)? Value
           | add Instance to its? list | remove Instance from its? list
@@ -55,18 +56,19 @@ Reach     = (the | a)? Name
           | Quantifier Name
           | (Quantifier | a) (child | descendant | ancestor | list) Kind of the? Object
           | the parent Kind of the? Object
-Target    = (the | a)? Name
+Target    = (the | a) Name
           | Quantifier Name
           | Quantifier (child | descendant | ancestor | list) Kind of the? Object
           | the parent Kind of the? Object
 Quantifier = each | some | one
 Instance  = (the | a | Quantifier)? name
+Value     = name
 Attribute = #[key = "text" (, key = "text")*]
 ```
 
 An attribute holds text entail does not check. The keys are `note`, for a reader's note such as `#[note = "within 1 s"]`, which only a requirement or invariant takes, and `description`; each key appears once per item. A requirement answers a trigger, or forbids an action with `shall not`; a rule with no trigger and a state response is an `invariant`, which holds in every state.
 
-`the`, commas, and `its` mean nothing, and `and Value` repeats the subject of the state before it. `a` and `an` are the same word: `some` in a `while` state and before a `shall be` value, and `one` before an action's argument, an `add` or `remove` member, or a response's subject. A quantifier, `a`, or `the` is refused where it cannot mean anything, such as `the` before a value; [Requirements](/guides/requirements/#how-many-a-requirement-means) has a table of where each word may stand and what it means there.
+`the`, commas, and `its` mean nothing, and `and Value` or `and not? in list of Object` repeats the subject of the state before it. The response's subject is the one place `the` cannot be left out, since a bare name there would read as the trigger's argument: write `the`, `a`, or a quantifier. `a` and `an` are the same word: `some` in a `while` state and before a `shall be` value, and `one` before an action's argument, an `add` or `remove` member, or a response's subject. A quantifier, `a`, or `the` is refused where it cannot mean anything, such as `the` before a value; [Requirements](/guides/requirements/#how-many-a-requirement-means) has a table of where each word may stand and what it means there.
 
 The parser accepts conditions in any order and number, then reports what is wrong with them, so you get a message about the order instead of a list of tokens. [Requirements](/guides/requirements/) and [Steps and state](/guides/steps/) explain what each part means.
 
@@ -76,7 +78,7 @@ A name starts with a letter and continues with letters, digits, and `_`, so writ
 
 ## Reserved keywords
 
-These words are keywords, so none can be a name. Some are reserved for later versions, so that adding a feature never turns a name a spec already uses into a keyword.
+These words are keywords, so none can be a name. Some are reserved for later versions, so that adding a feature never turns a name a spec already uses into a keyword. Each part of a module path is a name too, so an ontology folder or file named `a`, `an`, or `its` cannot be imported; rename it.
 
 ```text
 import  requirement  invariant  object  subject  enum  union

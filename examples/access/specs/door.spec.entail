@@ -14,7 +14,7 @@ requirement ACC-002 { when User.banned, the Door shall add the User to its denie
 requirement ACC-003 { when User.banned, the Door shall remove the User from its allowed }
 
 requirement ACC-004 {
-  while the User is in allowed of the Door and the User is not in denied of the Door,
+  while the User is in allowed of the Door and not in denied of the Door,
   when User.badged,
   the Door shall open
 }

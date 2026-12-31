@@ -180,24 +180,26 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   (action Object? | be State)`; the parser accepts any
   order and reports what is wrong afterwards, so authors get a targeted
   message instead of a token list.
-- **Some words only aid reading.** `the` before any object or kind, a
-  comma after any condition or before `then`, and `its` before the list
-  `add` and `remove` change mean nothing. `and Value` after a state
-  repeats its subject, copied with its span so the check resolves it
-  once, and is refused after a quantifier or scope, where English reads
-  one instance and entail would check another. `the` before a value is
-  flagged, because it marks a thing: the parser flags it where only a
-  value stands (`is`, `and Value`, `shall be`), and keeps its span as an
-  `Article` before an action's argument, where only the ontology tells a
-  value from an instance, for the check to flag. `a` and `an` read as
-  English does: `some` in a `while` state and a `shall be` value, `one`
-  before an action's argument or an `add`
-  or `remove` member, and `one` before a response's subject, which a
-  state or membership response refuses as it refuses `one`, with the
-  quantifier at the span of `a`, and every message quotes the word
-  written (`quantifier_word`). Before a trigger's argument `a` cannot say
-  which, so the check refuses it with a label offering `the X`, or
-  removing `a` before a value.
+- **Some words only aid reading.** `the` before any object or kind
+  (the response's subject needs `the`, `a`, or a quantifier, so it
+  does not read as the trigger's argument), a comma after any
+  condition or before `then`, and `its` before the list `add` and
+  `remove` change mean nothing. `and Value` after a state, or
+  `and not in list of Owner`, repeats its subject, copied with its span so
+  the check resolves it once, and is refused after a quantifier or scope,
+  where English reads one instance and entail would check another. `the`
+  before a value is flagged, because it marks a thing: the parser flags it
+  where only a value stands (`is`, `and Value`, `shall be`), and keeps its
+  span as an `Article` before an action's argument, where only the
+  ontology tells a value from an instance, for the check to flag. `a` and
+  `an` read as English does: `some` in a `while` state and a `shall be`
+  value, `one` before an action's argument or an `add` or `remove` member,
+  and `one` before a response's subject, which a state or membership
+  response refuses as it refuses `one`, with the quantifier at the span of
+  `a`, and every message quotes the word written (`quantifier_word`).
+  Before a trigger's argument `a` and every quantifier cannot say which,
+  so the check refuses them with a label offering `the X`, or removing `a`
+  before a value.
 - **Requirements read one step, with Event-B's frame rule.** A step is a
   pre-state, exactly one event, the system's actions, and a post-state,
   like one request to a web app; `libs/verify` holds it as a `Trace` of

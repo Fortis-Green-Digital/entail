@@ -56,14 +56,14 @@ The parser accepts conditions in any order and then tells you what is wrong, so 
 
 ## Some words only help a requirement read as English
 
-`the`, commas, `its`, and a subject left out after `and` change nothing a requirement means. Write them where they help a reader, and leave them out anywhere:
+`the`, commas, `its`, and a subject left out after `and` change nothing a requirement means. Write them where they help a reader, and leave them out anywhere but before the response's subject, which takes `the`, `a`, or a quantifier:
 
 | Word | Where it may stand | Example |
 | --- | --- | --- |
-| `the` | Before any object or kind | `when Dispatcher.send the Car, the Car shall be Busy` |
+| `the` | Before any object or kind, and required before the response's subject | `when Dispatcher.send the Car, the Car shall be Busy` |
 | `,` | After any condition, and before `then` | `if sensorFault, then the Thermostat shall shutDown` |
 | `its` | Before the list `add` and `remove` change, which is always the subject's | `the Door shall add the User to its allowed` |
-| `and Value` | After a state, for the same subject | `while the Thermostat is On and Idle` |
+| `and Value` | After a state, for the same subject, and `and not in` after a list | `while the Thermostat is On and Idle`, `while the User is in allowed of the Door and not in denied of the Door` |
 
 `the` marks a thing, so it never stands before a value or an event:
 

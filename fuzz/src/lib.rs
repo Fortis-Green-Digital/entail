@@ -222,6 +222,9 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
             terms.extend(event.owner.iter().chain([&event.name]));
             terms.extend(&event.argument);
             articles.extend(event.article.as_ref().zip(event.argument.as_ref()));
+            if let Some((quantifier, span)) = &event.quantifier {
+                words.push((span, quantifier.word().to_string(), true));
+            }
         }
         let value = match &r.response {
             Response::Action { action, object } => {
@@ -381,6 +384,7 @@ mod tests {
                 name: term("E"),
                 argument: None,
                 article: None,
+                quantifier: None,
             })),
             system: term("H"),
             reach: Reach::default(),

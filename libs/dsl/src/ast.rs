@@ -382,6 +382,9 @@ pub struct EventName {
     pub argument: Option<Text>,
     /// The article before the argument, if any, with its span.
     pub article: Option<(Article, Span)>,
+    /// The quantifier before the argument, if any, with its span, which
+    /// the check refuses: the argument is the one the action is done with.
+    pub quantifier: Option<(Quantifier, Span)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

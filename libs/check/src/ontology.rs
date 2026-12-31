@@ -1519,7 +1519,12 @@ impl<'a> Names<'a> {
         // The response's subject needs no `where`: unless it is flagged,
         // it is the file's subject, which counts as one.
         if let Some(target) = resolved {
-            self.reach(context, &mut needs, target, system, reach, ontology);
+            // A state or membership response takes only `each`.
+            let offers: &[&str] = match requirement.response {
+                Response::Action { .. } => &["a", "each"],
+                _ => &["each"],
+            };
+            self.reach(context, &mut needs, target, system, reach, offers, ontology);
         }
         // The objects the response is checked against: the system's, when
         // the file's subject has them or the file names none.
@@ -1562,7 +1567,7 @@ impl<'a> Names<'a> {
                 self.held_by(file, owner, list, name, target, ontology);
                 match &member.quantifier {
                     None if ontology.is_kind(target) => {
-                        self.bind(file, &mut needs, target, name, ontology);
+                        self.bind(file, &mut needs, target, name, &["each"], ontology);
                     }
                     Some((Quantifier::Some | Quantifier::One, span)) => {
                         let word = member.quantifier_word().unwrap_or_default();
@@ -1802,11 +1807,14 @@ impl<'a> Names<'a> {
         let target = self.target(file, reference, label, ontology)?;
         self.named(context, reference, target, ontology);
         self.needs(file, needs, target, reference, ontology);
-        self.reach(context, needs, target, reference, reach, ontology);
+        let offers = &["each", "some"];
+        self.reach(context, needs, target, reference, reach, offers, ontology);
         Some(target)
     }
 
-    /// Checks how `reach` reaches `target`, named at `reference`.
+    /// Checks how `reach` reaches `target`, named at `reference`, where
+    /// `offers` are the quantifiers that may reach another instance.
+    #[expect(clippy::too_many_arguments, reason = "one reference's whole setting")]
     fn reach(
         &mut self,
         context: &Context,
@@ -1814,6 +1822,7 @@ impl<'a> Names<'a> {
         target: Target,
         reference: &'a Text,
         reach: &'a Reach,
+        offers: &[&str],
         ontology: &Ontology,
     ) {
         let file = context.file;
@@ -1822,7 +1831,7 @@ impl<'a> Names<'a> {
             (_, Some(_)) => self.scope(context, needs, target, reference, reach, ontology),
             (None, None) => {
                 if kind {
-                    self.bind(file, needs, target, reference, ontology);
+                    self.bind(file, needs, target, reference, offers, ontology);
                 }
             }
             (Some((_, span)), None) => {
@@ -1843,13 +1852,15 @@ impl<'a> Names<'a> {
     }
 
     /// Records `reference`, a bare kind naming `target`, as the instance
-    /// the requirement binds, or flags it if it binds another already.
+    /// the requirement binds, or flags it if it binds another already,
+    /// offering the words in `offers` that reach another instance there.
     fn bind(
         &mut self,
         file: usize,
         needs: &mut Needs<'a>,
         target: Target,
         reference: &'a Text,
+        offers: &[&str],
         ontology: &Ontology,
     ) {
         let Some((first, at_first, trigger)) = needs.bound else {
@@ -1867,8 +1878,11 @@ impl<'a> Names<'a> {
         }
         let name = &reference.text;
         let message = format!("`{name}` would bind a second instance");
-        let label =
-            format!("a requirement binds one instance; write `each {name}` or `some {name}`");
+        let written: Vec<String> = offers.iter().map(|w| format!("`{w} {name}`")).collect();
+        let label = format!(
+            "a requirement binds one instance; write {}",
+            written.join(" or ")
+        );
         let what = if trigger {
             "the trigger binds the instance that receives it, or that its action is done with"
         } else {
@@ -1904,7 +1918,7 @@ impl<'a> Names<'a> {
         self.needs(file, needs, from, of, ontology);
         let from_kind = ontology.is_kind(from);
         if from_kind {
-            self.bind(file, needs, from, of, ontology);
+            self.bind(file, needs, from, of, &["each", "some"], ontology);
         }
         let name = &reference.text;
         if !ontology.is_kind(target) {
@@ -2207,15 +2221,21 @@ impl<'a> Names<'a> {
                         let taken = (owner, property, takes);
                         let found = self.argument(file, taken, name, argument, ontology);
                         // The argument is the one the action is done with,
-                        // so `a` says nothing; what to write instead
-                        // depends on whether it names a value or a thing.
-                        if let (Some(found), Some((article @ (Article::A | Article::An), span))) =
-                            (&found, &event.article)
+                        // so `a` or a quantifier says nothing; what to
+                        // write instead depends on whether it names a
+                        // value or a thing.
+                        let counted = match (&event.quantifier, &event.article) {
+                            (Some((quantifier, span)), _) => Some((quantifier.word(), span)),
+                            (None, Some((article @ (Article::A | Article::An), span))) => {
+                                Some((article.word(), span))
+                            }
+                            _ => None,
+                        };
+                        if let (Some(found), Some((word, span))) = (&found, counted)
                             && let Some(text) = argument
                         {
                             let value = matches!(found, Argument::Value(_));
-                            self.found
-                                .push((file, refused_a(*article, span, text, value)));
+                            self.found.push((file, refused_a(word, span, text, value)));
                         }
                         match (found, argument) {
                             (Some(Argument::Object(target)), Some(text)) => {
@@ -2292,7 +2312,13 @@ impl<'a> Names<'a> {
         let kind = ontology.is_kind(target);
         let Some((_, span)) = &value.quantifier else {
             if kind {
-                self.bind(file, needs, target, name, ontology);
+                // `shall not` takes no quantifier, so it keeps the old offer.
+                let offers: &[&str] = if negated {
+                    &["each", "some"]
+                } else {
+                    &["a", "each"]
+                };
+                self.bind(file, needs, target, name, offers, ontology);
             }
             return;
         };
@@ -2535,10 +2561,11 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The diagnostic for `article`, `a` or `an`, at `span` before `name`, a
-/// trigger's argument, which names a `value` or else an instance.
-fn refused_a(article: Article, span: &Span, name: &Text, value: bool) -> Diagnostic {
-    let (word, name) = (article.word(), &name.text);
+/// The diagnostic for `word`, `a`, `an`, or a quantifier, at `span`
+/// before `name`, a trigger's argument, which names a `value` or else an
+/// instance.
+fn refused_a(word: &str, span: &Span, name: &Text, value: bool) -> Diagnostic {
+    let name = &name.text;
     let label = if value {
         format!("remove `{word}`")
     } else {
@@ -3717,20 +3744,25 @@ mod tests {
     #[test]
     fn a_is_refused_where_it_cannot_say_how_many() {
         let car = format!(
-            "{LIFTS}subject Car\nobject Dispatcher\n\
+            "{LIFTS}subject Car\nobject Dispatcher\nobject Floor\n\
              requirement A {{ when Dispatcher.send a Car the Car shall be Busy }}\n\
              requirement B {{ when arrive a Car shall be Idle }}\n\
              requirement C {{ when arrive an Car shall tow the Car }}\n\
              requirement D {{ while a Car is Busy when arrive the Car shall be a Idle }}\n\
              requirement E {{ when Dispatcher.log a Busy each Car shall be Idle }}\n\
-             requirement F {{ when arrive a child Car of the Dispatcher shall be Idle }}"
+             requirement F {{ when arrive a child Car of the Dispatcher shall be Idle }}\n\
+             requirement G {{ when Dispatcher.send some Car, the Car shall be Busy }}\n\
+             requirement H {{ when Dispatcher.log one Busy, each Car shall be Idle }}\n\
+             requirement I {{ when Floor.call the Car shall be Idle }}\n\
+             requirement J {{ when Floor.call the Car shall tow each Car }}"
         );
         let dispatch = format!(
             "{LIFTS}subject Dispatcher\nobject Car\nobject Floor\nobject Lobby\n\
              requirement A {{ while a Car is Idle when Floor.call the Dispatcher shall send a Car }}\n\
              requirement B {{ while the Car is Busy the Dispatcher shall not send a Car }}\n\
              requirement C {{ where Lobby when Floor.call the Dispatcher shall park a Lobby }}\n\
-             requirement D {{ when Floor.call a Dispatcher shall refuse }}"
+             requirement D {{ when Floor.call a Dispatcher shall refuse }}\n\
+             requirement E {{ when Floor.call the Dispatcher shall send the Car }}"
         );
         let shown = |src: &str| {
             let found = checked(src);
@@ -3772,6 +3804,29 @@ mod tests {
                     "a",
                     "write `each`, or name the bound instance"
                 ),
+                // A quantifier is refused there as `a` is.
+                row(
+                    "a trigger's argument is the one its action is done with, so it takes no `some`",
+                    "some",
+                    "write `the Car`"
+                ),
+                row(
+                    "a trigger's argument is the one its action is done with, so it takes no `one`",
+                    "one",
+                    "remove `one`"
+                ),
+                // Another car is reached with what a state response takes.
+                row(
+                    "`Car` would bind a second instance",
+                    "Car",
+                    "a requirement binds one instance; write `each Car`"
+                ),
+                // An action response takes `a` too.
+                row(
+                    "`Car` would bind a second instance",
+                    "Car",
+                    "a requirement binds one instance; write `a Car` or `each Car`"
+                ),
             ]
         );
         // A quantifier's messages quote the `a` written for it.
@@ -3792,6 +3847,12 @@ mod tests {
                     "`Dispatcher` is one object, so it takes no quantifier",
                     "a",
                     "write `the Dispatcher`"
+                ),
+                // Another car is reached with what an action response takes.
+                row(
+                    "`Car` would bind a second instance",
+                    "Car",
+                    "a requirement binds one instance; write `a Car` or `each Car`"
                 ),
             ]
         );
