@@ -1,0 +1,478 @@
+---
+// The playground: the example projects, checked as you type and verified
+// on request, both in the browser, by the same code as `entail check` and
+// `entail verify`, compiled to WebAssembly.
+import grammar from '../../../editors/entail/syntaxes/entail.tmLanguage.json';
+
+// Every example's `.entail` files and `entail.toml`, read when the site is
+// built.
+const raw = import.meta.glob<string>('../../../examples/**/*.{entail,toml}', {
+	query: '?raw',
+	import: 'default',
+	eager: true,
+});
+// Each example's title and what it shows, in the order the picker lists
+// them. An example not here still appears, after these, under its folder's
+// name.
+const about: Record<string, [string, string]> = {
+	thermostat: ['Thermostat', 'Singletons, a const group, and an optional display'],
+	drive: ['Drive', 'Folders and files that nest, through lists'],
+	lifts: ['Lifts', 'A dispatcher that sends a car, and what being sent does to it'],
+	access: ['Access', "A door's reference lists of the users it allows and denies"],
+};
+const files = Object.entries(raw).map(([path, text]) => {
+	const [name, ...rest] = path.split('/examples/')[1].split('/');
+	return { name, path: rest.join('/'), text };
+});
+const known = Object.keys(about);
+const names = [...new Set(files.map((f) => f.name))].sort((a, b) => {
+	const [i, j] = [known.indexOf(a), known.indexOf(b)].map((k) => (k < 0 ? known.length : k));
+	return i - j || (a < b ? -1 : 1);
+});
+const examples = names.map((name) => {
+	const [title, summary] = about[name] ?? [name[0].toUpperCase() + name.slice(1), ''];
+	return {
+		name,
+		title,
+		about: summary,
+		files: files
+			.filter((f) => f.name === name)
+			.map(({ path, text }) => ({ path, text }))
+			.sort((a, b) => (a.path < b.path ? -1 : 1)),
+	};
+});
+// Escaped so no file can end the script element that holds it.
+const data = JSON.stringify({ examples, grammar }).replaceAll('<', '\\u003c');
+const docs = 'https://entail.fgdlabs.com';
+---
+
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>entail playground</title>
+		<meta
+			name="description"
+			content="Edit entail projects, see what entail check reports as you type, and run entail verify with Z3 in your browser."
+		/>
+		<link rel="canonical" href={Astro.site} />
+	</head>
+	<body>
+		<header>
+			<h1><a href="/">entail</a> playground</h1>
+			<nav>
+				<a href={`${docs}/start/introduction/`}>Docs</a>
+				<a href={`${docs}/verify/overview/`}>About verify</a>
+				<a href={`${docs}/start/install/`}>Install</a>
+			</nav>
+		</header>
+		<main>
+			<div class="toolbar">
+				<label>
+					<span>Example</span>
+					<select id="example"></select>
+				</label>
+				<p id="about"></p>
+				<button id="reset" type="button">Reset example</button>
+			</div>
+			<div class="workspace">
+				<nav id="files" aria-label="Files"></nav>
+				<div class="pane">
+					<p id="settings-note" hidden>
+						<code>entail.toml</code> is read-only here. Its products are checked against the ontology, and
+						verify checks each one.
+					</p>
+					<div id="code"></div>
+				</div>
+			</div>
+			<div class="results">
+				<section class="check" aria-live="polite">
+					<h2 id="check-status">Loading the checker…</h2>
+					<ul id="problems" class="list"></ul>
+				</section>
+				<section class="verify" aria-labelledby="verify-status">
+					<div class="verify-bar">
+						<button id="verify" type="button" class="primary" disabled>Verify</button>
+						<button id="cancel" type="button" hidden>Cancel</button>
+						<label>
+							<span>Instances of each kind</span>
+							<select id="slots">
+								<option value="1">1</option>
+								<option value="2">2</option>
+								<option value="3" selected>3</option>
+							</select>
+						</label>
+						<label>
+							<span>Time per query</span>
+							<select id="timeout">
+								<option value="10">10 s</option>
+								<option value="60" selected>60 s</option>
+								<option value="0">No limit</option>
+							</select>
+						</label>
+					</div>
+					<div id="verify-panel" aria-live="polite">
+						<h2 id="verify-status">Press Verify to run <code>entail verify</code> on this project.</h2>
+						<p id="verify-detail" class="hint"></p>
+						<ul id="products" class="products"></ul>
+						<ul id="findings" class="list"></ul>
+					</div>
+				</section>
+			</div>
+			<p id="unsaved" class="hint" hidden>
+				This browser is not keeping your edits, so they last only until you close or reload the page.
+			</p>
+			<p class="hint">
+				Both run in your browser. Checks run as you type, with the same checker as <code>entail check</code>.
+				Verify runs only when you press it, or Ctrl-Enter or ⌘-Enter, with the same code as{' '}
+				<code>entail verify</code> and z3 5.5.0; the first verify downloads z3, about 9 MB. Ctrl-click or ⌘-click a
+				name, or press F12 on it, to go to its definition.
+				<span id="kept">{' '}Your edits stay in this browser until you reset the example.</span>
+			</p>
+		</main>
+		<script type="application/json" id="playground-data" set:html={data} />
+		<script>
+			import '../editor.ts';
+		</script>
+	</body>
+</html>
+
+<style is:global>
+	:root {
+		color-scheme: dark light;
+		--bg: #011627;
+		--panel: #0b2942;
+		--fg: #d6deeb;
+		--muted: #8ea4b8;
+		--border: #1d3b53;
+		--accent: #7fdbca;
+		--accent-strong: #2a9d8f;
+		--error: #ef5350;
+		--warning: #e2b93d;
+		--ok: #7fdbca;
+		--mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+		font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+		background: var(--bg);
+		color: var(--fg);
+	}
+	@media (prefers-color-scheme: light) {
+		:root {
+			--bg: #fbfbfb;
+			--panel: #f0f0f0;
+			--fg: #403f53;
+			--muted: #6b6a80;
+			--border: #d9d9d9;
+			--accent: #0c969b;
+			--accent-strong: #0c969b;
+			--error: #de3d3b;
+			--warning: #a87a00;
+			--ok: #08916a;
+		}
+	}
+	* {
+		box-sizing: border-box;
+	}
+	body {
+		margin: 0;
+	}
+	a {
+		color: var(--accent);
+	}
+	code {
+		font-family: var(--mono);
+		font-size: 0.9em;
+	}
+	header {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 0.5rem 1.5rem;
+		padding: 0.75rem 1.25rem;
+		border-bottom: 1px solid var(--border);
+	}
+	header h1 {
+		margin: 0;
+		font-size: 1.15rem;
+		font-weight: 600;
+	}
+	header h1 a {
+		color: inherit;
+		text-decoration: none;
+		font-weight: 700;
+	}
+	header nav {
+		display: flex;
+		gap: 1rem;
+		font-size: 0.9rem;
+	}
+	main {
+		width: min(88rem, 100%);
+		margin: 0 auto;
+		padding: 1rem 1.25rem 2rem;
+		display: flex;
+		flex-direction: column;
+		gap: 1rem;
+	}
+	.toolbar,
+	.verify-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem 1.25rem;
+	}
+	label {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+	}
+	.toolbar label {
+		font-weight: 600;
+	}
+	.verify-bar label {
+		font-size: 0.9rem;
+		color: var(--muted);
+	}
+	select,
+	button {
+		font: inherit;
+		color: var(--fg);
+		background: var(--panel);
+		border: 1px solid var(--border);
+		border-radius: 0.375rem;
+		padding: 0.3rem 0.6rem;
+	}
+	button {
+		cursor: pointer;
+	}
+	button:hover:not(:disabled) {
+		border-color: var(--accent);
+	}
+	button:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+	button.primary {
+		background: var(--accent-strong);
+		border-color: var(--accent-strong);
+		color: #fff;
+		font-weight: 600;
+		padding-inline: 1rem;
+	}
+	#about {
+		margin: 0;
+		flex: 1;
+		color: var(--muted);
+	}
+	.workspace {
+		display: grid;
+		grid-template-columns: 16rem 1fr;
+		border: 1px solid var(--border);
+		border-radius: 0.5rem;
+		overflow: hidden;
+		height: min(60vh, 40rem);
+	}
+	#files {
+		display: flex;
+		flex-direction: column;
+		padding: 0.5rem 0;
+		background: var(--panel);
+		border-right: 1px solid var(--border);
+		overflow-y: auto;
+	}
+	#files .folder {
+		padding: 0.5rem 0.75rem 0.15rem;
+		font-size: 0.75rem;
+		color: var(--muted);
+	}
+	#files button {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 0.5rem;
+		border: none;
+		border-radius: 0;
+		background: none;
+		text-align: left;
+		padding: 0.25rem 0.75rem 0.25rem 1.25rem;
+		font-family: var(--mono);
+		font-size: 0.8rem;
+	}
+	#files button > span:first-child {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	#files button[aria-current='true'] {
+		background: var(--border);
+	}
+	#files .edited::after {
+		content: ' •';
+		color: var(--accent);
+	}
+	#files .count {
+		flex: none;
+		min-width: 1.4em;
+		border-radius: 1em;
+		text-align: center;
+		font-size: 0.7rem;
+		color: #fff;
+		background: var(--error);
+	}
+	#files .count.warning {
+		background: var(--warning);
+	}
+	.pane {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		/* So the editor scrolls inside itself, not the whole workspace. */
+		min-height: 0;
+	}
+	#settings-note {
+		margin: 0;
+		padding: 0.4rem 0.75rem;
+		font-size: 0.85rem;
+		color: var(--muted);
+		border-bottom: 1px solid var(--border);
+	}
+	#code {
+		flex: 1;
+		min-height: 0;
+		overflow: hidden;
+	}
+	.results {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 1rem;
+		align-items: start;
+	}
+	.results section {
+		display: flex;
+		flex-direction: column;
+		gap: 0.6rem;
+		min-width: 0;
+	}
+	.results h2 {
+		margin: 0;
+		font-size: 1rem;
+	}
+	.list,
+	.products {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 0.4rem;
+	}
+	.list button {
+		width: 100%;
+		display: flex;
+		flex-direction: column;
+		gap: 0.15rem;
+		text-align: left;
+		border-left: 3px solid var(--error);
+	}
+	.list button.warning {
+		border-left-color: var(--warning);
+	}
+	.where {
+		font-family: var(--mono);
+		font-size: 0.8rem;
+		color: var(--muted);
+	}
+	.label,
+	.hint,
+	.notes {
+		color: var(--muted);
+		font-size: 0.85rem;
+	}
+	.notes {
+		margin: 0.15rem 0 0;
+		padding-left: 1.1rem;
+	}
+	.hint {
+		margin: 0;
+	}
+	.products li {
+		font-size: 0.9rem;
+		padding-left: 1.4rem;
+		position: relative;
+	}
+	.products li::before {
+		position: absolute;
+		left: 0;
+		font-weight: 700;
+	}
+	.products .none::before {
+		content: '✓';
+		color: var(--ok);
+	}
+	.products .found::before {
+		content: '✗';
+		color: var(--error);
+	}
+	.products .unknown::before,
+	.products .empty::before {
+		content: '?';
+		color: var(--warning);
+	}
+	.products .empty::before {
+		content: '–';
+		color: var(--muted);
+	}
+	#verify-panel.stale > *:not(#verify-status) {
+		opacity: 0.5;
+	}
+	.entail-problem {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		padding: 0.25rem 0;
+	}
+	.entail-problem .related {
+		text-align: left;
+		font-family: var(--mono);
+		font-size: 0.8rem;
+		background: none;
+		border: none;
+		padding: 0;
+		color: var(--accent);
+	}
+	.entail-problem .stale {
+		font-style: italic;
+	}
+	.cm-stale {
+		opacity: 0.55;
+	}
+	@media (max-width: 50rem) {
+		#about {
+			flex-basis: 100%;
+			order: 3;
+		}
+		.workspace {
+			grid-template-columns: 1fr;
+			grid-template-rows: auto 1fr;
+			height: 70vh;
+		}
+		#files {
+			flex-direction: row;
+			flex-wrap: wrap;
+			border-right: none;
+			border-bottom: 1px solid var(--border);
+			max-height: 7rem;
+		}
+		#files .folder {
+			display: none;
+		}
+		#files button {
+			padding: 0.25rem 0.6rem;
+		}
+		.results {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

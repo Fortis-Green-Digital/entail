@@ -10,3 +10,8 @@
 /portal/node_modules/
 /portal/dist/
 /portal/.astro/
+/playground/node_modules/
+/playground/dist/
+/playground/.astro/
+/playground/src/wasm/
+/playground/public/z3/

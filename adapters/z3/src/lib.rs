@@ -104,14 +104,7 @@ impl Solver for Z3 {
             .stderr(Stdio::null())
             .spawn()
             .map_err(run)?;
-        // The cap is a `u32`, and its largest value lifts it.
-        let mut input = format!("(set-option :smt.mbqi.max_iterations {})\n", u32::MAX);
-        input.push_str(script);
-        // `(get-value ())` is itself an error.
-        if !constants.is_empty() {
-            let names = constants.join(" ");
-            input.push_str(&format!("(get-value ({names}))\n"));
-        }
+        let input = input(script, constants);
         let mut stdin = child.stdin.take().expect("stdin is piped");
         // Written from another thread, so z3 can never block on a full
         // output pipe while this one is still writing. z3 stops reading
@@ -134,9 +127,26 @@ impl Solver for Z3 {
     }
 }
 
-/// The answer z3's output `text` gives, with a value for each of
-/// `constants`, or `None` if it is not one.
-fn answer(text: &str, constants: &[String]) -> Option<Answer> {
+/// What z3 5.5.0 reads to check `script` and give the values of
+/// `constants`: the script after the option that lifts the cap on rounds of
+/// quantifier instantiation, then a `get-value` when there are constants.
+/// Any z3 that runs entail's scripts takes this, such as z3's WebAssembly
+/// build in the playground.
+pub fn input(script: &str, constants: &[String]) -> String {
+    // The cap is a `u32`, and its largest value lifts it.
+    let mut input = format!("(set-option :smt.mbqi.max_iterations {})\n", u32::MAX);
+    input.push_str(script);
+    // `(get-value ())` is itself an error.
+    if !constants.is_empty() {
+        let names = constants.join(" ");
+        input.push_str(&format!("(get-value ({names}))\n"));
+    }
+    input
+}
+
+/// The answer z3's output `text` gives to [`input`], with a value for each
+/// of `constants`, or `None` if it is not one.
+pub fn answer(text: &str, constants: &[String]) -> Option<Answer> {
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     match first.trim() {
         "unsat" => Some(Answer::Unsat),

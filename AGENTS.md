@@ -46,7 +46,8 @@ libs/verify/    formalize() a checked requirement into what it reads in
                 group from one value to another; slots() lays
                 out each kind's instance slots and where each may sit;
                 project::verify() asks all of these for every product
-                of a project and words the findings, for the CLI
+                of a project and words the findings, for the CLI and
+                apps/play
 libs/diagram/   ontology() and states(): D2 text of the ontology and of
                 each subject's state groups, with a transition for each
                 value a formalized requirement moves a group from and to;
@@ -56,6 +57,13 @@ apps/web/       `entail check` as a WebAssembly cdylib for the site's
                 buffers, each file's diagnostics and links out, with
                 UTF-16 offsets; no wasm-bindgen, and no `unsafe` but
                 `#[unsafe(no_mangle)]` on the exports
+apps/play/      `entail verify` as a WebAssembly cdylib for the
+                playground: a project in as JSON, findings and product
+                summaries out; it imports one function, `solve`, that
+                blocks while the page's z3 answers, and its only
+                `unsafe` is the exports' `#[unsafe(no_mangle)]` and that
+                `unsafe extern` block; its tests define `solve` natively
+                and run the real z3
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line,
                 with z3's cap on quantifier rounds lifted;
                 its tests run the real z3 and stand-in scripts in fixtures/
@@ -87,6 +95,12 @@ portal/         the developer portal, built like site/: how entail is
                 built and how to change it (architecture, internals,
                 checks, the sites). A page about crates, tests, or how a
                 check works inside goes here, not in site/
+playground/     the playground at play.entail.fgdlabs.com, plain Astro:
+                checks the examples as you type with apps/web and
+                verifies on request with apps/play and z3-solver's
+                WebAssembly z3, in workers; it must be cross-origin
+                isolated, so it is a site of its own, and its npm
+                scripts build both crates with cargo first
 release/        `release.sh` builds the release archives on Linux with
                 cargo-zigbuild, each with z3 5.5.0, and with `--publish`
                 uploads them to GitHub; `install.sh` installs one on
@@ -99,7 +113,7 @@ that return text; the CLI writes the files). `.agents/setup` installs z3
 5.5.0 into `~/.local/bin`, pinned by sha256, and `adapters/z3`'s tests
 need it on `PATH` to run it and kill their mutants. It takes the binary from the
 release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
-`apps/cli`'s tests need it on `PATH` too.
+`apps/cli`'s and `apps/play`'s tests need it on `PATH` too.
 
 ## Decisions
 
@@ -155,9 +169,10 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
 - **Cargo builds everything.** For a Rust-only workspace it covers building,
   testing, linting, mutation testing, and coverage, so there is no second
   build system. Declare dependency versions once in the root
-  `[workspace.dependencies]`; crates use `.workspace = true`. The three
-  folders that are not Rust, `editors/entail/`, `site/`, and `portal/`,
-  build with npm on their own; nothing in Cargo or the pre-push hook builds them.
+  `[workspace.dependencies]`; crates use `.workspace = true`. The four
+  folders that are not Rust, `editors/entail/`, `site/`, `portal/`, and
+  `playground/`, build with npm on their own; nothing in Cargo or the
+  pre-push hook builds them.
 - **Rust 1.99.1**, pinned in `rust-toolchain.toml` only.
 - **MIT, without outside contributions.** entail is open source under the
   MIT licence in `LICENSE` (copied into `editors/entail/` for the
@@ -167,7 +182,9 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   holds it in `libexec/entail/`, and the CLI runs that before any z3 on
   `PATH`. Releases live on GitHub, built from a tag by
   `release/release.sh`; the z3 downloads it pins match `SETUP.md` and
-  `.agents/setup`, so change the three together. Other projects pin a
+  `.agents/setup`, and the playground's `z3-solver` in
+  `playground/package.json` is the same version, so change the four
+  together. Other projects pin a
   release in their setup script, as `site/`'s Other projects page shows.
 - **The DSL is the only format logic runs on.** Prose EARS comes in through
   an importer and goes out through a printer. **Requirements are strict:**
@@ -619,6 +636,7 @@ cargo xtask coverage                    # per-file table, lcov + HTML in target/
 release/release.sh                      # release archives into target/dist/; --publish uploads them
 (cd site && npm ci && npm run build)    # the user docs and online editor, into site/dist/; needs cargo; npm run dev to preview
 (cd portal && npm ci && npm run build)  # the developer portal, into portal/dist/
+(cd playground && npm ci && npm run build)  # the playground, into playground/dist/; needs cargo
 site/scripts/render-diagrams.sh         # redraw the docs' committed diagram SVGs; needs d2 0.12.1 and z3
 # Fuzz one spec file for 60 s. The corpus goes to a scratch directory and the
 # seeds are read-only, so the tree stays clean. cargo-fuzz's release is built

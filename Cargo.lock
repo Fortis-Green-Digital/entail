@@ -255,6 +255,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "entail-play"
+version = "0.1.0"
+dependencies = [
+ "entail-check",
+ "entail-verify",
+ "entail-z3",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "entail-verify"
 version = "0.1.0"
 dependencies = [

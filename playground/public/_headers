@@ -1,0 +1,9 @@
+# z3's threads need SharedArrayBuffer, which a browser gives only to a
+# cross-origin isolated page, and every script and worker it loads.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+
+# z3's files carry its version in their names, so they never change.
+/z3/z3-built-*
+  Cache-Control: public, max-age=31536000, immutable
