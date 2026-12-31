@@ -55,7 +55,7 @@ Reach     = (the | a)? Name
           | Quantifier Name
           | (Quantifier | a) (child | descendant | ancestor | list) Kind of the? Object
           | the parent Kind of the? Object
-Target    = the Name
+Target    = (the | a)? Name
           | Quantifier Name
           | Quantifier (child | descendant | ancestor | list) Kind of the? Object
           | the parent Kind of the? Object
@@ -66,7 +66,7 @@ Attribute = #[key = "text" (, key = "text")*]
 
 An attribute holds text entail does not check. The keys are `note`, for a reader's note such as `#[note = "within 1 s"]`, which only a requirement or invariant takes, and `description`; each key appears once per item. A requirement answers a trigger, or forbids an action with `shall not`; a rule with no trigger and a state response is an `invariant`, which holds in every state.
 
-`the`, commas, and `its` mean nothing, and `and Value` repeats the subject of the state before it. `a` and `an` are the same word: `some` in a `while` state and before a `shall be` value, and `one` before an action's argument or an `add` or `remove` member. A quantifier, `a`, or `the` is refused where it cannot mean anything, such as `the` before a value; [Requirements](/guides/requirements/#how-many-a-requirement-means) has a table of where each word may stand and what it means there.
+`the`, commas, and `its` mean nothing, and `and Value` repeats the subject of the state before it. `a` and `an` are the same word: `some` in a `while` state and before a `shall be` value, and `one` before an action's argument, an `add` or `remove` member, or a response's subject. A quantifier, `a`, or `the` is refused where it cannot mean anything, such as `the` before a value; [Requirements](/guides/requirements/#how-many-a-requirement-means) has a table of where each word may stand and what it means there.
 
 The parser accepts conditions in any order and number, then reports what is wrong with them, so you get a message about the order instead of a list of tokens. [Requirements](/guides/requirements/) and [Steps and state](/guides/steps/) explain what each part means.
 

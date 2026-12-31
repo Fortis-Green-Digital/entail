@@ -6,7 +6,7 @@ import thermostat
 subject Display
 object Thermostat
 
-requirement THERM-008 { when Thermostat.reading, the Display shall show Reading }
+requirement THERM-008 { when Thermostat.reading, the Display shall show a Reading }
 
 // Complex: conditions go in the order `where`, `while`, then `when` or `if`.
 // `Error` has kinds below it, so the response says how many to show: `some`

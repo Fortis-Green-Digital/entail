@@ -190,10 +190,12 @@ release's PyPI wheel, because Z3's own Linux build needs glibc 2.43.
   `Article` for that, since only the ontology tells a value from an
   instance. `a` and `an` read as English does: `some` in a `while` state
   and a `shall be` value, `one` before an action's argument or an `add`
-  or `remove` member, with the quantifier at the span of `a`, and every
-  message quotes the word written (`quantifier_word`). Before a trigger's
-  argument or a response's subject `a` cannot say which, so the check
-  refuses it with a label offering `the` or `each`.
+  or `remove` member, and `one` before a response's subject, which a
+  state or membership response refuses as it refuses `one`, with the
+  quantifier at the span of `a`, and every message quotes the word
+  written (`quantifier_word`). Before a trigger's argument `a` cannot say
+  which, so the check refuses it with a label offering `the X`, or
+  removing `a` before a value.
 - **Requirements read one step, with Event-B's frame rule.** A step is a
   pre-state, exactly one event, the system's actions, and a post-state,
   like one request to a web app; `libs/verify` holds it as a `Trace` of

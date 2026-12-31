@@ -312,15 +312,6 @@ impl Reach {
     pub fn quantifier_word(&self) -> Option<&'static str> {
         written(&self.quantifier, &self.article)
     }
-
-    /// The span of `a` or `an` when it stands for no quantifier, which
-    /// only a response's subject allows it to parse as.
-    pub fn bare_a(&self) -> Option<(Article, &Span)> {
-        match (&self.quantifier, &self.article) {
-            (None, Some((article @ (Article::A | Article::An), span))) => Some((*article, span)),
-            _ => None,
-        }
-    }
 }
 
 /// `child … of the Folder` and the like: where the instances are, from

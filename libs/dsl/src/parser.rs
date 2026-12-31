@@ -857,7 +857,8 @@ where
     // is the argument, unless `shall` follows it: then it is a response,
     // which lacks `the` when the name is bare, reported at the name.
     // `a` is reported after parsing, since a trigger's argument is the
-    // one the action is done with.
+    // one the action is done with. `the` and two names, as in `the cars
+    // Car of …`, start a response, so its own checks report what is wrong.
     let argument = the
         .or(a)
         .or_not()
@@ -868,7 +869,8 @@ where
                 .then(name)
                 .then(just(keyword(Keyword::Shall)))
                 .not(),
-        );
+        )
+        .and_is(the.or(a).then(name).then(name).not());
     let event_name = name
         .labelled(EVENT_NAME)
         .then(
@@ -1031,7 +1033,9 @@ where
         just(keyword(Keyword::The))
             .map_with(|_, e| (None, Some((Article::The, SimpleSpan::into_range(e.span()))))),
         quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
-        a.map(|a| (None, Some(a))),
+        // `a Car shall ping` makes exactly one car act; a state or
+        // membership response refuses it as it refuses `one`.
+        a.map(|(article, span)| (Some((Quantifier::One, span.clone())), Some((article, span)))),
     ))
     .then(reached(SUBJECT_NAME, Keyword::Shall))
     .map(|((quantifier, article), (system, scope))| {
@@ -3034,15 +3038,15 @@ union Item = Folder | File
             )
         );
         assert_eq!(reach.quantifier_word(), Some("a"));
-        // The trigger's argument and the response's subject keep `a` with
-        // no quantifier, for the check to report.
+        // The trigger's argument keeps `a` with no quantifier, for the
+        // check to report, and the response's subject reads it as `one`.
         let Some(Trigger::When(event)) = &req.trigger else {
             panic!("{:?}", req.trigger);
         };
         assert_eq!(event.article, Some((Article::A, spans[1].clone())));
         assert_eq!(
-            (req.reach.quantifier.clone(), req.reach.bare_a()),
-            (None, Some((Article::A, &spans[2])))
+            (req.reach.quantifier.clone(), req.reach.quantifier_word()),
+            (Some((Quantifier::One, spans[2].clone())), Some("a"))
         );
         let Response::Action { object, .. } = &req.response else {
             panic!("{:?}", req.response);
@@ -3116,6 +3120,27 @@ union Item = Folder | File
             ),
             ("Car", the(1), &None)
         );
+        // `the` and two names after a trigger start the response too, so a
+        // list scope parses and a two-word subject asks for `shall`.
+        let src = "requirement A { when e the cars Car of the D shall be X }";
+        let req = one(src);
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        assert_eq!((&event.argument, &event.article), (&None, &None));
+        let scope = req.reach.scope.as_ref().unwrap();
+        assert_eq!(
+            (
+                at(src, &req.system),
+                scope.relation.word(),
+                at(src, &scope.of)
+            ),
+            ("Car", "cars", "D")
+        );
+        let src = "requirement A { when e the Big Car shall be X }";
+        let found = parse(src).1;
+        assert_eq!(flagged(src, &found), ["Car"]);
+        assert_eq!(found[0].label, "expected `shall`");
         // `the Name shall` after a trigger starts the response, as a bare
         // name followed by `shall` does.
         let src = "requirement A { when reading the T shall not send the Car }";

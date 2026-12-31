@@ -1516,12 +1516,6 @@ impl<'a> Names<'a> {
             }
         }
         let reach = &requirement.reach;
-        // A response sets or does something for the instances it names, so
-        // `a Car shall be Busy` would leave which car to a guess.
-        if let Some((article, span)) = reach.bare_a() {
-            self.found
-                .push((file, refused_a(article, span, system, false)));
-        }
         // The response's subject needs no `where`: unless it is flagged,
         // it is the file's subject, which counts as one.
         if let Some(target) = resolved {
@@ -2210,15 +2204,19 @@ impl<'a> Names<'a> {
                     }
                     (PropertyKind::Action(_), argument) => {
                         let argument = argument.as_ref();
-                        // The argument is the one the action is done with.
-                        if let (Some((article @ (Article::A | Article::An), span)), Some(text)) =
-                            (&event.article, argument)
-                        {
-                            self.found
-                                .push((file, refused_a(*article, span, text, true)));
-                        }
                         let taken = (owner, property, takes);
                         let found = self.argument(file, taken, name, argument, ontology);
+                        // The argument is the one the action is done with,
+                        // so `a` says nothing; what to write instead
+                        // depends on whether it names a value or a thing.
+                        if let (Some(found), Some((article @ (Article::A | Article::An), span))) =
+                            (&found, &event.article)
+                            && let Some(text) = argument
+                        {
+                            let value = matches!(found, Argument::Value(_));
+                            self.found
+                                .push((file, refused_a(*article, span, text, value)));
+                        }
                         match (found, argument) {
                             (Some(Argument::Object(target)), Some(text)) => {
                                 self.named(context, text, target, ontology);
@@ -2537,28 +2535,19 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The diagnostic for `article`, `a` or `an`, at `span` before `name`,
-/// where it cannot say how many: before a trigger's argument, if
-/// `trigger`, or else before a response's subject.
-fn refused_a(article: Article, span: &Span, name: &Text, trigger: bool) -> Diagnostic {
+/// The diagnostic for `article`, `a` or `an`, at `span` before `name`, a
+/// trigger's argument, which names a `value` or else an instance.
+fn refused_a(article: Article, span: &Span, name: &Text, value: bool) -> Diagnostic {
     let (word, name) = (article.word(), &name.text);
-    let (message, label) = if trigger {
-        (
-            format!(
-                "a trigger's argument is the one its action is done with, so it takes no `{word}`"
-            ),
-            format!("write `the {name}`"),
-        )
+    let label = if value {
+        format!("remove `{word}`")
     } else {
-        (
-            format!(
-                "a response is about the instance it binds or each one, so it takes no `{word}`"
-            ),
-            format!("write `the {name}` or `each {name}`"),
-        )
+        format!("write `the {name}`")
     };
     Diagnostic {
-        message,
+        message: format!(
+            "a trigger's argument is the one its action is done with, so it takes no `{word}`"
+        ),
         label,
         span: span.clone(),
         related: Vec::new(),
@@ -3732,13 +3721,16 @@ mod tests {
              requirement A {{ when Dispatcher.send a Car the Car shall be Busy }}\n\
              requirement B {{ when arrive a Car shall be Idle }}\n\
              requirement C {{ when arrive an Car shall tow the Car }}\n\
-             requirement D {{ while a Car is Busy when arrive the Car shall be a Idle }}"
+             requirement D {{ while a Car is Busy when arrive the Car shall be a Idle }}\n\
+             requirement E {{ when Dispatcher.log a Busy each Car shall be Idle }}\n\
+             requirement F {{ when arrive a child Car of the Dispatcher shall be Idle }}"
         );
         let dispatch = format!(
             "{LIFTS}subject Dispatcher\nobject Car\nobject Floor\nobject Lobby\n\
              requirement A {{ while a Car is Idle when Floor.call the Dispatcher shall send a Car }}\n\
              requirement B {{ while the Car is Busy the Dispatcher shall not send a Car }}\n\
-             requirement C {{ where Lobby when Floor.call the Dispatcher shall park a Lobby }}"
+             requirement C {{ where Lobby when Floor.call the Dispatcher shall park a Lobby }}\n\
+             requirement D {{ when Floor.call a Dispatcher shall refuse }}"
         );
         let shown = |src: &str| {
             let found = checked(src);
@@ -3762,15 +3754,23 @@ mod tests {
                     "a",
                     "write `the Car`"
                 ),
+                // A state response refuses `a` as it refuses `one`, and an
+                // action response reads `an Car` as `one Car`.
                 row(
-                    "a response is about the instance it binds or each one, so it takes no `a`",
+                    "a state response sets every instance it names, so it cannot take `a`",
                     "a",
-                    "write `the Car` or `each Car`"
+                    "write `each`, or name the bound instance"
+                ),
+                // Before a value, `a` is only removed.
+                row(
+                    "a trigger's argument is the one its action is done with, so it takes no `a`",
+                    "a",
+                    "remove `a`"
                 ),
                 row(
-                    "a response is about the instance it binds or each one, so it takes no `an`",
-                    "an",
-                    "write `the Car` or `each Car`"
+                    "a state response sets every instance it names, so it cannot take `a`",
+                    "a",
+                    "write `each`, or name the bound instance"
                 ),
             ]
         );
@@ -3787,6 +3787,11 @@ mod tests {
                     "`Lobby` is one object, so it takes no quantifier",
                     "a",
                     "remove `a`"
+                ),
+                row(
+                    "`Dispatcher` is one object, so it takes no quantifier",
+                    "a",
+                    "write `the Dispatcher`"
                 ),
             ]
         );

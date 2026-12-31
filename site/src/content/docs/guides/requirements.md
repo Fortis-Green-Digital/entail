@@ -127,6 +127,7 @@ A name with no quantifier, or with `the`, is the instance the requirement binds:
 | An action's instance: `shall send a Car` | the bound instance | exactly one | at least one | exactly one | every one |
 | An action's value with kinds: `shall show an Error` | refused | exactly one kind | at least one kind | exactly one kind | every kind |
 | `shall be` a value with kinds: `shall be a Faulted` | refused | one kind, the system's choice | one kind, the system's choice | refused | refused |
+| An action response's subject: `a Car shall ping` | the bound instance | exactly one | at least one | exactly one | every one |
 | A state response's subject: `each Car shall be Idle` | the bound instance | refused | refused | refused | every one |
 | An `add` or `remove` member | the bound instance | refused | refused | refused | every one |
 | A trigger's argument: `when Dispatcher.send the Car` | the instance the action is done with | refused | refused | refused | refused |
