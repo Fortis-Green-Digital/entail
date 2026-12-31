@@ -5,23 +5,23 @@ object User
 
 requirement ACC-001 {
   while the User is not in denied of the Door,
-  when User.grant,
+  when User.granted,
   the Door shall add the User to its allowed
 }
 
-requirement ACC-002 { when User.ban, the Door shall add the User to its denied }
+requirement ACC-002 { when User.banned, the Door shall add the User to its denied }
 
-requirement ACC-003 { when User.ban, the Door shall remove the User from its allowed }
+requirement ACC-003 { when User.banned, the Door shall remove the User from its allowed }
 
 requirement ACC-004 {
   while the User is in allowed of the Door and the User is not in denied of the Door,
-  when User.badge,
+  when User.badged,
   the Door shall open
 }
 
 requirement ACC-005 {
   while the User is in denied of the Door,
-  when User.badge,
+  when User.badged,
   the Door shall not open
 }
 

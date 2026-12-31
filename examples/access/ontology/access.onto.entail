@@ -12,7 +12,7 @@ object Door {
 }
 
 object User {
-  on grant()
-  on ban()
-  on badge()
+  on granted()
+  on banned()
+  on badged()
 }

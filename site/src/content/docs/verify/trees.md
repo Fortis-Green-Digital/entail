@@ -53,12 +53,12 @@ So the numbers in a finding carry little meaning. A finding may mention `File 2`
 Take the FS-011 requirement out of `examples/drive`, and locking a folder breaks the invariant that a read-only folder's items are read-only:
 
 ```text
-Error: `FS-001` and `FS-010` conflict on `Folder.lock`
+Error: `FS-001` and `FS-010` conflict on `Folder.locked`
    ╭─[ specs/folder.spec.entail:6:13 ]
    │
- 6 │ requirement FS-001 { when lock, the Folder shall be ReadOnly }
+ 6 │ requirement FS-001 { when locked, the Folder shall be ReadOnly }
    │             ───┬──
-   │                ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.lock`
+   │                ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.locked`
    │
    ├─[ specs/item.spec.entail:6:11 ]
    │
@@ -88,7 +88,7 @@ Read the notes in order:
 
 Draw the tree from note 2 when a finding is hard to follow; most of a conflict is visible in it.
 
-A finding appears once per event, not once per instance: verify asks one question per event, `Folder.lock`, and lets the choice of which folder is locked be part of the answer. The receiver note names the one it chose. Any other folder that shows the problem would do as well, so fixing the requirement fixes them all.
+A finding appears once per event, not once per instance: verify asks one question per event, `Folder.locked`, and lets the choice of which folder is locked be part of the answer. The receiver note names the one it chose. Any other folder that shows the problem would do as well, so fixing the requirement fixes them all.
 
 The tree note names a list only when the owner has more than one, as in this note from `examples/lifts`, where the dispatcher holds both `cars` and `floors`:
 
@@ -96,23 +96,23 @@ The tree note names a list only when the owner has more than one, as in this not
 Note 2: with `Floor 1` in `floors` of `Dispatcher`
 ```
 
-When the frame rule keeps a state that blocks the step, a note names the instance, as in "`File 2` keeps `Writable`, because no requirement that applies from this state sets it on `Folder.lock`". [Conflicts](/verify/conflicts/#states-that-keep-their-value) explains that note.
+When the frame rule keeps a state that blocks the step, a note names the instance, as in "`File 2` keeps `Writable`, because no requirement that applies from this state sets it on `Folder.locked`". [Conflicts](/verify/conflicts/#states-that-keep-their-value) explains that note.
 
 ## Empty lists are checked too
 
 Because "up to three" includes none, verify checks steps where a list is empty. In `examples/lifts`, `LIFT-001` sends an idle car to each call only `while a Car is Idle`. Without that guard, a call to an empty bank has no car to send:
 
 ```entail
-requirement LIFT-001 { when Floor.call, the Dispatcher shall send a Car }
+requirement LIFT-001 { when Floor.called, the Dispatcher shall send a Car }
 ```
 
 ```text
-Error: `LIFT-001` conflicts with itself on `Floor.call`
+Error: `LIFT-001` conflicts with itself on `Floor.called`
    ╭─[ specs/dispatch.spec.entail:8:13 ]
    │
- 8 │ requirement LIFT-001 { when Floor.call, the Dispatcher shall send a Car }
+ 8 │ requirement LIFT-001 { when Floor.called, the Dispatcher shall send a Car }
    │             ────┬───
-   │                 ╰───── change one of these, or add an invariant that rules out this state, so that the system can answer `Floor.call`
+   │                 ╰───── change one of these, or add an invariant that rules out this state, so that the system can answer `Floor.called`
    │
    │ Note 1: from any state
    │
@@ -198,7 +198,7 @@ This example follows one mistake through verify at `--slots 2`, from the slots i
 
 ```entail
 invariant FS-010 { while the Folder is ReadOnly, each child Item of the Folder shall be ReadOnly }
-requirement FS-011 { when lock, each child Item of the Folder shall be ReadOnly }
+requirement FS-011 { when locked, each child Item of the Folder shall be ReadOnly }
 ```
 
 FS-010 says a read-only folder's own items are read-only. FS-011 is meant to keep that true when a folder is locked, but it reaches only one level down.
@@ -222,18 +222,18 @@ The folders can sit in five ways: no folders, `Folder 1` alone, `Folder 2` alone
 
 Verify checks every one of the 54, with every state that meets the invariants, in one question per event.
 
-### Step 3: verify asks about `Folder.lock`
+### Step 3: verify asks about `Folder.locked`
 
-For the event `Folder.lock`, verify asks: is there a tree, a state that meets every invariant, and a folder to lock, such that every way the system could answer breaks some requirement? It chooses the folder too, so one question covers locking either one. It finds one:
+For the event `Folder.locked`, verify asks: is there a tree, a state that meets every invariant, and a folder to lock, such that every way the system could answer breaks some requirement? It chooses the folder too, so one question covers locking either one. It finds one:
 
 ```text
-Error: `FS-010` and `FS-011` conflict on `Folder.lock`
+Error: `FS-010` and `FS-011` conflict on `Folder.locked`
    ╭─[ specs/item.spec.entail:6:11 ]
    │
  6 │ invariant FS-010 { while the Folder is ReadOnly, each child Item of the Folder shall be ReadOnly }
    │           ───┬──
-   │              ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.lock`
- 7 │ requirement FS-011 { when lock, each child Item of the Folder shall be ReadOnly }
+   │              ╰──── change one of these, or add an invariant that rules out this state, so that the system can answer `Folder.locked`
+ 7 │ requirement FS-011 { when locked, each child Item of the Folder shall be ReadOnly }
    │             ───┬──
    │                ╰──── conflicts with it
    │
@@ -245,7 +245,7 @@ Error: `FS-010` and `FS-011` conflict on `Folder.lock`
    │
    │ Note 4: in every product
    │
-   │ Note 5: `File 2` keeps `Writable`, because no requirement that applies from this state sets it on `Folder.lock`
+   │ Note 5: `File 2` keeps `Writable`, because no requirement that applies from this state sets it on `Folder.locked`
 ───╯
 ```
 
@@ -255,7 +255,7 @@ Note 2 gives the tree, Note 1 the states before the event, and Note 3 the folder
 
 ```text
 Drive
-└── Folder 1    Writable, receives lock
+└── Folder 1    Writable, receives locked
     └── Folder 2    Writable
         └── File 2    Writable, Dirty
 ```

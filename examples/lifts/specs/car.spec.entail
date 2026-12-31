@@ -3,10 +3,10 @@ import lifts
 subject Car
 object Dispatcher
 
-requirement LIFT-010 { when fail, the Car shall be OutOfService }
-requirement LIFT-011 { while the Car is OutOfService, when repair, the Car shall be Idle }
+requirement LIFT-010 { when failed, the Car shall be OutOfService }
+requirement LIFT-011 { while the Car is OutOfService, when repaired, the Car shall be Idle }
 
 // The dispatcher's action in the same step, so a car serves one call at a time.
 requirement LIFT-012 { when Dispatcher.send the Car, the Car shall be Busy }
 
-requirement LIFT-013 { while the Car is Busy, when arrive, the Car shall be Idle }
+requirement LIFT-013 { while the Car is Busy, when arrived, the Car shall be Idle }

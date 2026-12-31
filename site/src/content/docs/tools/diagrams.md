@@ -9,7 +9,7 @@ The lift car below is the [lifts example](https://github.com/Fortis-Green-Digita
 
 ![The lift car's states, each arrow one requirement read alone. OutOfService goes to Busy on Dispatcher.send(Car), LIFT-012.](../../../assets/diagrams/lifts/Car.states.svg)
 
-![The lift car's states as Z3 finds them. OutOfService never goes to Busy, and Idle goes to Busy on arrive, fail, repair, Floor.call, and with no event, each by LIFT-012.](../../../assets/diagrams/lifts/Car.steps.svg)
+![The lift car's states as Z3 finds them. OutOfService never goes to Busy, and Idle goes to Busy on arrived, failed, repaired, Floor.called, and with no event, each by LIFT-012.](../../../assets/diagrams/lifts/Car.steps.svg)
 
 ## Draw a project
 
@@ -57,7 +57,7 @@ Read it with the rules [`entail verify`](/guides/steps/) uses:
 - Invariants never move a state, so they are listed below the boxes instead.
 - A reference list is drawn as a group of the member's, such as `allowed of Door` with the values `in allowed of Door` and `not in allowed of Door`.
 
-![The access example's User: a grant moves it into allowed of Door while it is not denied, a ban moves it out of allowed and into denied, and ACC-010 is listed below.](../../../assets/diagrams/access/User.states.svg)
+![The access example's User: granted moves it into allowed of Door while it is not denied, banned moves it out of allowed and into denied, and ACC-010 is listed below.](../../../assets/diagrams/access/User.states.svg)
 
 Each arrow is what one requirement allows on its own, whatever the others say. That makes the diagram quick and solver-free, and it is why the lift car's `OutOfService` to `Busy` arrow is there.
 

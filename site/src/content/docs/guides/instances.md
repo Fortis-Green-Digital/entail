@@ -23,10 +23,10 @@ object Drive {
 object Folder {
   access: Access
   has items: Item[]
-  on lock()
-  on unlock()
-  on newFile()
-  on trash()
+  on locked()
+  on unlocked()
+  on fileRequested()
+  on trashed()
   warn()
   createFile()
   delete()
@@ -35,10 +35,10 @@ object Folder {
 object File {
   access: Access
   changes: Changes
-  on edit()
-  on save()
-  on drop()
-  on trash()
+  on edited()
+  on saved()
+  on dropped()
+  on trashed()
   backup()
   moveTo(Folder)
   delete()
@@ -59,20 +59,20 @@ A bare kind in a requirement is the one instance the requirement is about:
 import filesystem
 subject File
 
-requirement FS-020 { while the File is Writable, when edit, the File shall be Dirty }
+requirement FS-020 { while the File is Writable, when edited, the File shall be Dirty }
 ```
 
-The trigger `edit` is a file's event, so the requirement binds the file that receives it, and `File` means that file throughout. Without such a trigger, a requirement binds the first bare kind it names and holds for each instance in turn. It binds only one, so a second bare kind is an error:
+The trigger `edited` is a file's event, so the requirement binds the file that receives it, and `File` means that file throughout. Without such a trigger, a requirement binds the first bare kind it names and holds for each instance in turn. It binds only one, so a second bare kind is an error:
 
 ```text
 Error: `File` would bind a second instance
     ╭─[ specs/folder.spec.entail:22:28 ]
     │
- 22 │ requirement FS-030 { while File is Dirty when lock the Folder shall warn }
-    │                            ──┬─               ──┬─
-    │                              ╰────────────────────── a requirement binds one instance; write `each File` or `some File`
-    │                                                 │
-    │                                                 ╰─── the trigger binds the instance that receives it, or that its action is done with
+ 22 │ requirement FS-030 { while File is Dirty when locked the Folder shall warn }
+    │                            ──┬─               ───┬──
+    │                              ╰──────────────────────── a requirement binds one instance; write `each File` or `some File`
+    │                                                  │
+    │                                                  ╰──── the trigger binds the instance that receives it, or that its action is done with
 ────╯
 ```
 
@@ -93,20 +93,20 @@ import filesystem
 subject Folder
 object File
 
-requirement FS-001 { when lock, the Folder shall be ReadOnly }
+requirement FS-001 { when locked, the Folder shall be ReadOnly }
 
 // A folder inside a read-only one stays read-only.
 requirement FS-002 {
   while each ancestor Folder of the Folder is Writable,
-  when unlock,
+  when unlocked,
   the Folder shall be Writable
 }
 
 #[note = "unsaved changes"]
-requirement FS-003 { while a descendant File of the Folder is Dirty, when lock, the Folder shall warn }
+requirement FS-003 { while a descendant File of the Folder is Dirty, when locked, the Folder shall warn }
 ```
 
-A state response over instances takes the bound instance or `each`, as in `when lock, each descendant Item of the Folder shall be ReadOnly`. `some`, `one`, and `a` are errors there, because which instances change would be the system's guess.
+A state response over instances takes the bound instance or `each`, as in `when locked, each descendant Item of the Folder shall be ReadOnly`. `some`, `one`, and `a` are errors there, because which instances change would be the system's guess.
 
 ## Verify checks every tree up to a size
 
@@ -137,7 +137,7 @@ subject Dispatcher
 object Car
 object Floor
 
-requirement LIFT-001 { while a Car is Idle, when Floor.call, the Dispatcher shall send a Car }
+requirement LIFT-001 { while a Car is Idle, when Floor.called, the Dispatcher shall send a Car }
 
 // Busy and out-of-service cars alike, through the refinement of `Unavailable`.
 requirement LIFT-002 { while the Car is Unavailable, the Dispatcher shall not send the Car }
@@ -169,9 +169,9 @@ object Door {
 }
 
 object User {
-  on grant()
-  on ban()
-  on badge()
+  on granted()
+  on banned()
+  on badged()
 }
 ```
 
@@ -188,7 +188,7 @@ The same user can be on both lists at once, and that is the state an access poli
 The list's owner changes it, so these responses go in the owner's spec. `add` and `remove` say what holds after the step, whether or not it held before, and take the bound user or `each`. `shall not add` is an error whose label offers `shall remove`. In the first version, a reference list belongs to a single object, never to a kind.
 
 ```entail
-requirement ACC-002 { when User.ban, the Door shall add the User to its denied }
+requirement ACC-002 { when User.banned, the Door shall add the User to its denied }
 
 #[note = "No user is allowed and denied at once"]
 invariant ACC-010 {
@@ -200,12 +200,12 @@ invariant ACC-010 {
 A user's membership keeps its value unless a requirement names it. The example's `ACC-003` removes a banned user from `allowed`. Without it, banning an allowed user leaves them on both lists:
 
 ```text
-Error: `ACC-002` and `ACC-010` conflict on `User.ban`
+Error: `ACC-002` and `ACC-010` conflict on `User.banned`
     ╭─[ specs/door.spec.entail:12:13 ]
     │
- 12 │ requirement ACC-002 { when User.ban, the Door shall add the User to its denied }
+ 12 │ requirement ACC-002 { when User.banned, the Door shall add the User to its denied }
     │             ───┬───
-    │                ╰───── change one of these, or add an invariant that rules out this state, so that the system can answer `User.ban`
+    │                ╰───── change one of these, or add an invariant that rules out this state, so that the system can answer `User.banned`
     │
  28 │ invariant ACC-010 {
     │           ───┬───
@@ -219,6 +219,6 @@ Error: `ACC-002` and `ACC-010` conflict on `User.ban`
     │
     │ Note 4: in every product
     │
-    │ Note 5: `User 2` keeps `in allowed of Door`, because no requirement that applies from this state sets it on `User.ban`
+    │ Note 5: `User 2` keeps `in allowed of Door`, because no requirement that applies from this state sets it on `User.banned`
 ────╯
 ```

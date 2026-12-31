@@ -3,16 +3,16 @@ import filesystem
 subject File
 object Folder
 
-requirement FS-020 { while the File is Writable, when edit, the File shall be Dirty }
-requirement FS-021 { when save, the File shall be Clean }
-requirement FS-022 { when save, the File shall backup }
+requirement FS-020 { while the File is Writable, when edited, the File shall be Dirty }
+requirement FS-021 { when saved, the File shall be Clean }
+requirement FS-022 { when saved, the File shall backup }
 
-requirement FS-050 { while the File is Writable, when trash, the File shall delete }
+requirement FS-050 { while the File is Writable, when trashed, the File shall delete }
 requirement FS-051 { while the File is ReadOnly, the File shall not delete }
 
 // Without a Writable folder, a dropped file has nowhere to go.
 requirement FS-060 {
   while the File is Writable and a Folder is Writable,
-  when drop,
+  when dropped,
   the File shall moveTo a Folder
 }

@@ -56,23 +56,25 @@ Every place a formula reads a kind's facts is guarded by `placed`, so an absent 
 
 - **Groups.** `holders(group)` gives each slot of a kind with `placed` as its condition, and both `exclusive_at`, the one-value check, and `frame_but`, the frame rule, assert their part only under it. A model may leave an absent slot with no value or two, and `evaluate`'s `mixed` skips absent slots the same way, so such a witness is never a `NotOneValue`.
 - **Binding.** `bindings(formal)` gives each slot of the bound kind with `placed`, and also `Receives` when the trigger is that kind's event, so a requirement applies only to present instances, and to the receiver alone when it has one.
-- **Quantifiers and scopes.** `reached(reach, …)` pairs each slot with `placed ∧ within`, and `enough` builds `each`, `some`, and `one` over those pairs, so `each` over no present slot holds and `some` fails. Action arguments go through `argued`, which uses the same pairs, so `send one Car` is one action atom per car slot, and only present ones count.
+- **Quantifiers and scopes.** `reached(reach, …)` pairs each slot with `placed ∧ within`, and `enough` builds `each`, `some`, and `one` over those pairs, so `each` over no present slot holds and `some` fails. Action arguments go through `argued`, which uses the same pairs, so `send a Car` is one action atom per car slot, and only present ones count.
 - **Facts about another kind.** `read` drops a fact about a kind other than the binding's, so no formula names a slot it did not reach through one of the above.
 
 Scopes become formulas over the parent atoms in `within`. `child` is the `or` of the slot's atoms whose owner is the scope's start, filtered to the named list if there is one. `parent` is the start's atom whose owner is the slot. `descendant` and `ancestor` read `below(owner)`, which builds, for every slot, the formula that it sits below `owner` at any depth: it starts from false and adds one link per round, as many rounds as there are slots, since no chain is longer. It is built once per owner and cached in `Encoding.below`, which `pin` clears because pinning changes which atoms are constants.
 
 ## One conflict query per event
 
-`conflict(formals, groups, components, slots, event, solver)` runs once per event that triggers a requirement, keyed `Owner.name`, not once per slot. For a kind's event such as `Folder.lock`, the query asserts the event and `tree`, which forces exactly one present receiver, and leaves `Receives` free on the environment's side. So the solver picks the tree, the pre-state, and the receiver together, and one finding covers every slot that could receive the event; its receiver note names the slot in the witness.
+`conflict(formals, groups, components, slots, event, solver)` runs once per event that triggers a requirement, keyed `Owner.name`, not once per slot. For a kind's event such as `Folder.locked`, the query asserts the event and `tree`, which forces exactly one present receiver, and leaves `Receives` free on the environment's side. So the solver picks the tree, the pre-state, and the receiver together, and one finding covers every slot that could receive the event; its receiver note names the slot in the witness.
 
 The witness is checked before anything else: one value per group at the pre-state, the invariants, exactly its event, and `rooted`, which runs the tree checks of `evaluate`. Shrinking then pins the environment's side to the witness with `Check::pinned`. The `Pin` carries `Trace.slots`, so `Encoding::fixed` turns every slot atom into a constant, and every later query, dropping a requirement or freeing a group's frame per present instance, runs on the witness's own tree.
 
 The CLI turns the witness into notes in `tree()` in `apps/cli/src/verify.rs`: where each present slot sits, naming the list only when its owner has more than one; `with no` for each kind that has no present slot but that the product could hold; and the receiver.
 
 ```text
-Note 2: with `File 2` in `Folder 1`, `File 3` in `Folder 2`, `Folder 1` in `Drive`, `Folder 2` in `Drive` and `Folder 3` in `Folder 1`
+Note 2: with `Folder 1` in `Drive`, `Folder 2` in `Folder 1` and `Folder 3` in `Folder 1`
 
-Note 3: `Folder 1` receives the event
+Note 3: with no `File`
+
+Note 4: `Folder 1` receives the event
 ```
 
 ## Contradiction asks again with instances present
@@ -104,7 +106,7 @@ product `with-display`: no conflict, for runs of any length with up to 3 `Button
 
 The user docs' worked example runs `examples/drive` at `--slots 2`, with FS-011 saying `each child Item` instead of `each descendant Item`. These excerpts come from the scripts that run sent z3. To capture your own, put a script named `z3` first on `PATH` that saves its standard input with `tee` and then runs the real z3.
 
-The run sent 17 scripts: two `contradiction` rounds, one `conflict` query for each of the four events, the queries that shrink the `Folder.lock` finding, and the vacuity checks. The excerpts below come from the `Folder.lock` conflict query.
+The run sent 25 scripts: two `contradiction` rounds, one `conflict` query for each of the eight events, the queries that shrink the `Folder.locked` finding, and the vacuity checks. The excerpts below come from the `Folder.locked` conflict query.
 
 ### Nine slot atoms make the layout
 
@@ -125,20 +127,20 @@ The layout gives `Folder 1` one parent, `Folder 2` two, and each file three, so 
 These are parts of `tree`, all conjoined in one assertion:
 
 ```text
-(define-fun |#99| () Bool (and |Folder 2 in Drive.items| |Folder 2 in Folder 1.items|))
-(define-fun |#100| () Bool (not |#99|))
-(define-fun |#101| () Bool (not |Folder 2 in Folder 1.items|))
-(define-fun |#102| () Bool (or |Folder 1 in Drive.items| |#101|))
-(define-fun |#95| () Bool (or |Folder.lock@1| |Folder.unlock@1|))
-(define-fun |#96| () Bool (and |Folder 1 in Drive.items| |#95|))
-(define-fun |#97| () Bool (not |receives Folder 1@1|))
-(define-fun |#98| () Bool (or |#96| |#97|))
-(define-fun |#124| () Bool (or |receives Folder 1@1| |receives Folder 2@1|))
-(define-fun |#125| () Bool (not |Folder.lock@1|))
-(define-fun |#126| () Bool (or |#124| |#125|))
+(define-fun |#103| () Bool (and |Folder 2 in Drive.items| |Folder 2 in Folder 1.items|))
+(define-fun |#104| () Bool (not |#103|))
+(define-fun |#105| () Bool (not |Folder 2 in Folder 1.items|))
+(define-fun |#106| () Bool (or |Folder 1 in Drive.items| |#105|))
+(define-fun |#99| () Bool (or |Folder.fileRequested@1| |Folder.locked@1| |Folder.trashed@1| |Folder.unlocked@1|))
+(define-fun |#100| () Bool (and |Folder 1 in Drive.items| |#99|))
+(define-fun |#101| () Bool (not |receives Folder 1@1|))
+(define-fun |#102| () Bool (or |#100| |#101|))
+(define-fun |#132| () Bool (or |receives Folder 1@1| |receives Folder 2@1|))
+(define-fun |#135| () Bool (not |Folder.locked@1|))
+(define-fun |#136| () Bool (or |#132| |#135|))
 ```
 
-`#100` gives `Folder 2` one place at most, and `#102` says it sits in `Folder 1` only if `Folder 1` is present. `#98` says `Folder 1` receives an event only when it is present and a folder's event fires. `#126` says `Folder.lock` has a folder that receives it.
+`#104` gives `Folder 2` one place at most, and `#106` says it sits in `Folder 1` only if `Folder 1` is present. `#102` says `Folder 1` receives an event only when it is present and a folder's event fires. `#136` says `Folder.locked` has a folder that receives it.
 
 ### Absent slots are guarded out
 
@@ -150,24 +152,28 @@ The one-value check for `Folder 1`'s access at the pre-state holds when the fold
 (define-fun |#51| () Bool (or |#49| |#50|))
 ```
 
-FS-003 bound to `Folder 1` reads `some descendant File`. `below("Folder 1")` for `File 1` is its two paths down, a direct child or a child of `Folder 2` inside `Folder 1`, and `reached` adds that `File 1` is present:
+FS-003 bound to `Folder 1` reads `a descendant File`. `below("Folder 1")` for `File 1` is its two paths down, a direct child or a child of `Folder 2` inside `Folder 1`, and `reached` adds that `File 1` is present:
 
 ```text
-(define-fun |#194| () Bool (and |File 1 in Folder 2.items| |Folder 2 in Folder 1.items|))
-(define-fun |#195| () Bool (or |File 1 in Folder 1.items| |#194|))
-(define-fun |#210| () Bool (and |#5| |#195|))
-(define-fun |#212| () Bool (and |File 1=Dirty@0| |#210|))
+(define-fun |#256| () Bool (and |File 1 in Folder 2.items| |Folder 2 in Folder 1.items|))
+(define-fun |#257| () Bool (or |File 1 in Folder 1.items| |#256|))
+(define-fun |#272| () Bool (and |#5| |#257|))
+(define-fun |#274| () Bool (and |File 1=Dirty@0| |#272|))
 ```
 
 ### The system's side is bound by forall
 
-The script asserts the event and rules out the other three, then says that every behaviour breaks something. The tree, the pre-state, and the receivers are declared constants, so z3 chooses them. The post-state and the actions are bound by `forall`:
+The script asserts the event and rules out the other seven, then says that every behaviour breaks something. The tree, the pre-state, and the receivers are declared constants, so z3 chooses them. The post-state and the actions are bound by `forall`:
 
 ```text
-(assert |Folder.lock@1|)
-(assert |#120|)
-(assert |#122|)
-(assert |#127|)
+(assert |Folder.locked@1|)
+(assert |#124|)
+(assert |#126|)
+(assert |#128|)
+(assert |#130|)
+(assert |#133|)
+(assert |#137|)
+(assert |#139|)
 (assert (forall ((|File 1=Dirty@1| Bool) (|File 2=Dirty@1| Bool) … (|Folder 1.warn@1| Bool) …)
   …))
 (check-sat-using (then qe-light smt))
@@ -177,7 +183,7 @@ z3's model is the witness the user docs draw: `Folder 2` in `Folder 1`, `File 2`
 
 ### Pinning folds the tree away
 
-Shrinking pins the environment's side to that witness, so `Encoding::fixed` turns every slot atom, pre-state fact, and receiver into `true` or `false` while the formulas are built. The shrinking scripts declare no slot atoms. The largest declares 16 constants, all at the post-state. `File 1`, absent in the witness, still has its post-state facts declared, because every constant is, but no formula reads them.
+Shrinking pins the environment's side to that witness, so `Encoding::fixed` turns every slot atom, pre-state fact, and receiver into `true` or `false` while the formulas are built. The shrinking scripts declare no slot atoms. The largest declares 26 constants, all at the post-state. `File 1`, absent in the witness, still has its post-state facts declared, because every constant is, but no formula reads them.
 
 ## What the bound proves
 
@@ -191,4 +197,4 @@ Formula size grows with the bound: every kind's facts are copied per slot, each 
 
 ## Tests compare the encoding with the evaluator
 
-As for the rest of the encoding, the slot formulas are tested against `evaluate`, never against another formula. The trees universe in `smt.rs`, `tree_universe()`, enumerates every step over two folder slots, where `Folder 2` may sit in the `Drive` or in either list of `Folder 1`, with each slot's access at both ticks, the events `Folder.lock` and `Drive.sync` or none, which slots receive it, and which do an action. It includes steps `evaluate` rejects, such as `Folder 2` in an absent `Folder 1`, so `tree` is checked against `rooted` on every step, and the one-value check against `mixed` with an absent slot given no value or two. Every requirement of `tree_pool()` and the frame are compared with `evaluate` on each step. `conflict`'s tests run a brute-force search over the same steps, and the cars and memberships universes do the same for action arguments and reference lists. [How entail works](/internals/#verify-double-checks-each-conflict) lists every universe. `slots.rs`'s own tests cover the layout: parents-first numbering, lists under missing components, holdability, and refusing kinds that hold each other.
+As for the rest of the encoding, the slot formulas are tested against `evaluate`, never against another formula. The trees universe in `smt.rs`, `tree_universe()`, enumerates every step over two folder slots, where `Folder 2` may sit in the `Drive` or in either list of `Folder 1`, with each slot's access at both ticks, the events `Folder.locked` and `Drive.sync` or none, which slots receive it, and which do an action. It includes steps `evaluate` rejects, such as `Folder 2` in an absent `Folder 1`, so `tree` is checked against `rooted` on every step, and the one-value check against `mixed` with an absent slot given no value or two. Every requirement of `tree_pool()` and the frame are compared with `evaluate` on each step. `conflict`'s tests run a brute-force search over the same steps, and the cars and memberships universes do the same for action arguments and reference lists. [How entail works](/internals/#verify-double-checks-each-conflict) lists every universe. `slots.rs`'s own tests cover the layout: parents-first numbering, lists under missing components, holdability, and refusing kinds that hold each other.

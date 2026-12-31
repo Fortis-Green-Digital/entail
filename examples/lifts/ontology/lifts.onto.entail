@@ -13,11 +13,11 @@ object Dispatcher {
 
 object Car {
   status: Status
-  on fail()
-  on repair()
-  on arrive()
+  on failed()
+  on repaired()
+  on arrived()
 }
 
 object Floor {
-  on call()
+  on called()
 }

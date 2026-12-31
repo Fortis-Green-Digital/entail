@@ -4,9 +4,9 @@ import filesystem
 subject Item
 
 invariant FS-010 { while the Folder is ReadOnly, each child Item of the Folder shall be ReadOnly }
-requirement FS-011 { when lock, each descendant Item of the Folder shall be ReadOnly }
+requirement FS-011 { when locked, each descendant Item of the Folder shall be ReadOnly }
 requirement FS-012 {
   while each ancestor Folder of the Folder is Writable,
-  when unlock,
+  when unlocked,
   each descendant Item of the Folder shall be Writable
 }

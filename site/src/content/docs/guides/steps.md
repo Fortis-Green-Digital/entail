@@ -59,7 +59,7 @@ Without `THERM-006`, a fault while Heating would leave the thermostat Off and st
 
 ## Instances keep their state too
 
-When lists hold instances, such as the folders of a drive, each instance has its own states, and the frame rule holds for each one: `when lock, the Folder shall be ReadOnly` frees the locked folder's access, and every other folder keeps its own. Which instances exist, and where each sits, stays fixed through a step. So does who is on a reference list, unless a requirement adds or removes someone. [Lists and instances](/guides/instances/) explains them.
+When lists hold instances, such as the folders of a drive, each instance has its own states, and the frame rule holds for each one: `when locked, the Folder shall be ReadOnly` frees the locked folder's access, and every other folder keeps its own. Which instances exist, and where each sits, stays fixed through a step. So does who is on a reference list, unless a requirement adds or removes someone. [Lists and instances](/guides/instances/) explains them.
 
 ## Where this model comes from
 
