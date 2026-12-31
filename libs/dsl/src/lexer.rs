@@ -61,6 +61,7 @@ pub(crate) enum Token<'src> {
     #[token("remove", |_| Keyword::Remove)]
     #[token("to", |_| Keyword::To)]
     #[token("from", |_| Keyword::From)]
+    #[token("its", |_| Keyword::Its)]
     Keyword(Keyword),
     #[token("{")]
     LBrace,
@@ -183,6 +184,9 @@ pub(crate) enum Keyword {
     To,
     /// Reserved for the list `remove` names.
     From,
+    /// Before the list `add` or `remove` names, the subject's own: `add
+    /// the User to its allowed`. It means nothing.
+    Its,
 }
 
 impl Keyword {
@@ -247,6 +251,7 @@ impl Keyword {
             Self::Remove => "remove",
             Self::To => "to",
             Self::From => "from",
+            Self::Its => "its",
         }
     }
 }
@@ -292,7 +297,7 @@ mod tests {
                    if then where and or not is of within every after before for \
                    until immediately eventually always be initially object subject \
                    enum union requirement invariant has on const each some one child \
-                   descendant parent ancestor in add remove to from";
+                   descendant parent ancestor in add remove to from its";
         let words: Vec<&str> = src.split_whitespace().collect();
         let tokens = lex(src);
         assert_eq!(tokens.len(), words.len());
@@ -308,7 +313,7 @@ mod tests {
     #[test]
     fn a_keyword_inside_a_longer_name_is_a_name() {
         assert_eq!(
-            lex("if-1 forecast stated online inside s"),
+            lex("if-1 forecast stated online inside s itself"),
             [
                 Token::Dashed("if-1"),
                 Token::Name("forecast"),
@@ -316,6 +321,7 @@ mod tests {
                 Token::Name("online"),
                 Token::Name("inside"),
                 Token::Name("s"),
+                Token::Name("itself"),
             ]
         );
     }

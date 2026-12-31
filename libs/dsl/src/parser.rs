@@ -1015,6 +1015,8 @@ where
                     .map(|(verb, member)| (false, verb, member)),
             ))
             .labelled(UNLISTED)
+            // `its allowed`: the list is always the subject's own.
+            .then_ignore(just(keyword(Keyword::Its)).labelled(UNLISTED).or_not())
             .then(name.labelled(PROPERTY_NAME))
             .map(|((add, verb, member), list)| Response::Member {
                 add,
@@ -3084,6 +3086,31 @@ union Item = Folder | File
             panic!("{src}");
         };
         assert_eq!((*add, member.quantifier.clone()), (true, None));
+        // `its` may stand before the list, which is always the subject's.
+        for (src, verb) in [
+            (
+                "requirement A { when grant the Door shall add the User to its allowed }",
+                true,
+            ),
+            (
+                "requirement A { when ban the Door shall remove the User from its allowed }",
+                false,
+            ),
+        ] {
+            let Response::Member { add, list, .. } = &one(src).response else {
+                panic!("{src}");
+            };
+            assert_eq!((*add, at(src, list)), (verb, "allowed"));
+        }
+        // Anywhere else, `its` is a reserved word.
+        let src = "requirement A { while the User is in its allowed of the Door \
+                   when e the Door shall x }";
+        let found = broken(src);
+        assert_eq!(flagged(src, &found), ["its"]);
+        assert_eq!(
+            found[0].message,
+            "expected a name, found the reserved word `its`"
+        );
         // `the` may be left out, as before a state's subject.
         let src = "requirement A { when grant the Door shall remove User from allowed }";
         let Response::Member { add, member, .. } = &one(src).response else {
