@@ -1236,10 +1236,10 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         // A cycle, which `entail check` flags, ends the walk up.
         let cycle = [ontology(
             "c",
-            "object A { has b?: B }\nobject B { has a: A }",
+            "object A { has b?: B }\nobject B { has aa: A }",
         )];
         assert_eq!(check_products(&cycle, &listed("p", &["B"]), &[]), []);
-        let cycle = [ontology("c", "object A { has a?: A }")];
+        let cycle = [ontology("c", "object A { has aa?: A }")];
         assert_eq!(check_products(&cycle, &listed("p", &["A"]), &[]), []);
     }
 
@@ -1331,8 +1331,8 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
     #[test]
     fn a_second_file_with_the_same_module_is_flagged_and_never_imported() {
         let sources = [
-            ontology("a", "import b"),
-            ontology("b", "import a"),
+            ontology("aa", "import b"),
+            ontology("b", "import aa"),
             // Were imports of `b` to find this file, `a` would have no cycle.
             ontology("b", ""),
         ];
@@ -1364,9 +1364,9 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
     #[test]
     fn reports_a_cycle_once_with_the_shortest_way_back() {
         let sources = [
-            spec("import a"),
-            ontology("a", "import b"),
-            ontology("b", "import c\nimport a"),
+            spec("import aa"),
+            ontology("aa", "import b"),
+            ontology("b", "import c\nimport aa"),
             ontology("c", "import d\nimport b\nimport c"),
             ontology("d", ""),
         ];
@@ -1378,12 +1378,12 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
             [(1, "import b"), (3, "import c")]
         );
         let a = &found[1][0];
-        assert_eq!(a.message, "import cycle: `b` already depends on `a`");
+        assert_eq!(a.message, "import cycle: `b` already depends on `aa`");
         assert_eq!(a.label, "this import closes the cycle");
         // `b` imports `a` itself, which beats the way round through `c`.
         assert_eq!(
             steps(&sources, a),
-            [(2, "import a", "`b` imports `a` here")]
+            [(2, "import aa", "`b` imports `aa` here")]
         );
         let itself = &found[3][0];
         assert_eq!(itself.message, "`c` imports itself");
@@ -1412,23 +1412,23 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
 
     #[test]
     fn a_cycle_is_reported_at_its_first_file_the_caller_shows() {
-        // `a` comes first but is only loaded, as when `entail check` names
+        // `aa` comes first but is only loaded, as when `entail check` names
         // `c` alone, so the cycle must reach `c` or nobody hears of it.
         let mut sources = [
-            ontology("a", "import b"),
+            ontology("aa", "import b"),
             ontology("b", "import c"),
-            ontology("c", "import a"),
+            ontology("c", "import aa"),
         ];
         sources[0].reported = false;
         sources[1].reported = false;
         let found = check_project(&sources).diagnostics;
-        assert_eq!(flagged(&sources, &found), [(2, "import a")]);
+        assert_eq!(flagged(&sources, &found), [(2, "import aa")]);
         let d = &found[2][0];
-        assert_eq!(d.message, "import cycle: `a` already depends on `c`");
+        assert_eq!(d.message, "import cycle: `aa` already depends on `c`");
         assert_eq!(
             steps(&sources, d),
             [
-                (0, "import b", "`a` imports `b` here"),
+                (0, "import b", "`aa` imports `b` here"),
                 (1, "import c", "`b` imports `c` here")
             ]
         );
@@ -1475,8 +1475,8 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         // The diagnostic belongs to `a`, the first file, not to `c`, which
         // starts the cycle in no particular sense.
         let sources = [
-            ontology("a", "import b"),
-            ontology("c", "import a"),
+            ontology("aa", "import b"),
+            ontology("c", "import aa"),
             ontology("b", "import c"),
         ];
         let found = check_project(&sources).diagnostics;
@@ -1485,7 +1485,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
             steps(&sources, &found[0][0]),
             [
                 (2, "import c", "`b` imports `c` here"),
-                (1, "import a", "`c` imports `a` here")
+                (1, "import aa", "`c` imports `aa` here")
             ]
         );
     }
@@ -1582,7 +1582,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
     fn a_requirement_in_an_ontology_file_is_flagged_at_its_keyword() {
         let text = "import b\nsubject H\nrequirement A { the H shall not x }";
         let sources = [
-            ontology("a", text),
+            ontology("aa", text),
             ontology("b", "object H { x() }"),
             spec(text),
             // Its terms are not checked, so each item gets one diagnostic,
@@ -1875,7 +1875,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
     #[test]
     fn each_file_is_told_of_each_module_it_misses() {
         let sources = [
-            ontology("a", "object A { go() }\nenum Level = Low | High"),
+            ontology("aa", "object A { go() }\nenum Level = Low | High"),
             // An ontology file is told too, here of the enum its state
             // group names.
             ontology("b", "object B {\n  level: Level\n  go()\n}"),
@@ -1891,7 +1891,7 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
                 role: Role::Ontology,
                 reported: true,
             },
-            spec("import a\nsubject C\nrequirement Z { the C shall not go }"),
+            spec("import aa\nsubject C\nrequirement Z { the C shall not go }"),
         ];
         let found = check_project(&sources).diagnostics;
         assert_eq!(
@@ -1902,8 +1902,8 @@ b = ["D", "T.market = US", "T = A", "T.m = ", "T.m.x = A", "T. = A", "T.m = A B"
         assert_eq!(
             messages,
             [
-                "`Level` is defined in `a`; add `import a`",
-                "`A` is defined in `a`; add `import a`",
+                "`Level` is defined in `aa`; add `import aa`",
+                "`A` is defined in `aa`; add `import aa`",
                 "`B` is defined in `b`; add `import b`",
                 "`B` is defined in `b`; add `import b`",
                 "`C` is defined in a file no import can name",

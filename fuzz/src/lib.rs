@@ -5,7 +5,9 @@
 //! that break each property: the real parser keeps them all, so a test
 //! through it could never show a check failing.
 
-use entail_dsl::{Definition, Diagnostic, PropertyKind, Relation, Response, Span, Spec, Text};
+use entail_dsl::{
+    Article, Definition, Diagnostic, PropertyKind, Relation, Response, Span, Spec, Text, Value,
+};
 
 pub mod memory;
 
@@ -195,8 +197,21 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
                 }
                 reached.push((&scope.span, scope.relation.word().to_string(), true));
             }
-            if let Some((quantifier, span)) = &reach.quantifier {
-                reached.push((span, quantifier.word().to_string(), true));
+            // `a` stands for a quantifier at its own span.
+            match (&reach.quantifier, &reach.article) {
+                (Some((_, span)), Some((article @ (Article::A | Article::An), at)))
+                    if span == at =>
+                {
+                    reached.push((span, article.word().to_string(), true));
+                }
+                (quantifier, article) => {
+                    if let Some((quantifier, span)) = quantifier {
+                        reached.push((span, quantifier.word().to_string(), true));
+                    }
+                    if let Some((article, span)) = article {
+                        reached.push((span, article.word().to_string(), true));
+                    }
+                }
             }
         }
         let mut words = Vec::new();
@@ -229,13 +244,18 @@ fn requirements_match_the_source(src: &str, spec: &Spec) -> Result<(), String> {
         terms.extend(value.map(|v| &v.name));
         // A quantifier is its keyword, before the value it counts.
         if let Some(value) = value
-            && let Some((quantifier, span)) = &value.quantifier
+            && let Some((_, span)) = &value.quantifier
         {
             if span.start >= value.name.span.start {
                 return Err(format!("this quantifier is not before its value: {r:?}"));
             }
-            words.push((span, quantifier.word().to_string(), true));
+            let word = value.quantifier_word().unwrap_or_default();
+            words.push((span, word.to_string(), true));
         }
+        // An `a` that is the quantifier is checked as one above.
+        let apart =
+            |v: &&Value| v.quantifier.as_ref().map(|q| &q.1) != v.article.as_ref().map(|a| &a.1);
+        let value = value.filter(apart);
         articles.extend(value.and_then(|v| v.article.as_ref().zip(Some(&v.name))));
         for ((article, span), name) in articles {
             if span.start >= name.span.start {
@@ -290,8 +310,8 @@ fn recovery_reaches_the_sentinel(
 mod tests {
     use super::*;
     use entail_dsl::{
-        Article, EventName, Import, Quantifier, Reach, Refinement, Related, Requirement, Scope,
-        StateCondition, Trigger, Value,
+        EventName, Import, Quantifier, Reach, Refinement, Related, Requirement, Scope,
+        StateCondition, Trigger,
     };
 
     fn diagnostic(span: Span) -> Diagnostic {
@@ -346,6 +366,7 @@ mod tests {
                 subject: term("S"),
                 reach: Reach {
                     quantifier: Some((Quantifier::Each, term("each").span)),
+                    article: None,
                     scope: Some(Scope {
                         relation: Relation::List(term("kids")),
                         span: term("kids").span,
@@ -442,7 +463,7 @@ mod tests {
     }
 
     const DEFINITIONS: &str = "#[description = \"n\"]\nobject A {\n  #[description = \"p\"]\n  \
-                               s = X | Y\n  t: E\n  a(E)\n  b()\n  on e()\n  has c?: C\n}\n\
+                               s = X | Y\n  t: E\n  aa(E)\n  b()\n  on e()\n  has c?: C\n}\n\
                                #[description = \"m\"]\nenum E = V | W";
 
     /// A spec with `definitions` and nothing else.
@@ -513,7 +534,7 @@ mod tests {
             ("| Y", "| Z"),
             ("t: E", "u: E"),
             (": E\n", ": F\n"),
-            ("a(E)", "g(E)"),
+            ("aa(E)", "g(E)"),
             ("(E)", "(F)"),
             ("on e", "on f"),
             ("c?: C", "d?: C"),
@@ -654,6 +675,24 @@ mod tests {
         let after = value.name.span.end + 1;
         value.article = Some((Article::The, after..after + 3));
         assert!(!matches(moved), "an article after its name");
+
+        // `a` in a state is its quantifier, at the same span, so its word
+        // is `a`; an article apart from the quantifier is checked alone.
+        const STATES: &str =
+            "requirement A-1 { while a S is X and some T is Y when e the H shall go }";
+        let (parsed, diagnostics) = entail_dsl::parse(STATES);
+        assert_eq!(diagnostics, []);
+        let [r] = <[_; 1]>::try_from(parsed.requirements).unwrap();
+        let matches = |r: Requirement| {
+            let mut spec = holding(vec![]);
+            spec.requirements = vec![r];
+            requirements_match_the_source(STATES, &spec).is_ok()
+        };
+        assert!(matches(r.clone()), "`a` as a quantifier");
+        let mut apart = r;
+        let a = apart.states[0].reach.article.clone();
+        apart.states[1].reach.article = a;
+        assert!(matches(apart), "an `a` apart from its quantifier");
     }
 
     #[test]

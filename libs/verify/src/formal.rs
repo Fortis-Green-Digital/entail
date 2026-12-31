@@ -276,6 +276,7 @@ pub fn formalize(
             entail_dsl::Reach {
                 quantifier: value.quantifier.clone(),
                 scope: None,
+                article: None,
             },
         )),
         Response::Member { member: value, .. } => Some((
@@ -283,6 +284,7 @@ pub fn formalize(
             entail_dsl::Reach {
                 quantifier: value.quantifier.clone(),
                 scope: None,
+                article: None,
             },
         )),
         _ => None,

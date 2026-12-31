@@ -1516,6 +1516,12 @@ impl<'a> Names<'a> {
             }
         }
         let reach = &requirement.reach;
+        // A response sets or does something for the instances it names, so
+        // `a Car shall be Busy` would leave which car to a guess.
+        if let Some((article, span)) = reach.bare_a() {
+            self.found
+                .push((file, refused_a(article, span, system, false)));
+        }
         // The response's subject needs no `where`: unless it is flagged,
         // it is the file's subject, which counts as one.
         if let Some(target) = resolved {
@@ -1565,7 +1571,7 @@ impl<'a> Names<'a> {
                         self.bind(file, &mut needs, target, name, ontology);
                     }
                     Some((Quantifier::Some | Quantifier::One, span)) => {
-                        let word = member.quantifier.as_ref().map_or("", |(q, _)| q.word());
+                        let word = member.quantifier_word().unwrap_or_default();
                         let found = Diagnostic {
                             message: format!(
                                 "a membership response sets every instance it names, so it \
@@ -1597,7 +1603,7 @@ impl<'a> Names<'a> {
             }
             Response::State(written) => {
                 if let Some((Quantifier::Some | Quantifier::One, span)) = &reach.quantifier {
-                    let word = reach.quantifier.as_ref().map_or("", |(q, _)| q.word());
+                    let word = reach.quantifier_word().unwrap_or_default();
                     let found = Diagnostic {
                         message: format!(
                             "a state response sets every instance it names, so it cannot take \
@@ -2204,6 +2210,13 @@ impl<'a> Names<'a> {
                     }
                     (PropertyKind::Action(_), argument) => {
                         let argument = argument.as_ref();
+                        // The argument is the one the action is done with.
+                        if let (Some((article @ (Article::A | Article::An), span)), Some(text)) =
+                            (&event.article, argument)
+                        {
+                            self.found
+                                .push((file, refused_a(*article, span, text, true)));
+                        }
                         let taken = (owner, property, takes);
                         let found = self.argument(file, taken, name, argument, ontology);
                         match (found, argument) {
@@ -2279,13 +2292,13 @@ impl<'a> Names<'a> {
         self.named(context, name, target, ontology);
         self.needs(file, needs, target, name, ontology);
         let kind = ontology.is_kind(target);
-        let Some((quantifier, span)) = &value.quantifier else {
+        let Some((_, span)) = &value.quantifier else {
             if kind {
                 self.bind(file, needs, target, name, ontology);
             }
             return;
         };
-        let word = quantifier.word();
+        let word = value.quantifier_word().unwrap_or_default();
         let (message, label) = if !kind {
             let message = format!("`{}` is one object, so it takes no quantifier", name.text);
             (message, format!("remove `{word}`"))
@@ -2337,7 +2350,7 @@ impl<'a> Names<'a> {
         let name = &value.name.text;
         let found = match (&value.quantifier, kinds) {
             (Some((quantifier, span)), _) if negated => {
-                let word = quantifier.word();
+                let word = value.quantifier_word().unwrap_or_default();
                 Diagnostic {
                     message: "`shall not` takes no quantifier".to_string(),
                     label: format!("remove `{word}`: `shall not` rules out every kind of `{name}`"),
@@ -2366,7 +2379,7 @@ impl<'a> Names<'a> {
                 at(&value.name, message, &label, kinds_here)
             }
             (Some((quantifier, span)), Some(_)) if state && *quantifier != Quantifier::Some => {
-                let word = quantifier.word();
+                let word = value.quantifier_word().unwrap_or_default();
                 Diagnostic {
                     message: format!(
                         "a state holds one value at a time, so `shall be {word} {name}` is never \
@@ -2521,6 +2534,34 @@ impl<'a> Names<'a> {
             (None, None) => {}
         }
         None
+    }
+}
+
+/// The diagnostic for `article`, `a` or `an`, at `span` before `name`,
+/// where it cannot say how many: before a trigger's argument, if
+/// `trigger`, or else before a response's subject.
+fn refused_a(article: Article, span: &Span, name: &Text, trigger: bool) -> Diagnostic {
+    let (word, name) = (article.word(), &name.text);
+    let (message, label) = if trigger {
+        (
+            format!(
+                "a trigger's argument is the one its action is done with, so it takes no `{word}`"
+            ),
+            format!("write `the {name}`"),
+        )
+    } else {
+        (
+            format!(
+                "a response is about the instance it binds or each one, so it takes no `{word}`"
+            ),
+            format!("write `the {name}` or `each {name}`"),
+        )
+    };
+    Diagnostic {
+        message,
+        label,
+        span: span.clone(),
+        related: Vec::new(),
     }
 }
 
@@ -3053,7 +3094,7 @@ mod tests {
         // takes a second round.
         let nested = "object Leaf {\n  on tap()\n}\n\
                       object Item {\n  on press()\n  has files: Leaf[]\n}\n\
-                      object Root {\n  heat()\n  has a?: A\n  has p: P\n}\n\
+                      object Root {\n  heat()\n  has aa?: A\n  has p: P\n}\n\
                       object A {\n  has b?: B\n  has items: Item[]\n}\n\
                       object B {\n  has items: Item[]\n  has more: Item[]\n}\n\
                       object P {\n  has loose: Loose[]\n}\n\
@@ -3069,13 +3110,13 @@ mod tests {
         // still the kind `Item` holds needs a second.
         let single = "object Leaf {\n  on tap()\n}\n\
                       object Item {\n  has files: Leaf[]\n}\n\
-                      object Root {\n  heat()\n  has a?: A\n}\n\
+                      object Root {\n  heat()\n  has aa?: A\n}\n\
                       object A {\n  has items: Item[]\n}\n";
         let spec = "subject Root\nobject Leaf\n\
                     requirement S { when Leaf.tap the Root shall heat }";
         assert_eq!(with(single, spec), [needs("Leaf")]);
         // Holders in two sibling optional components share no component.
-        let siblings = "object Root {\n  heat()\n  has a?: A\n  has b?: B\n}\n\
+        let siblings = "object Root {\n  heat()\n  has aa?: A\n  has b?: B\n}\n\
                         object A {\n  has items: Item[]\n}\n\
                         object B {\n  has items: Item[]\n}\n\
                         object Item {\n  on press()\n}\n";
@@ -3371,7 +3412,7 @@ mod tests {
 
     #[test]
     fn each_type_must_be_the_kind_its_place_needs() {
-        let src = "enum E = V\nobject O {}\nobject P { a: O\nhas b: E\nc(O)\nd: Ghost\n\
+        let src = "enum E = V\nobject O {}\nobject P { aa: O\nhas b: E\nc(O)\nd: Ghost\n\
                    has e?: V\nf(E)\nhas g: O }";
         let state = "a state group's type must be an enum; write `has` before the property \
                      for a component";
@@ -3425,7 +3466,7 @@ mod tests {
 
     #[test]
     fn reports_a_cycle_of_components_once_at_its_first_object() {
-        let src = "object A { has a: A }";
+        let src = "object A { has aa: A }";
         assert_eq!(
             shown(src, &checked(src)),
             [line(
@@ -3453,7 +3494,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].span.start, src.rfind('B').unwrap());
         // A chain into a cycle, or to an object no one has, is no cycle.
-        let src = "object B { has c: C\nhas a: A }\nobject C { has b: B }\nobject A {}";
+        let src = "object B { has c: C\nhas aa: A }\nobject C { has b: B }\nobject A {}";
         assert_eq!(checked(src).len(), 1);
         assert_eq!(
             checked("object A { has b: B }\nobject B { has c: C }\nobject C {}"),
@@ -3682,6 +3723,85 @@ mod tests {
         );
         let ghost = pair("`Ghost` is not defined", "Ghost");
         assert_eq!(brief(&src), [ghost.clone(), ghost]);
+    }
+
+    #[test]
+    fn a_is_refused_where_it_cannot_say_how_many() {
+        let car = format!(
+            "{LIFTS}subject Car\nobject Dispatcher\n\
+             requirement A {{ when Dispatcher.send a Car the Car shall be Busy }}\n\
+             requirement B {{ when arrive a Car shall be Idle }}\n\
+             requirement C {{ when arrive an Car shall tow the Car }}\n\
+             requirement D {{ while a Car is Busy when arrive the Car shall be a Idle }}"
+        );
+        let dispatch = format!(
+            "{LIFTS}subject Dispatcher\nobject Car\nobject Floor\nobject Lobby\n\
+             requirement A {{ while a Car is Idle when Floor.call the Dispatcher shall send a Car }}\n\
+             requirement B {{ while the Car is Busy the Dispatcher shall not send a Car }}\n\
+             requirement C {{ where Lobby when Floor.call the Dispatcher shall park a Lobby }}"
+        );
+        let shown = |src: &str| {
+            let found = checked(src);
+            let at = |d: &Diagnostic| {
+                (
+                    d.message.clone(),
+                    src[d.span.clone()].to_string(),
+                    d.label.clone(),
+                )
+            };
+            found.iter().map(at).collect::<Vec<_>>()
+        };
+        let row = |message: &str, at: &str, label: &str| {
+            (message.to_string(), at.to_string(), label.to_string())
+        };
+        assert_eq!(
+            shown(&car),
+            [
+                row(
+                    "a trigger's argument is the one its action is done with, so it takes no `a`",
+                    "a",
+                    "write `the Car`"
+                ),
+                row(
+                    "a response is about the instance it binds or each one, so it takes no `a`",
+                    "a",
+                    "write `the Car` or `each Car`"
+                ),
+                row(
+                    "a response is about the instance it binds or each one, so it takes no `an`",
+                    "an",
+                    "write `the Car` or `each Car`"
+                ),
+            ]
+        );
+        // A quantifier's messages quote the `a` written for it.
+        assert_eq!(
+            shown(&dispatch),
+            [
+                row(
+                    "`shall not` takes no quantifier",
+                    "a",
+                    "remove `a`: `shall not` rules out each `Car` it binds"
+                ),
+                row(
+                    "`Lobby` is one object, so it takes no quantifier",
+                    "a",
+                    "remove `a`"
+                ),
+            ]
+        );
+        let door = "object Site { has users: User[]\n has door: Door }\n\
+                    object Door { allowed: User[] }\nobject User { on grant() }\n\
+                    subject Door\nobject User\n\
+                    requirement A { when User.grant the Door shall add a User to allowed }";
+        assert_eq!(
+            shown(door),
+            [row(
+                "a membership response sets every instance it names, so it cannot take `a`",
+                "a",
+                "write `each`, or name the bound instance"
+            )]
+        );
     }
 
     #[test]
@@ -4168,7 +4288,7 @@ mod tests {
 
     #[test]
     fn a_where_in_a_cycle_is_not_flagged_again() {
-        let src = "object A { has b: B }\nobject B { has a: A }\nsubject A\n\
+        let src = "object A { has b: B }\nobject B { has aa: A }\nsubject A\n\
                    requirement R { where B the A shall not x }";
         assert_eq!(
             brief(src)
@@ -4190,7 +4310,7 @@ mod tests {
         let mut src = format!("enum {long} = V | W\nobject O {{ has o: P }}\n");
         for i in 0..200 {
             src.push_str(&format!(
-                "object P{i} {{ a: {long}\nb: {long}\nhas o: P }}\n"
+                "object P{i} {{ aa: {long}\nb: {long}\nhas o: P }}\n"
             ));
         }
         src.push_str("object P {}\n");

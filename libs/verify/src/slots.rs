@@ -273,21 +273,21 @@ mod tests {
     #[test]
     fn refuses_kinds_that_hold_each_other() {
         let found = parsed(
-            "object Root { has a: A[] }\nobject A { has b: B[] }\nobject B { has a: A[] }",
+            "object Root { has aa: A[] }\nobject A { has b: B[] }\nobject B { has aa: A[] }",
             2,
         );
         assert_eq!(found, Err(("A".to_string(), "B".to_string())));
         // A kind below them is not to blame, and a longer cycle names two
         // of its kinds.
         let found = parsed(
-            "object Root { has y: Y[] }\nobject Y { has z: Z[]\n has a: A[] }\n\
+            "object Root { has y: Y[] }\nobject Y { has z: Z[]\n has aa: A[] }\n\
              object Z { has y: Y[] }\nobject A { }",
             2,
         );
         assert_eq!(found, Err(("Y".to_string(), "Z".to_string())));
         let found = parsed(
-            "object Root { has a: A[] }\nobject A { has b: B[] }\n\
-             object B { has c: C[] }\nobject C { has a: A[] }",
+            "object Root { has aa: A[] }\nobject A { has b: B[] }\n\
+             object B { has c: C[] }\nobject C { has aa: A[] }",
             1,
         );
         assert!(matches!(&found, Err((a, c)) if a < c), "{found:?}");

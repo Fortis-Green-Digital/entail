@@ -1,9 +1,9 @@
 object Device { has d: Device }
 enum Device = X
 object A { has c: C }
-object B { has a: A }
+object B { has aa: A }
 object C { has b: B }
-object D { has a: A }
+object D { has aa: A }
 object Orphan { has g: Ghost }
 enum Spark = Lit
 object Odd { has s: Spark

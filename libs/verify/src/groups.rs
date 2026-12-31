@@ -634,12 +634,12 @@ mod tests {
         // An object in or below a cycle, which `entail check` flags, is
         // not optional, whichever object the walks start from.
         for src in [
-            "object A { has b?: B }\nobject B { has a: A\nhas c?: C }\nobject C {}",
-            "object C {}\nobject B { has a: A\nhas c?: C }\nobject A { has b?: B }",
+            "object A { has b?: B }\nobject B { has aa: A\nhas c?: C }\nobject C {}",
+            "object C {}\nobject B { has aa: A\nhas c?: C }\nobject A { has b?: B }",
         ] {
             assert_eq!(optional_of(src), (Vec::new(), Vec::new()), "{src}");
         }
-        let src = "object A { has a?: A }";
+        let src = "object A { has aa?: A }";
         assert_eq!(optional_of(src), (Vec::new(), Vec::new()));
         // Only an object's own first definition has components.
         let src = "object A { has b?: B }\nobject A { has c?: C }\nobject B {}\nobject C {}";

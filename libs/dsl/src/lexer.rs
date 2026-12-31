@@ -62,6 +62,8 @@ pub(crate) enum Token<'src> {
     #[token("to", |_| Keyword::To)]
     #[token("from", |_| Keyword::From)]
     #[token("its", |_| Keyword::Its)]
+    #[token("a", |_| Keyword::A, priority = 3)]
+    #[token("an", |_| Keyword::An)]
     Keyword(Keyword),
     #[token("{")]
     LBrace,
@@ -187,6 +189,11 @@ pub(crate) enum Keyword {
     /// Before the list `add` or `remove` names, the subject's own: `add
     /// the User to its allowed`. It means nothing.
     Its,
+    /// Before a name, at least one in a `while` state and exactly one in a
+    /// response's argument, as English reads it.
+    A,
+    /// `a` before a vowel, with the same meaning.
+    An,
 }
 
 impl Keyword {
@@ -252,6 +259,8 @@ impl Keyword {
             Self::To => "to",
             Self::From => "from",
             Self::Its => "its",
+            Self::A => "a",
+            Self::An => "an",
         }
     }
 }
@@ -297,7 +306,7 @@ mod tests {
                    if then where and or not is of within every after before for \
                    until immediately eventually always be initially object subject \
                    enum union requirement invariant has on const each some one child \
-                   descendant parent ancestor in add remove to from its";
+                   descendant parent ancestor in add remove to from its a an";
         let words: Vec<&str> = src.split_whitespace().collect();
         let tokens = lex(src);
         assert_eq!(tokens.len(), words.len());
@@ -313,7 +322,7 @@ mod tests {
     #[test]
     fn a_keyword_inside_a_longer_name_is_a_name() {
         assert_eq!(
-            lex("if-1 forecast stated online inside s itself"),
+            lex("if-1 forecast stated online inside s itself any as"),
             [
                 Token::Dashed("if-1"),
                 Token::Name("forecast"),
@@ -322,6 +331,8 @@ mod tests {
                 Token::Name("inside"),
                 Token::Name("s"),
                 Token::Name("itself"),
+                Token::Name("any"),
+                Token::Name("as"),
             ]
         );
     }

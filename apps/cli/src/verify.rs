@@ -1473,7 +1473,7 @@ mod tests {
     fn refuses_kinds_that_hold_each_other() {
         let mut files = files("");
         files[0].text =
-            "object D {\n  has a: A[]\n}\nobject A { has b: B[] }\nobject B { has a: A[] }\n"
+            "object D {\n  has aa: A[]\n}\nobject A { has b: B[] }\nobject B { has aa: A[] }\n"
                 .to_string();
         let found = verify(&files, &project(&[]), 3, &mut Z3::on_path());
         assert_eq!(

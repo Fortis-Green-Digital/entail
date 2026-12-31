@@ -201,9 +201,29 @@ pub struct Value {
     /// The quantifier before it, if any, with its span.
     pub quantifier: Option<(Quantifier, Span)>,
     /// The article before it, if any, with its span. `the` adds nothing,
-    /// so only an instance takes it.
+    /// so only an instance takes it; `a` is also the quantifier, at the
+    /// same span.
     pub article: Option<(Article, Span)>,
     pub name: Text,
+}
+
+impl Value {
+    /// The quantifier's word as written: `a` or `an` when that stands for
+    /// it.
+    pub fn quantifier_word(&self) -> Option<&'static str> {
+        written(&self.quantifier, &self.article)
+    }
+}
+
+/// The word `quantifier` was written as, given the `article` beside it.
+fn written(
+    quantifier: &Option<(Quantifier, Span)>,
+    article: &Option<(Article, Span)>,
+) -> Option<&'static str> {
+    match (quantifier, article) {
+        (Some(_), Some((article @ (Article::A | Article::An), _))) => Some(article.word()),
+        (quantifier, _) => quantifier.as_ref().map(|(q, _)| q.word()),
+    }
 }
 
 /// A word before a name that reads as English.
@@ -211,6 +231,11 @@ pub struct Value {
 pub enum Article {
     /// `the`, which means the same as the bare name.
     The,
+    /// `a`, which the parser reads as the quantifier beside it: `some` in a
+    /// `while` state and `shall be`, and `one` in a response's argument.
+    A,
+    /// `an`, the same as `a`.
+    An,
 }
 
 impl Article {
@@ -218,6 +243,8 @@ impl Article {
     pub fn word(self) -> &'static str {
         match self {
             Self::The => "the",
+            Self::A => "a",
+            Self::An => "an",
         }
     }
 }
@@ -275,6 +302,25 @@ pub struct Reach {
     pub quantifier: Option<(Quantifier, Span)>,
     /// A scope such as `child … of the Folder`.
     pub scope: Option<Scope>,
+    /// The article before it, if any, with its span: `the`, or `a`, which
+    /// in a `while` state is also the quantifier `some`, at the same span.
+    pub article: Option<(Article, Span)>,
+}
+
+impl Reach {
+    /// The quantifier's word as written, as [`Value::quantifier_word`].
+    pub fn quantifier_word(&self) -> Option<&'static str> {
+        written(&self.quantifier, &self.article)
+    }
+
+    /// The span of `a` or `an` when it stands for no quantifier, which
+    /// only a response's subject allows it to parse as.
+    pub fn bare_a(&self) -> Option<(Article, &Span)> {
+        match (&self.quantifier, &self.article) {
+            (None, Some((article @ (Article::A | Article::An), span))) => Some((*article, span)),
+            _ => None,
+        }
+    }
 }
 
 /// `child … of the Folder` and the like: where the instances are, from

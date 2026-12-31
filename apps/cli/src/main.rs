@@ -1769,27 +1769,27 @@ pub(crate) mod tests {
             "cycle",
             &[
                 TOML,
-                ("ontology/a.onto.entail", "import b"),
-                ("ontology/b.onto.entail", "import a"),
+                ("ontology/aa.onto.entail", "import b"),
+                ("ontology/b.onto.entail", "import aa"),
             ],
         );
-        // `a` comes first, so the whole project reports the cycle there.
+        // `aa` comes first, so the whole project reports the cycle there.
         let (code, report) = json(&dir, &[]);
         assert_eq!(code, ExitCode::FAILURE);
         let at_a = entry(
-            "ontology/a.onto.entail",
-            &["import cycle: `b` already depends on `a`"],
+            "ontology/aa.onto.entail",
+            &["import cycle: `b` already depends on `aa`"],
         );
         assert_eq!(
             summary(&report),
             [at_a, entry("ontology/b.onto.entail", &[])]
         );
-        // Named alone, `b` is told, though `a` is loaded and comes first.
+        // Named alone, `b` is told, though `aa` is loaded and comes first.
         let (code, report) = json(&dir, &["ontology/b.onto.entail"]);
         assert_eq!(code, ExitCode::FAILURE);
         let at_b = entry(
             "ontology/b.onto.entail",
-            &["import cycle: `a` already depends on `b`"],
+            &["import cycle: `aa` already depends on `b`"],
         );
         assert_eq!(summary(&report), [at_b]);
     }
@@ -1911,8 +1911,8 @@ pub(crate) mod tests {
             "human",
             &[
                 TOML,
-                ("ontology/a.onto.entail", "import b"),
-                ("ontology/b.onto.entail", "import a"),
+                ("ontology/aa.onto.entail", "import b"),
+                ("ontology/b.onto.entail", "import aa"),
                 ("ontology/h.onto.entail", "object H { x() }"),
                 (
                     "specs/s.spec.entail",
@@ -1937,8 +1937,8 @@ pub(crate) mod tests {
         assert_eq!(
             outline,
             [
-                "Error: import cycle: `b` already depends on `a`",
-                "╭─[ ontology/a.onto.entail:1:1 ]",
+                "Error: import cycle: `b` already depends on `aa`",
+                "╭─[ ontology/aa.onto.entail:1:1 ]",
                 "├─[ ontology/b.onto.entail:1:1 ]",
                 "Error: duplicate requirement ID `A`",
                 "╭─[ specs/t.spec.entail:3:13 ]",
@@ -1972,15 +1972,15 @@ pub(crate) mod tests {
             "clash",
             &[
                 TOML,
-                ("ontology/a.onto.entail", "object X { go() }"),
-                ("ontology/b.onto.entail", "import a\nobject X {}"),
+                ("ontology/aa.onto.entail", "object X { go() }"),
+                ("ontology/b.onto.entail", "import aa\nobject X {}"),
                 (
                     "specs/a.spec.entail",
-                    "import a\nsubject X\nrequirement A { the X shall not go }",
+                    "import aa\nsubject X\nrequirement A { the X shall not go }",
                 ),
                 (
                     "specs/b.spec.entail",
-                    "import a\nsubject X\nrequirement A { the X shall not go }",
+                    "import aa\nsubject X\nrequirement A { the X shall not go }",
                 ),
             ],
         );
@@ -1988,7 +1988,7 @@ pub(crate) mod tests {
         let duplicate = "duplicate requirement ID `A`";
         let (_, all) = json(&dir, &[]);
         let expected = [
-            entry("ontology/a.onto.entail", &[]),
+            entry("ontology/aa.onto.entail", &[]),
             entry("ontology/b.onto.entail", &[clash]),
             entry("specs/a.spec.entail", &[]),
             entry("specs/b.spec.entail", &[duplicate]),

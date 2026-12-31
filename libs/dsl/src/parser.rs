@@ -541,9 +541,12 @@ fn unshared(before: &StateCondition, value: &Text) -> Option<Diagnostic> {
     let subject = &before.subject.text;
     let lead = match (&before.reach.quantifier, &before.reach.scope) {
         (None, None) => return None,
-        (Some((quantifier, _)), None) => format!("{} {subject}", quantifier.word()),
-        (quantifier, Some(scope)) => {
-            let quantifier = quantifier.as_ref().map_or("the", |(q, _)| q.word());
+        (Some(_), None) => format!(
+            "{} {subject}",
+            before.reach.quantifier_word().unwrap_or_default()
+        ),
+        (_, Some(scope)) => {
+            let quantifier = before.reach.quantifier_word().unwrap_or("the");
             let relation = scope.relation.word();
             format!("{quantifier} {relation} {subject} of the {}", scope.of.text)
         }
@@ -720,10 +723,23 @@ where
     let the = just(keyword(Keyword::The))
         .map_with(|_, e| (Article::The, SimpleSpan::into_range(e.span())))
         .labelled(UNLISTED);
-    // `the`, which reaches no further than the name after it, or a
-    // quantifier.
-    let article =
-        choice((just(keyword(Keyword::The)).to(None), quantifier.map(Some))).labelled(UNLISTED);
+    // `a` or `an` before a name, with its span.
+    let a = select! {
+        Token::Keyword(Keyword::A) => Article::A,
+        Token::Keyword(Keyword::An) => Article::An,
+    }
+    .map_with(|article, e| (article, SimpleSpan::into_range(e.span())))
+    .labelled(UNLISTED);
+    // What may stand before a name: `the`, which reaches no further than
+    // the name, a quantifier, or `a`, which reads as `read` at its span.
+    // Each gives the quantifier and the article.
+    let lead = |read: Quantifier| {
+        choice((
+            the.map(|the| (None, Some(the))),
+            quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
+            a.map(move |(article, span)| (Some((read, span.clone())), Some((article, span)))),
+        ))
+    };
     let relation = select! {
         Token::Keyword(Keyword::Child) => Relation::Child,
         Token::Keyword(Keyword::Descendant) => Relation::Descendant,
@@ -799,17 +815,20 @@ where
             };
             (list, Some(membership))
         });
-    let state = article
+    // `a Car is Idle` says at least one car is.
+    let state = lead(Quantifier::Some)
         .or_not()
+        .map(Option::unwrap_or_default)
         .then(reached(OBJECT_NAME, Keyword::Is))
         .then_ignore(just(keyword(Keyword::Is)))
         .then(membership.or(name.labelled(VALUE_NAME).map(|value| (value, None))))
         .then(time.labelled(UNLISTED).or_not())
         .map(
-            |(((quantifier, (subject, scope)), (value, membership)), time)| {
+            |((((quantifier, article), (subject, scope)), (value, membership)), time)| {
                 let reach = Reach {
-                    quantifier: quantifier.flatten(),
+                    quantifier,
                     scope,
+                    article,
                 };
                 (
                     StateCondition {
@@ -837,12 +856,19 @@ where
     // Car`. A response starts with `the` or a quantifier, so a name here
     // is the argument, unless `shall` follows it: then it is a response,
     // which lacks `the` when the name is bare, reported at the name.
-    let argument = the.or_not().then(name.labelled(ARGUMENT_NAME)).and_is(
-        the.or_not()
-            .then(name)
-            .then(just(keyword(Keyword::Shall)))
-            .not(),
-    );
+    // `a` is reported after parsing, since a trigger's argument is the
+    // one the action is done with.
+    let argument = the
+        .or(a)
+        .or_not()
+        .then(name.labelled(ARGUMENT_NAME))
+        .and_is(
+            the.or(a)
+                .or_not()
+                .then(name)
+                .then(just(keyword(Keyword::Shall)))
+                .not(),
+        );
     let event_name = name
         .labelled(EVENT_NAME)
         .then(
@@ -906,7 +932,7 @@ where
                 }
             }),
         at(Keyword::While)
-            .then(state.clone())
+            .then(state)
             .then(
                 and.ignore_then(choice((
                     state.map(|(state, time)| (Stated::Full(Box::new(state)), time)),
@@ -960,24 +986,17 @@ where
             }),
     ))
     .labelled(CONDITION);
+    // The value of `shall be`, where `a` reads as `some`: a state holds
+    // one value at a time, so the two agree.
     let value = |label| {
-        quantifier
-            .labelled(UNLISTED)
-            .or_not()
-            .then(name.labelled(label))
-            .map(|(quantifier, name)| Value {
-                quantifier,
-                article: None,
-                name,
-            })
-    };
-    // What an action takes or an `add` or `remove` names: `the User`, or
-    // with a quantifier; `the` may be left out, as before a state's
-    // subject. The check flags `the` before a value.
-    let instance = |label| {
         choice((
-            the.map(|the| (None, Some(the))),
             quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
+            a.map(|(article, span)| {
+                (
+                    Some((Quantifier::Some, span.clone())),
+                    Some((article, span)),
+                )
+            }),
         ))
         .or_not()
         .map(Option::unwrap_or_default)
@@ -988,49 +1007,76 @@ where
             name,
         })
     };
+    // What an action takes or an `add` or `remove` names: `the User`, or
+    // with a quantifier; `the` may be left out, as before a state's
+    // subject. The check flags `the` before a value. `a Car` is exactly
+    // one, as "the Dispatcher shall send a car" reads.
+    let instance = |label| {
+        lead(Quantifier::One)
+            .or_not()
+            .map(Option::unwrap_or_default)
+            .then(name.labelled(label))
+            .map(|((quantifier, article), name)| Value {
+                quantifier,
+                article,
+                name,
+            })
+    };
     // `the System shall not? action Value?`, or `be Value` for the
     // action, then a timing, which `untimed` reports, and a note. Labels list only the action name
-    // after `shall`, the form most requirements take.
-    let response = just(keyword(Keyword::The))
-        .to(None)
-        .or(quantifier.labelled(UNLISTED).map(Some))
-        .then(reached(SUBJECT_NAME, Keyword::Shall))
-        .map(|(quantifier, (system, scope))| (system, Reach { quantifier, scope }))
-        .then_ignore(just(keyword(Keyword::Shall)))
-        .then(at(Keyword::Not).labelled(UNLISTED).or_not())
-        .then(choice((
-            just(keyword(Keyword::Be))
-                .labelled(UNLISTED)
-                .ignore_then(value(VALUE_NAME))
-                .map(Response::State),
-            // `add the User to allowed`, or `remove … from`.
-            choice((
-                at(Keyword::Add)
-                    .then(instance(OBJECT_NAME))
-                    .then_ignore(just(keyword(Keyword::To)))
-                    .map(|(verb, member)| (true, verb, member)),
-                at(Keyword::Remove)
-                    .then(instance(OBJECT_NAME))
-                    .then_ignore(just(keyword(Keyword::From)))
-                    .map(|(verb, member)| (false, verb, member)),
-            ))
+    // after `shall`, the form most requirements take. `a` before the
+    // system is reported after parsing, so it stands for no quantifier.
+    // Its `the` is listed, so a broken body says what may start it.
+    let response = choice((
+        just(keyword(Keyword::The))
+            .map_with(|_, e| (None, Some((Article::The, SimpleSpan::into_range(e.span()))))),
+        quantifier.labelled(UNLISTED).map(|q| (Some(q), None)),
+        a.map(|a| (None, Some(a))),
+    ))
+    .then(reached(SUBJECT_NAME, Keyword::Shall))
+    .map(|((quantifier, article), (system, scope))| {
+        let reach = Reach {
+            quantifier,
+            scope,
+            article,
+        };
+        (system, reach)
+    })
+    .then_ignore(just(keyword(Keyword::Shall)))
+    .then(at(Keyword::Not).labelled(UNLISTED).or_not())
+    .then(choice((
+        just(keyword(Keyword::Be))
             .labelled(UNLISTED)
-            // `its allowed`: the list is always the subject's own.
-            .then_ignore(just(keyword(Keyword::Its)).labelled(UNLISTED).or_not())
-            .then(name.labelled(PROPERTY_NAME))
-            .map(|((add, verb, member), list)| Response::Member {
-                add,
-                verb,
-                member,
-                list,
-            }),
-            name.labelled(ACTION_NAME)
-                .then(instance(ARGUMENT_NAME).or_not())
-                .map(|(action, object)| Response::Action { action, object }),
-        )))
-        .then(time.labelled(UNLISTED).or_not())
-        .then(note.labelled(UNLISTED).or_not())
-        .then(time.labelled(UNLISTED).or_not());
+            .ignore_then(value(VALUE_NAME))
+            .map(Response::State),
+        // `add the User to allowed`, or `remove … from`.
+        choice((
+            at(Keyword::Add)
+                .then(instance(OBJECT_NAME))
+                .then_ignore(just(keyword(Keyword::To)))
+                .map(|(verb, member)| (true, verb, member)),
+            at(Keyword::Remove)
+                .then(instance(OBJECT_NAME))
+                .then_ignore(just(keyword(Keyword::From)))
+                .map(|(verb, member)| (false, verb, member)),
+        ))
+        .labelled(UNLISTED)
+        // `its allowed`: the list is always the subject's own.
+        .then_ignore(just(keyword(Keyword::Its)).labelled(UNLISTED).or_not())
+        .then(name.labelled(PROPERTY_NAME))
+        .map(|((add, verb, member), list)| Response::Member {
+            add,
+            verb,
+            member,
+            list,
+        }),
+        name.labelled(ACTION_NAME)
+            .then(instance(ARGUMENT_NAME).or_not())
+            .map(|(action, object)| Response::Action { action, object }),
+    )))
+    .then(time.labelled(UNLISTED).or_not())
+    .then(note.labelled(UNLISTED).or_not())
+    .then(time.labelled(UNLISTED).or_not());
 
     let import = just(keyword(Keyword::Import))
         .ignore_then(module.labelled(MODULE_NAME))
@@ -1872,7 +1918,7 @@ mod tests {
 
         for (src, message) in [
             (
-                "#[note = \"x\"]\nimport a",
+                "#[note = \"x\"]\nimport aa",
                 "this attribute describes only a definition, requirement, or invariant",
             ),
             (
@@ -2492,9 +2538,9 @@ mod tests {
 
     #[test]
     fn an_import_after_a_requirement_is_kept_but_flagged() {
-        let src = "import a\nrequirement A-1 { the H shall go }\nimport b\nimport c";
+        let src = "import aa\nrequirement A-1 { the H shall go }\nimport b\nimport c";
         let (spec, diagnostics) = parse(src);
-        assert_eq!(modules(&spec), ["a", "b", "c"]);
+        assert_eq!(modules(&spec), ["aa", "b", "c"]);
         assert_eq!(flagged(src, &diagnostics), ["import b", "import c"]);
         assert_eq!(diagnostics[0].message, "imports must come first in a file");
         assert_eq!(
@@ -2563,9 +2609,9 @@ mod tests {
     fn diagnostics_come_in_source_order() {
         // The order check runs after parsing, so its diagnostic for the
         // import must be sorted in among the parser's own.
-        let src = "requirement A-1 { the H shall go }\nimport a\nrequirement A-2 { oops }";
+        let src = "requirement A-1 { the H shall go }\nimport aa\nrequirement A-2 { oops }";
         let (_, diagnostics) = parse(src);
-        assert_eq!(flagged(src, &diagnostics), ["import a", "oops"]);
+        assert_eq!(flagged(src, &diagnostics), ["import aa", "oops"]);
     }
 
     /// The plan's ontology example, which uses every definition kind.
@@ -2971,6 +3017,68 @@ union Item = Folder | File
             assert_eq!(flagged(src, &found), [at], "{src}");
             assert!(!found[0].label.contains("`,`"), "{found:?}");
         }
+    }
+
+    #[test]
+    fn a_reads_as_some_in_a_condition_and_one_in_a_response() {
+        let src = "requirement A { while a Car is Idle when Bank.send a Car \
+                   a Car shall send an Car }";
+        let req = one(src);
+        let spans: Vec<Span> = src.match_indices(" a").map(|(i, _)| i + 1..i + 2).collect();
+        let reach = &req.states[0].reach;
+        assert_eq!(
+            (reach.quantifier.clone(), reach.article.clone()),
+            (
+                Some((Quantifier::Some, spans[0].clone())),
+                Some((Article::A, spans[0].clone()))
+            )
+        );
+        assert_eq!(reach.quantifier_word(), Some("a"));
+        // The trigger's argument and the response's subject keep `a` with
+        // no quantifier, for the check to report.
+        let Some(Trigger::When(event)) = &req.trigger else {
+            panic!("{:?}", req.trigger);
+        };
+        assert_eq!(event.article, Some((Article::A, spans[1].clone())));
+        assert_eq!(
+            (req.reach.quantifier.clone(), req.reach.bare_a()),
+            (None, Some((Article::A, &spans[2])))
+        );
+        let Response::Action { object, .. } = &req.response else {
+            panic!("{:?}", req.response);
+        };
+        let object = object.as_ref().unwrap();
+        let an = src.find("an Car").unwrap()..src.find("an Car").unwrap() + 2;
+        assert_eq!(
+            (object.quantifier.clone(), object.quantifier_word()),
+            (Some((Quantifier::One, an)), Some("an"))
+        );
+        // A state holds one value, so `shall be a` reads as `some`, and an
+        // `add` member as `one`, which the check reports.
+        let src = "requirement A { when e the T shall be a Faulted }";
+        let Response::State(value) = &one(src).response else {
+            panic!("{src}");
+        };
+        assert_eq!(
+            value.quantifier.as_ref().map(|q| q.0),
+            Some(Quantifier::Some)
+        );
+        let src = "requirement A { when e the Door shall add a User to allowed }";
+        let Response::Member { member, .. } = &one(src).response else {
+            panic!("{src}");
+        };
+        assert_eq!(
+            member.quantifier.as_ref().map(|q| q.0),
+            Some(Quantifier::One)
+        );
+        // `where` names an optional object, which `a` cannot.
+        let src = "requirement A { where a Display the T shall x }";
+        let found = broken(src);
+        assert_eq!(flagged(src, &found), ["a"]);
+        assert_eq!(
+            found[0].message,
+            "expected a name, found the reserved word `a`"
+        );
     }
 
     #[test]

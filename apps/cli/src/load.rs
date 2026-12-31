@@ -553,12 +553,12 @@ mod tests {
         let dir = tree(
             "load",
             &[
-                ("ontology/a.onto.entail", "import b\nimport hvac.c"),
+                ("ontology/aa.onto.entail", "import b\nimport hvac.c"),
                 ("ontology/b.onto.entail", "import hvac.c\nimport missing"),
-                ("ontology/hvac/c.onto.entail", "import a"),
+                ("ontology/hvac/c.onto.entail", "import aa"),
                 ("ontology/bad.onto.entail", ""),
                 ("ontology/unused.onto.entail", ""),
-                ("specs/s.spec.entail", "import a\nimport bad"),
+                ("specs/s.spec.entail", "import aa\nimport bad"),
                 ("specs/t.entail", "import unused"),
             ],
         );
@@ -592,14 +592,14 @@ mod tests {
                 "ontology/hvac/c.onto.entail",
                 "specs/s.spec.entail",
                 "specs/t.entail",
-                "ontology/a.onto.entail",
+                "ontology/aa.onto.entail",
                 "ontology/b.onto.entail",
             ]
         );
         let modules: Vec<Option<&str>> = files.iter().map(|f| f.module.as_deref()).collect();
         assert_eq!(
             modules,
-            [None, Some("hvac.c"), None, None, Some("a"), Some("b")]
+            [None, Some("hvac.c"), None, None, Some("aa"), Some("b")]
         );
         let roles: Vec<Option<Role>> = files.iter().map(|f| f.role).collect();
         let (o, s) = (Some(Role::Ontology), Some(Role::Spec));
