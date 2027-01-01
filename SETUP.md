@@ -103,7 +103,7 @@ An Amp runner (`amp --no-tui`) keeps the `PATH` of the shell that started it, so
 
 ## 5. Install D2, for the docs' diagrams
 
-Only `site/scripts/render-diagrams.sh` needs D2, to redraw the diagrams in the user docs; building and testing entail don't. It pins D2 0.12.1, because D2 changes its layouts between releases. This block downloads D2's release build for your machine, checks it against a pinned SHA-256, and installs it into `~/.local/bin`:
+Only `site/scripts/render-diagrams.sh` needs D2, to redraw the diagrams in the user docs; building and testing entail don't. It pins D2 0.12.2, because D2 changes its layouts between releases. This block downloads D2's release build for your machine, checks it against a pinned SHA-256, and installs it into `~/.local/bin`:
 
 ```sh copy Copy D2 Install
 (
@@ -111,25 +111,25 @@ set -eu
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     D2_OS=linux-amd64
-    D2_SHA=a8f0d81ba6f9899ea077abdb50e8dde210de012c0f9234ae1d1aee15e6165bfe ;;
+    D2_SHA=27655339b1e04f793376067a4da81e72fc8b1ac3a215831b1cfb2c0916eff45f ;;
   Linux-aarch64)
     D2_OS=linux-arm64
-    D2_SHA=015aaff15a5ca8ef44d16434584a4bff654d0919b9785770fbcd124fa27fcf83 ;;
+    D2_SHA=71432777d55db3cfedb28040cb3948ac83d84e15614e02a2579caa89568b814b ;;
   Darwin-x86_64)
     D2_OS=macos-amd64
-    D2_SHA=492cc3f312301f338583626b6e08196caf722220181ba2388d13c3416194bda4 ;;
+    D2_SHA=9c3ccc99fc4160dcd3cf9e8b983adf048e14a273b3c0636fd34e987aec80e154 ;;
   Darwin-arm64)
     D2_OS=macos-arm64
-    D2_SHA=270f6e202b70d0e458bfedabc5dacf4a223d9863937684e6f01bf22816996a73 ;;
+    D2_SHA=91b40b0e5316b5cad99283795a2c5f8a05de6efaecc177cec244f89f62319591 ;;
   *) echo "no d2 build for $(uname -sm)" >&2; exit 1 ;;
 esac
 tmp=$(mktemp -d)
-curl -fsSL -o "$tmp/d2.tar.gz" "https://github.com/d2lang/d2/releases/download/v0.12.1/d2-v0.12.1-$D2_OS.tar.gz"
+curl -fsSL -o "$tmp/d2.tar.gz" "https://github.com/d2lang/d2/releases/download/v0.12.2/d2-v0.12.2-$D2_OS.tar.gz"
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 echo "$D2_SHA  $tmp/d2.tar.gz" | $sum --check --quiet
 tar xzf "$tmp/d2.tar.gz" -C "$tmp"
 mkdir -p "$HOME/.local/bin"
-install -m 755 "$tmp/d2-v0.12.1/bin/d2" "$HOME/.local/bin/"
+install -m 755 "$tmp/d2-v0.12.2/bin/d2" "$HOME/.local/bin/"
 rm -rf "$tmp"
 )
 ```
@@ -139,7 +139,7 @@ rm -rf "$tmp"
 ```sh
 z3 --version      # Z3 version 5.5.0 - 64 bit ...
 which z3          # .../.local/bin/z3
-d2 --version      # v0.12.1, if you installed it
+d2 --version      # v0.12.2, if you installed it
 ```
 
 Then, from the repository root:

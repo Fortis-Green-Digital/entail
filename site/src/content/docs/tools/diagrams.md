@@ -20,7 +20,7 @@ entail diagram --solve
 d2 diagrams/ontology.d2
 ```
 
-`entail diagram` checks the project as `entail check` does and stops if that finds a problem. Then it writes the D2 files into `diagrams/`, or the folder `--out` names, and prints each path. `d2` renders one file to an SVG beside it; `d2 --watch` redraws it in a browser as the file changes. D2 0.12.1 rendered the diagrams on this page, and other D2 releases may lay them out differently. `--solve` runs Z3 as [`entail verify`](/verify/overview/) does; without it, entail needs no solver. The [command line reference](/reference/cli/#entail-diagram) lists every option.
+`entail diagram` checks the project as `entail check` does and stops if that finds a problem. Then it writes the D2 files into `diagrams/`, or the folder `--out` names, and prints each path. `d2` renders one file to an SVG beside it; `d2 --watch` redraws it in a browser as the file changes. D2 0.12.2 rendered the diagrams on this page, and other D2 releases may lay them out differently. `--solve` runs Z3 as [`entail verify`](/verify/overview/) does; without it, entail needs no solver. The [command line reference](/reference/cli/#entail-diagram) lists every option.
 
 ## The ontology diagram
 

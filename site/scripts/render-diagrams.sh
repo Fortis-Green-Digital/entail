@@ -6,7 +6,7 @@
 # libs/verify formalizes requirements or answers can_move, or how the CLI
 # scopes a product; nothing in npm, Cargo, or the hook runs it.
 #
-# It needs z3 5.5.0 and D2 0.12.1 on PATH, as SETUP.md installs them, and
+# It needs z3 5.5.0 and D2 0.12.2 on PATH, as SETUP.md installs them, and
 # refuses any other: another Z3 can find other steps, which changes the
 # requirements on each label, and another D2 lays the diagrams out
 # differently. It ignores ENTAIL_Z3 and D2's environment variables for the
@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 Z3_VERSION="Z3 version 5.5.0"
-D2_VERSION=v0.12.1
+D2_VERSION=v0.12.2
 if [[ "$(z3 --version 2>/dev/null)" != "$Z3_VERSION "* ]]; then
   echo "error: render-diagrams.sh needs z3 5.5.0 on PATH; SETUP.md says how to install it" >&2
   exit 1
