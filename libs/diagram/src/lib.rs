@@ -9,6 +9,8 @@
 //! same groups with only the moves a solver finds some step can make,
 //! with every requirement holding, and greys out the values no state that
 //! meets the invariants holds.
+//! [`project::diagrams`] draws every diagram of a whole project, scoping
+//! each product as `entail verify` does.
 //!
 //! Every name is written as a quoted D2 key, so a name such as `label` or
 //! `shutDown` stays a name and never a D2 keyword.
@@ -23,6 +25,7 @@
 extern crate alloc;
 
 mod ontology;
+pub mod project;
 mod states;
 mod steps;
 

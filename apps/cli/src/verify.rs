@@ -7,7 +7,7 @@ use std::fmt::Display;
 
 use entail_verify::Solver;
 use entail_verify::project::Product;
-pub use entail_verify::project::{Outcome, Scope, Severity, Verified, products, read, scope};
+pub use entail_verify::project::{Outcome, Severity, Verified};
 
 use crate::config::Project;
 use crate::load::File;
