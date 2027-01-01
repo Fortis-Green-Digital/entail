@@ -25,6 +25,7 @@ import { type Diagnostic, lintGutter, setDiagnostics } from '@codemirror/lint';
 import type { HighlighterCore } from 'shiki/core';
 import { check, type Checked, type File } from './checker';
 import { type Diagram, type Drawing, draw, render } from './diagrams';
+import { type Chosen, chosen, dropped, fits, projectLimit, read, save, zip } from './transfer';
 import { Cancelled, drawMoves, type Finding, type Related, type Report, type Run, unavailable, verify } from './verifier';
 
 interface Example {
@@ -86,6 +87,14 @@ const fileName = element<HTMLInputElement>('file-name');
 const fileSuffix = element('file-suffix');
 const fileError = element('file-error');
 const fileOk = element<HTMLButtonElement>('file-ok');
+const sidebar = element('sidebar');
+const uploadFilesButton = element<HTMLButtonElement>('upload-files');
+const uploadFolderButton = element<HTMLButtonElement>('upload-folder');
+const filesInput = element<HTMLInputElement>('files-input');
+const folderInput = element<HTMLInputElement>('folder-input');
+const downloadProject = element<HTMLButtonElement>('download-project');
+const downloadFile = element<HTMLButtonElement>('download-file');
+const transferStatus = element('transfer-status');
 
 let example = examples[0];
 /** The project's files now, sorted, as the build sorts an example's. */
@@ -541,7 +550,11 @@ function renderFileBar() {
 	newFileButton.title = why ?? 'Add an ontology or spec file to this project';
 	renameButton.title = why ?? `Rename ${current}`;
 	deleteButton.title = why ?? `Delete ${current}`;
-	for (const button of [newFileButton, renameButton, deleteButton]) button.disabled = why !== undefined;
+	uploadFilesButton.title = why ?? 'Add .entail files, entail.toml, or a zip; or drop them, or a folder, on the file list';
+	uploadFolderButton.title = why ?? 'Add a project folder, or any folder of .entail files';
+	downloadFile.title = `Download ${current}`;
+	const locked = [newFileButton, renameButton, deleteButton, uploadFilesButton, uploadFolderButton];
+	for (const button of locked) button.disabled = why !== undefined;
 }
 
 /** A list item that opens `path` at `shown` when clicked. */
@@ -1027,13 +1040,97 @@ function reshaped() {
 	schedule();
 }
 
+/**
+ * Adds `files`, replacing any at the same paths, with what was checked or
+ * found in those, and opens the open file again if it was replaced, else
+ * the first added.
+ */
+function addFiles(files: File[]) {
+	const added = files.map((f) => f.path);
+	for (const { path, text } of files) {
+		states.set(path, makeState(path, text));
+		results.delete(path);
+		findings.delete(path);
+	}
+	paths = [...new Set([...paths, ...added])].sort(byPath);
+	const reopen = added.includes(current) ? current : added[0];
+	// So `open` does not keep the replaced file's state over the new one.
+	if (added.includes(current)) current = '';
+	if (reopen) open(reopen);
+	reshaped();
+}
+
 /** Adds an empty file at `path` and opens it. */
 function add(path: string) {
-	states.set(path, makeState(path, ''));
-	paths = [...paths, path].sort(byPath);
-	open(path);
-	reshaped();
+	addFiles([{ path, text: '' }]);
 	view.focus();
+}
+
+/** Shows what an upload or download did, with each name in backticks as code. */
+function tell(lines: string[]) {
+	transferStatus.replaceChildren(
+		...lines.map((line) => {
+			const item = document.createElement('li');
+			item.append(...inline(line));
+			return item;
+		}),
+	);
+}
+
+/** `path` under a name no file has, as `specs/door_2.spec.entail` for `specs/door.spec.entail`. */
+function fresh(path: string, taken: Set<string>): string {
+	const end = ['.onto.entail', '.spec.entail', '.entail', '.toml'].find((e) => path.endsWith(e)) ?? '';
+	const stem = path.slice(0, path.length - end.length);
+	for (let n = 2; ; n += 1) {
+		const name = `${stem}_${n}${end}`;
+		if (!taken.has(name)) return name;
+	}
+}
+
+/** Adds the project files in `chosen`, asking what to do with any that clash. */
+async function upload(files: Chosen[]) {
+	const why = busy();
+	if (why) {
+		tell([why]);
+		return;
+	}
+	if (files.length === 0) return;
+	const { files: incoming, skipped } = await read(files);
+	const lines = skipped.map((reason) => `Left out: ${reason}.`);
+	// A file already here with the same text needs nothing.
+	const changed = incoming.filter((f) => !(paths.includes(f.path) && textOf(f.path) === f.text));
+	const clashes = changed.filter((f) => paths.includes(f.path));
+	let replace = true;
+	if (clashes.length > 0) {
+		const names = clashes.map((f) => f.path).join(', ');
+		const these = clashes.length === 1 ? 'a file at that path' : 'files at those paths';
+		replace = confirm(
+			`This project already has ${these}: ${names}.\n\nOK replaces ${clashes.length === 1 ? 'it' : 'them'}. Cancel keeps both, adding the uploaded ${clashes.length === 1 ? 'file under a new name' : 'files under new names'}.`,
+		);
+	}
+	const taken = new Set([...paths, ...changed.map((f) => f.path)]);
+	const adding: File[] = [];
+	for (const file of changed) {
+		if (replace || !paths.includes(file.path)) adding.push(file);
+		else if (file.path === SETTINGS) lines.push('Kept this project\'s `entail.toml`: a project has only one.');
+		else {
+			const path = fresh(file.path, taken);
+			taken.add(path);
+			adding.push({ ...file, path });
+		}
+	}
+	const kept = currentFiles().filter((f) => !adding.some((a) => a.path === f.path));
+	if (!fits([...kept, ...adding])) {
+		tell([`Nothing added: the project would hold over ${projectLimit}, more than this browser keeps.`, ...lines]);
+		return;
+	}
+	if (adding.length > 0) addFiles(adding);
+	const count = adding.length === 1 ? '1 file' : `${adding.length} files`;
+	const same = incoming.length - changed.length;
+	const unchanged = same > 0 ? `; ${same === 1 ? '1 was' : `${same} were`} here already, unchanged` : '';
+	if (adding.length > 0) lines.unshift(`Added ${count}${unchanged}.`);
+	else if (same > 0) lines.unshift('Nothing added: the project already has these files, unchanged.');
+	tell(lines);
 }
 
 /**
@@ -1107,6 +1204,7 @@ function choose(name: string) {
 	window.history.replaceState(null, '', `#${example.name}`);
 	clearVerify();
 	clearDiagrams();
+	transferStatus.replaceChildren();
 	const files = stored(example) ?? example.files;
 	paths = files.map((f) => f.path).sort(byPath);
 	states = new Map(files.map((f) => [f.path, makeState(f.path, f.text)]));
@@ -1159,6 +1257,38 @@ reset.addEventListener('click', () => {
 });
 
 newFileButton.addEventListener('click', () => ask());
+uploadFilesButton.addEventListener('click', () => filesInput.click());
+uploadFolderButton.addEventListener('click', () => folderInput.click());
+for (const input of [filesInput, folderInput]) {
+	input.addEventListener('change', async () => {
+		const files = input.files ? chosen(input.files) : [];
+		// So choosing the same files again fires another change.
+		input.value = '';
+		await upload(files);
+	});
+}
+sidebar.addEventListener('dragover', (event) => {
+	if (!event.dataTransfer?.types.includes('Files')) return;
+	event.preventDefault();
+	event.dataTransfer.dropEffect = busy() ? 'none' : 'copy';
+	sidebar.classList.add('dropping');
+});
+sidebar.addEventListener('dragleave', (event) => {
+	if (!sidebar.contains(event.relatedTarget as Node | null)) sidebar.classList.remove('dropping');
+});
+sidebar.addEventListener('drop', async (event) => {
+	if (!event.dataTransfer?.types.includes('Files')) return;
+	event.preventDefault();
+	sidebar.classList.remove('dropping');
+	await upload(await dropped(event.dataTransfer));
+});
+downloadFile.addEventListener('click', () => {
+	save(current.slice(current.lastIndexOf('/') + 1), textOf(current), 'text/plain');
+});
+downloadProject.addEventListener('click', () => {
+	save(`${example.name}.zip`, zip(example.name, currentFiles()), 'application/zip');
+	tell([`Downloaded \`${example.name}.zip\`. Unzip it and run \`entail check\` in its folder.`]);
+});
 renameButton.addEventListener('click', () => ask(current));
 deleteButton.addEventListener('click', () => {
 	const own = example.files.some((f) => f.path === current);

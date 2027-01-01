@@ -77,13 +77,21 @@ const docs = 'https://entail.fgdlabs.com';
 				<button id="reset" type="button" title="Discard your changes, and the files you added">Reset example</button>
 			</div>
 			<div class="workspace">
-				<div class="sidebar">
+				<div id="sidebar" class="sidebar">
 					<nav id="files" aria-label="Files"></nav>
-					<button id="new-file" type="button">New file</button>
+					<div class="sidebar-actions">
+						<button id="new-file" type="button">New file</button>
+						<button id="download-project" type="button" title="Download this project as a zip">Download .zip</button>
+						<button id="upload-files" type="button">Upload files</button>
+						<button id="upload-folder" type="button">Upload folder</button>
+					</div>
+					<input id="files-input" type="file" multiple accept=".entail,.toml,.zip" hidden />
+					<input id="folder-input" type="file" webkitdirectory hidden />
 				</div>
 				<div class="pane">
 					<div class="file-bar">
 						<span id="file-path"></span>
+						<button id="download-file" type="button">Download</button>
 						<button id="rename" type="button">Rename</button>
 						<button id="delete" type="button">Delete</button>
 					</div>
@@ -95,6 +103,7 @@ const docs = 'https://entail.fgdlabs.com';
 					<div id="code"></div>
 				</div>
 			</div>
+			<ul id="transfer-status" class="transfer" aria-live="polite"></ul>
 			<div class="results">
 				<section class="check" aria-live="polite">
 					<h2 id="check-status">Loading the checker…</h2>
@@ -152,6 +161,8 @@ const docs = 'https://entail.fgdlabs.com';
 				name, or press F12 on it, to go to its definition. Diagrams are what <code>entail diagram</code> writes,
 				drawn by D2 0.12.2; the first downloads D2, about 4 MB, and the possible moves ask z3, with the instances and
 				time per query that verify takes.
+				Upload <code>.entail</code> files, a folder, or a zip, or drop them on the file list; Download .zip saves the
+				project as a folder <code>entail check</code> reads.
 				<span id="kept">{' '}Your edits, and the files you add, stay in this browser until you reset the example.</span>
 			</p>
 			<p class="hint">
@@ -344,9 +355,29 @@ const docs = 'https://entail.fgdlabs.com';
 		padding: 0.5rem 0;
 		overflow-y: auto;
 	}
-	#new-file {
-		margin: 0.5rem 0.75rem;
+	.sidebar.dropping {
+		outline: 2px dashed var(--accent);
+		outline-offset: -2px;
+	}
+	.sidebar-actions {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 0.4rem;
+		padding: 0.5rem 0.75rem;
+	}
+	.sidebar-actions button {
+		font-size: 0.8rem;
+		padding: 0.25rem 0.4rem;
+	}
+	.transfer {
+		margin: -0.25rem 0 0;
+		padding: 0;
+		list-style: none;
 		font-size: 0.85rem;
+		color: var(--muted);
+	}
+	.transfer:empty {
+		display: none;
 	}
 	.file-bar {
 		display: flex;
@@ -678,9 +709,10 @@ const docs = 'https://entail.fgdlabs.com';
 			flex-wrap: wrap;
 			max-height: 7rem;
 		}
-		#new-file {
+		.sidebar-actions {
 			flex: none;
-			margin: 0.35rem 0.5rem;
+			grid-template-columns: 1fr;
+			padding: 0.35rem 0.5rem;
 		}
 		#files .folder {
 			display: none;
