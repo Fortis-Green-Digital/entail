@@ -834,13 +834,7 @@ fn check_group(group: &Group, cwd: &Path, open: &Open, found: &mut Found) {
     }
     for file in loaded.unknown {
         let path = found.files[file].path.clone();
-        let (message, label) = load::unknown_role(&path);
-        let diagnostics = Vec::from([Diagnostic {
-            message,
-            label,
-            span: 0..0,
-            related: Vec::new(),
-        }]);
+        let diagnostics = Vec::from([entail_check::unknown_role(&path)]);
         let links = Vec::new();
         let outcome = Outcome::Checked {
             file,

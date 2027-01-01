@@ -302,7 +302,6 @@ function makeState(path: string, text: string): EditorState {
 			keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
 			EditorView.lineWrapping,
 			highlighting(settings ? 'toml' : 'entail'),
-			settings ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
 			definitionClicks,
 			changes,
 			theme,

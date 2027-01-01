@@ -8,13 +8,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use entail_check::Role;
+use entail_check::{ONTOLOGY, Role};
 use entail_dsl::Diagnostic;
-
-/// The extension of an ontology file.
-const ONTOLOGY: &str = ".onto.entail";
-/// The extension of a spec file.
-const SPEC: &str = ".spec.entail";
 
 /// A file read from disk, or from an editor's unsaved text.
 pub struct File {
@@ -91,31 +86,6 @@ pub fn shown(cwd: &Path, path: &Path) -> String {
     shown.display().to_string()
 }
 
-/// The role a file's name gives it.
-pub fn role(path: &Path) -> Option<Role> {
-    let name = path.file_name()?.to_str()?;
-    if name.ends_with(ONTOLOGY) {
-        Some(Role::Ontology)
-    } else if name.ends_with(SPEC) {
-        Some(Role::Spec)
-    } else {
-        None
-    }
-}
-
-/// What to say about a file whose name gives it no role, as a message and a
-/// label.
-pub fn unknown_role(path: &str) -> (String, String) {
-    let name = Path::new(path)
-        .file_name()
-        .map_or(path.into(), |n| n.to_string_lossy());
-    let stem = name.strip_suffix(".entail").unwrap_or(&name);
-    (
-        format!("`{name}` does not say whether it holds definitions or requirements"),
-        format!("rename it `{stem}{ONTOLOGY}` for definitions or `{stem}{SPEC}` for requirements"),
-    )
-}
-
 /// Every `.entail` file under `roots`, sorted, without following symlinks
 /// below a root, and each folder that could not be read, with the error. A
 /// root that does not exist holds nothing.
@@ -152,33 +122,6 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
     (found.into_iter().collect(), unreadable)
 }
 
-/// The module name of the file at `relative`, a path under an ontology
-/// root, such as `hvac.sensors` for `hvac/sensors.onto.entail`. `None` when
-/// a part holds a `.` or is not a name an import can write, such as one
-/// with `-` in it or a keyword, because no import could name it.
-fn module_name(relative: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for part in relative.iter() {
-        parts.push(part.to_str()?);
-    }
-    let last = parts.last_mut()?;
-    *last = last.strip_suffix(ONTOLOGY)?;
-    if parts
-        .iter()
-        .any(|part| part.is_empty() || part.contains('.'))
-    {
-        return None;
-    }
-    let module = parts.join(".");
-    // The parser decides what an import can write, so the two never drift.
-    let (spec, diagnostics) = entail_dsl::parse(&format!("import {module}"));
-    let written = spec
-        .imports
-        .first()
-        .map(|import| import.module.text.as_str());
-    (diagnostics.is_empty() && written == Some(module.as_str())).then_some(module)
-}
-
 /// The ontology file `module` names under the first root that has it. Every
 /// folder on the way and the file itself must be real, not symlinks, as
 /// [`discover`] would find them.
@@ -200,31 +143,16 @@ fn resolve(roots: &[PathBuf], module: &str) -> Option<PathBuf> {
 /// Why no import can name the ontology file at `canonical`, given the
 /// ontology `roots`, or its module name.
 fn naming(canonical: &Path, roots: &[PathBuf]) -> Result<String, Diagnostic> {
-    let name = canonical
-        .file_name()
-        .map_or("".into(), |n| n.to_string_lossy());
-    let problem = |message: String, label: &str| Diagnostic {
-        message,
-        label: label.to_string(),
-        span: 0..0,
-        related: Vec::new(),
-    };
     let Some(relative) = roots
         .iter()
         .find_map(|root| canonical.strip_prefix(root).ok())
     else {
-        return Err(problem(
-            format!("`{name}` is not in an ontology folder, so no import can name it"),
-            "move it under a folder that `[paths] ontology` lists",
-        ));
+        return Err(entail_check::outside_ontology(&canonical.to_string_lossy()));
     };
-    module_name(relative).ok_or_else(|| {
-        problem(
-            format!("no import can name `{}`", relative.display()),
-            "a module's folder and file names must be names that are not keywords: \
-             a letter, then letters, digits, and `_`; write `hvac/sensors.onto.entail` for `hvac.sensors`",
-        )
-    })
+    // The core reads `/` between parts. A part that is not UTF-8 keeps a
+    // replacement character, which no import can write either.
+    let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
+    entail_check::module_name(&parts.join("/"))
 }
 
 /// The text an editor holds for each open file, by real path, which
@@ -280,7 +208,10 @@ pub fn load(group: &Group, cwd: &Path, open: &Open, files: &mut Vec<File>) -> Lo
                 continue;
             }
         };
-        let role = role(path);
+        let role = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(entail_check::role);
         let (module, unnamed) = match role {
             Some(Role::Ontology) => match naming(&canonical, &canonical_roots) {
                 Ok(module) => (Some(module), None),
@@ -368,28 +299,6 @@ mod tests {
         assert_eq!(shown("/p/specs/b", "/p/ontology/x"), "../../ontology/x");
         assert_eq!(shown("/p", "/p/entail.toml"), "entail.toml");
         assert_eq!(shown("/p/specs", "/q/x"), "/q/x");
-    }
-
-    #[test]
-    fn a_files_extension_gives_its_role() {
-        let role = |name: &str| role(Path::new(name));
-        assert_eq!(role("a/x.onto.entail"), Some(Role::Ontology));
-        assert_eq!(role("a/x.spec.entail"), Some(Role::Spec));
-        assert_eq!(role("a/x.entail"), None);
-        assert_eq!(role("a/x.onto.entail.txt"), None);
-        assert_eq!(role(".."), None);
-        assert_eq!(
-            unknown_role("specs/old.entail"),
-            (
-                "`old.entail` does not say whether it holds definitions or requirements".into(),
-                "rename it `old.onto.entail` for definitions or `old.spec.entail` for requirements"
-                    .into()
-            )
-        );
-        assert_eq!(
-            unknown_role("notes.txt").1,
-            "rename it `notes.txt.onto.entail` for definitions or `notes.txt.spec.entail` for requirements"
-        );
     }
 
     #[test]
@@ -485,26 +394,6 @@ mod tests {
             outside.label,
             "move it under a folder that `[paths] ontology` lists"
         );
-    }
-
-    #[test]
-    fn a_module_is_named_by_its_path_under_a_root() {
-        let name = |path: &str| module_name(Path::new(path));
-        assert_eq!(
-            name("hvac/sensors.onto.entail").as_deref(),
-            Some("hvac.sensors")
-        );
-        assert_eq!(name("devices.onto.entail").as_deref(), Some("devices"));
-        // No import could name these.
-        for path in [
-            "a.b.onto.entail",
-            "a.b/c.onto.entail",
-            ".onto.entail",
-            "x.spec.entail",
-            "",
-        ] {
-            assert_eq!(name(path), None, "{path}");
-        }
     }
 
     #[test]

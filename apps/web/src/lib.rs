@@ -10,10 +10,14 @@
 //! is the `#[unsafe(no_mangle)]` that exports each function by name.
 //!
 //! A project here keeps the default folders, `ontology/` and `specs/`, as
-//! every example does, and its `entail.toml` is read only for
-//! `[products]`, whose entries it checks as the CLI does; the editor does
-//! not let anyone change the file. Everything else about the project's
-//! settings, and every check on them, stays with the CLI.
+//! every example does, so `entail.toml` is read for `[products]`, whose
+//! entries it checks as the CLI does, and for `[paths]`, which may only
+//! list those folders. A file that is not TOML, or that holds the wrong
+//! type where those tables are, is reported too, since the playground lets
+//! readers edit it. Everything else about the project's settings, and every
+//! other check on them, stays with the CLI. Each `.entail` file's name is
+//! checked as the CLI checks it: its extension must give its role, and an
+//! ontology file must sit under `ontology/` with a name an import can write.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -115,11 +119,58 @@ struct LinkOut {
     target: usize,
 }
 
-/// The `[products]` table, all the editor reads of `entail.toml`.
+/// The `[products]` and `[paths]` tables, all the editor reads of
+/// `entail.toml`.
 #[derive(Deserialize, Default)]
 struct Settings {
     #[serde(default)]
     products: BTreeMap<String, Vec<Spanned<String>>>,
+    #[serde(default)]
+    paths: Paths,
+}
+
+/// The `[paths]` table, which may only list the default folders.
+#[derive(Deserialize, Default)]
+struct Paths {
+    specs: Option<Spanned<Vec<String>>>,
+    ontology: Option<Spanned<Vec<String>>>,
+}
+
+/// The settings `text` holds, or why they cannot be read.
+fn settings(text: &str) -> Result<Settings, Vec<Diagnostic>> {
+    let settings: Settings = toml::from_str(text).map_err(|error| {
+        // toml's message ends with a newline, and may run to several lines.
+        let reason = error.message().trim_end().replace('\n', " ");
+        let span = error.span().unwrap_or(0..0);
+        Vec::from([Diagnostic {
+            message: format!("`entail.toml` cannot be read: {reason}"),
+            label: "fix this first: the products are read from this file".to_string(),
+            span,
+            related: Vec::new(),
+        }])
+    })?;
+    let problems: Vec<Diagnostic> = [
+        ("specs", &settings.paths.specs),
+        ("ontology", &settings.paths.ontology),
+    ]
+    .into_iter()
+    .filter_map(|(key, listed)| {
+        let listed = listed.as_ref()?;
+        (listed.get_ref() != &[key]).then(|| Diagnostic {
+            message: format!(
+                "this editor keeps the default folders, so `{key}` must list only `{key}`"
+            ),
+            label: format!("write `{key} = [\"{key}\"]`, or remove it"),
+            span: listed.span(),
+            related: Vec::new(),
+        })
+    })
+    .collect();
+    if problems.is_empty() {
+        Ok(settings)
+    } else {
+        Err(problems)
+    }
 }
 
 /// The report for `json`, a [`Project`]. Input that is not one, which the
@@ -146,9 +197,16 @@ fn check(mut files: Vec<FileIn>) -> Vec<FileOut> {
         })
         .collect();
     let toml = files.iter().position(|f| f.path == "entail.toml");
-    let settings: Settings = toml
-        .and_then(|i| toml::from_str(&files[i].text).ok())
-        .unwrap_or_default();
+    let settings = match toml.map(|i| (i, settings(&files[i].text))) {
+        None => Settings::default(),
+        Some((_, Ok(settings))) => settings,
+        // As in the CLI, a project whose `entail.toml` cannot be read
+        // reports that alone.
+        Some((i, Err(problems))) => {
+            out[i].diagnostics = problems.iter().map(|d| shape(d, &files, i, &[])).collect();
+            return out;
+        }
+    };
     let entries: Vec<Entry> = settings
         .products
         .iter()
@@ -169,14 +227,26 @@ fn check(mut files: Vec<FileIn>) -> Vec<FileOut> {
     }
     let mut members = Vec::new();
     let mut sources = Vec::new();
+    // Why no import can name each ontology file that none can, by index.
+    let mut unnamed = BTreeMap::new();
     for (i, file) in files.iter().enumerate() {
-        let (role, module) = if let Some(stem) = file.path.strip_suffix(".onto.entail") {
-            let module = stem.strip_prefix("ontology/").map(|m| m.replace('/', "."));
-            (Role::Ontology, module)
-        } else if file.path.ends_with(".spec.entail") {
-            (Role::Spec, None)
-        } else {
+        let Some(role) = entail_check::role(&file.path) else {
+            // The CLI finds only `.entail` files in a project.
+            if file.path.ends_with(".entail") {
+                let problem = entail_check::unknown_role(&file.path);
+                out[i].diagnostics = Vec::from([shape(&problem, &files, i, &[])]);
+            }
             continue;
+        };
+        let module = match (role, file.path.strip_prefix("ontology/")) {
+            (Role::Spec, _) => None,
+            (Role::Ontology, Some(relative)) => entail_check::module_name(relative)
+                .map_err(|problem| unnamed.insert(i, problem))
+                .ok(),
+            (Role::Ontology, None) => {
+                unnamed.insert(i, entail_check::outside_ontology(&file.path));
+                None
+            }
         };
         members.push(i);
         sources.push((role, module));
@@ -193,7 +263,9 @@ fn check(mut files: Vec<FileIn>) -> Vec<FileOut> {
         .collect();
     let mut checked = entail_check::check_project(&sources);
     for (member, &i) in members.iter().enumerate() {
-        let diagnostics = std::mem::take(&mut checked.diagnostics[member]);
+        let mut diagnostics = std::mem::take(&mut checked.diagnostics[member]);
+        // As in the CLI, a file no import can name says so first.
+        diagnostics.splice(0..0, unnamed.remove(&i));
         out[i].diagnostics = diagnostics
             .iter()
             .map(|d| shape(d, &files, i, &members))
@@ -379,6 +451,102 @@ mod tests {
         );
     }
 
+    /// Each message reported in `path`, with the text under its span.
+    fn messages<'a>(report: &'a Value, path: &str, text: &'a str) -> Vec<(&'a str, &'a str)> {
+        let found = file(report, path)["diagnostics"].as_array().unwrap();
+        found
+            .iter()
+            .map(|d| {
+                let span = d["from"].as_u64().unwrap() as usize..d["to"].as_u64().unwrap() as usize;
+                (d["message"].as_str().unwrap(), &text[span])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_is_named_as_the_cli_names_it() {
+        let lamp = "object Lamp {\n  on press()\n}\n";
+        let report = run(&[
+            ("ontology/hvac-fan.onto.entail", lamp),
+            ("specs/lamp.onto.entail", "object Fan {\n  on spin()\n}\n"),
+            ("specs/old.entail", "subject Lamp\n"),
+            ("specs/notes.txt", "subject Lamp\n"),
+            ("specs/a.spec.entail", "subject Lamp\n"),
+        ]);
+        // No import can name it, and the checker still reads it, so a spec
+        // that names its object without an import hears where it is.
+        let [(unnamed, "")] = messages(&report, "ontology/hvac-fan.onto.entail", lamp)[..] else {
+            panic!("{report}");
+        };
+        assert_eq!(unnamed, "no import can name `hvac-fan.onto.entail`");
+        let [(outside, "")] = messages(&report, "specs/lamp.onto.entail", "")[..] else {
+            panic!("{report}");
+        };
+        assert_eq!(
+            outside,
+            "`lamp.onto.entail` is not in an ontology folder, so no import can name it"
+        );
+        let [(unknown, "")] = messages(&report, "specs/old.entail", "")[..] else {
+            panic!("{report}");
+        };
+        assert_eq!(
+            unknown,
+            "`old.entail` does not say whether it holds definitions or requirements"
+        );
+        // The CLI never finds a file that does not end in `.entail`.
+        assert_eq!(file(&report, "specs/notes.txt")["diagnostics"], json!([]));
+        let spec = messages(&report, "specs/a.spec.entail", "subject Lamp\n");
+        assert_eq!(spec.len(), 1, "{report}");
+        assert_eq!(spec[0].1, "Lamp");
+    }
+
+    #[test]
+    fn an_entail_toml_that_cannot_be_read_or_moves_a_folder_is_reported_alone() {
+        let spec = ("specs/a.spec.entail", "subject");
+        for (toml, at) in [
+            ("[products\n", ""),
+            ("[products]\nfull = \"Display\"\n", "\"Display\""),
+            ("[paths]\nspecs = 3\n", "3"),
+        ] {
+            let report = run(&[("entail.toml", toml), spec]);
+            let found = messages(&report, "entail.toml", toml);
+            let [(message, text)] = found[..] else {
+                panic!("{toml:?}: {report}");
+            };
+            assert!(
+                message.starts_with("`entail.toml` cannot be read: "),
+                "{message}"
+            );
+            assert!(!message.contains('\n'), "{message:?}");
+            assert_eq!(text, at, "{toml:?}");
+            assert_eq!(
+                file(&report, "specs/a.spec.entail")["diagnostics"],
+                json!([])
+            );
+        }
+        let toml = "[paths]\nspecs = [\"specs\"]\nontology = [\"ontology\", \"shared\"]\n";
+        let report = run(&[("entail.toml", toml), spec]);
+        let found = messages(&report, "entail.toml", toml);
+        assert_eq!(
+            found,
+            [(
+                "this editor keeps the default folders, so `ontology` must list only `ontology`",
+                "[\"ontology\", \"shared\"]"
+            )]
+        );
+        assert_eq!(
+            file(&report, "specs/a.spec.entail")["diagnostics"],
+            json!([])
+        );
+        let both = "[paths]\nspecs = [\"requirements\"]\nontology = []\n";
+        let report = run(&[("entail.toml", both), spec]);
+        let texts: Vec<&str> = messages(&report, "entail.toml", both)
+            .iter()
+            .map(|m| m.1)
+            .collect();
+        assert_eq!(texts, ["[\"requirements\"]", "[]"]);
+    }
+
     #[test]
     fn every_example_checks_clean_in_its_default_folders() {
         let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
@@ -402,15 +570,9 @@ mod tests {
                     files.push((name, std::fs::read_to_string(&path).unwrap()));
                 }
             }
-            // The editor assumes the default folders, so no example may
-            // list others.
-            let (_, toml) = files.iter().find(|(p, _)| p == "entail.toml").unwrap();
-            let settings: toml::Table = toml::from_str(toml).unwrap();
-            if let Some(paths) = settings.get("paths") {
-                let defaults: toml::Table =
-                    toml::from_str("specs = [\"specs\"]\nontology = [\"ontology\"]").unwrap();
-                assert_eq!(paths.as_table().unwrap(), &defaults, "{}", dir.display());
-            }
+            // The editor assumes the default folders, and reports an
+            // `entail.toml` that lists others, so this also checks that no
+            // example does.
             let files: Vec<(&str, &str)> = files
                 .iter()
                 .map(|(p, t)| (p.as_str(), t.as_str()))

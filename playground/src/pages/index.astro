@@ -88,8 +88,9 @@ const docs = 'https://entail.fgdlabs.com';
 						<button id="delete" type="button">Delete</button>
 					</div>
 					<p id="settings-note" hidden>
-						<code>entail.toml</code> is read-only here. Its products are checked against the ontology, and
-						verify checks each one.
+						The playground reads <code>[products]</code> from <code>entail.toml</code>, checks them against
+						the ontology, and verifies each one. <code>[paths]</code> must keep the default folders, and the
+						rest of the file is checked by <code>entail check</code> only.
 					</p>
 					<div id="code"></div>
 				</div>

@@ -1,5 +1,6 @@
 //! Checks on parsed specs. The CLI calls [`check_project`] with every file it
-//! loaded, and [`imports`] to learn which files to load.
+//! loaded, [`imports`] to learn which files to load, and [`role`] and
+//! [`module_name`] to learn what each file's name makes it.
 //!
 //! Core crates do no I/O, so this one has no `std`; `cargo xtask arch` checks.
 
@@ -21,7 +22,10 @@ use entail_dsl::{
     Text,
 };
 
+mod files;
 mod ontology;
+
+pub use files::{ONTOLOGY, SPEC, module_name, outside_ontology, role, unknown_role};
 
 /// A name in one source that names a definition, so an editor can go from
 /// one to the other.
