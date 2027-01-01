@@ -74,11 +74,19 @@ const docs = 'https://entail.fgdlabs.com';
 					<select id="example"></select>
 				</label>
 				<p id="about"></p>
-				<button id="reset" type="button">Reset example</button>
+				<button id="reset" type="button" title="Discard your changes, and the files you added">Reset example</button>
 			</div>
 			<div class="workspace">
-				<nav id="files" aria-label="Files"></nav>
+				<div class="sidebar">
+					<nav id="files" aria-label="Files"></nav>
+					<button id="new-file" type="button">New file</button>
+				</div>
 				<div class="pane">
+					<div class="file-bar">
+						<span id="file-path"></span>
+						<button id="rename" type="button">Rename</button>
+						<button id="delete" type="button">Delete</button>
+					</div>
 					<p id="settings-note" hidden>
 						<code>entail.toml</code> is read-only here. Its products are checked against the ontology, and
 						verify checks each one.
@@ -143,7 +151,7 @@ const docs = 'https://entail.fgdlabs.com';
 				name, or press F12 on it, to go to its definition. Diagrams are what <code>entail diagram</code> writes,
 				drawn by D2 0.12.2; the first downloads D2, about 4 MB, and the possible moves ask z3, with the instances and
 				time per query that verify takes.
-				<span id="kept">{' '}Your edits stay in this browser until you reset the example.</span>
+				<span id="kept">{' '}Your edits, and the files you add, stay in this browser until you reset the example.</span>
 			</p>
 			<p class="hint">
 				<!-- D2.js 0.5.2's source is D2's v0.12.2 tag; change both with its pin in package.json. -->
@@ -154,6 +162,31 @@ const docs = 'https://entail.fgdlabs.com';
 				<a href="https://github.com/d2lang/d2/tree/v0.12.2/d2js">D2's repository</a>.
 			</p>
 		</main>
+		<dialog id="file-dialog" aria-labelledby="file-title">
+			<form id="file-form" method="dialog">
+				<h2 id="file-title">New file</h2>
+				<label>
+					<span>Kind</span>
+					<select id="file-kind">
+						<option value="ontology">Ontology: objects, enums, and unions</option>
+						<option value="specs">Spec: requirements and invariants</option>
+					</select>
+				</label>
+				<label>
+					<span>Name</span>
+					<span class="file-name">
+						<code id="file-prefix">ontology/</code>
+						<input id="file-name" autocomplete="off" spellcheck="false" />
+						<code id="file-suffix">.onto.entail</code>
+					</span>
+				</label>
+				<p id="file-error" class="error" aria-live="polite"></p>
+				<div class="dialog-buttons">
+					<button id="file-cancel" type="button">Cancel</button>
+					<button id="file-ok" type="submit" class="primary">Create</button>
+				</div>
+			</form>
+		</dialog>
 		<script type="application/json" id="playground-data" set:html={data} />
 		<script>
 			import '../editor.ts';
@@ -296,13 +329,107 @@ const docs = 'https://entail.fgdlabs.com';
 		overflow: hidden;
 		height: min(60vh, 40rem);
 	}
+	.sidebar {
+		display: flex;
+		flex-direction: column;
+		min-height: 0;
+		background: var(--panel);
+		border-right: 1px solid var(--border);
+	}
 	#files {
+		flex: 1;
 		display: flex;
 		flex-direction: column;
 		padding: 0.5rem 0;
-		background: var(--panel);
-		border-right: 1px solid var(--border);
 		overflow-y: auto;
+	}
+	#new-file {
+		margin: 0.5rem 0.75rem;
+		font-size: 0.85rem;
+	}
+	.file-bar {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.3rem 0.5rem 0.3rem 0.75rem;
+		border-bottom: 1px solid var(--border);
+		font-size: 0.85rem;
+	}
+	#file-path {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-family: var(--mono);
+		font-size: 0.8rem;
+		color: var(--muted);
+	}
+	.file-bar button {
+		padding: 0.1rem 0.5rem;
+		font-size: 0.8rem;
+	}
+	#file-dialog {
+		width: min(34rem, calc(100% - 2rem));
+		color: var(--fg);
+		background: var(--bg);
+		border: 1px solid var(--border);
+		border-radius: 0.5rem;
+		padding: 1.25rem;
+	}
+	#file-dialog::backdrop {
+		background: rgb(0 0 0 / 0.5);
+	}
+	#file-form {
+		display: flex;
+		flex-direction: column;
+		gap: 0.85rem;
+	}
+	#file-form h2 {
+		margin: 0;
+		font-size: 1.05rem;
+		overflow-wrap: anywhere;
+	}
+	#file-form label {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 0.3rem;
+		font-size: 0.9rem;
+	}
+	.file-name {
+		display: flex;
+		align-items: center;
+		gap: 0.25rem;
+	}
+	.file-name code {
+		color: var(--muted);
+	}
+	#file-name {
+		flex: 1;
+		min-width: 0;
+		font: inherit;
+		font-family: var(--mono);
+		font-size: 0.85rem;
+		color: var(--fg);
+		background: var(--panel);
+		border: 1px solid var(--border);
+		border-radius: 0.375rem;
+		padding: 0.3rem 0.5rem;
+	}
+	#file-name:focus {
+		outline: none;
+		border-color: var(--accent);
+	}
+	#file-error {
+		margin: 0;
+		min-height: 1.2em;
+		font-size: 0.85rem;
+		color: var(--error);
+	}
+	.dialog-buttons {
+		display: flex;
+		justify-content: flex-end;
+		gap: 0.5rem;
 	}
 	#files .folder {
 		padding: 0.5rem 0.75rem 0.15rem;
@@ -539,12 +666,20 @@ const docs = 'https://entail.fgdlabs.com';
 			grid-template-rows: auto 1fr;
 			height: 70vh;
 		}
+		.sidebar {
+			flex-direction: row;
+			align-items: flex-start;
+			border-right: none;
+			border-bottom: 1px solid var(--border);
+		}
 		#files {
 			flex-direction: row;
 			flex-wrap: wrap;
-			border-right: none;
-			border-bottom: 1px solid var(--border);
 			max-height: 7rem;
+		}
+		#new-file {
+			flex: none;
+			margin: 0.35rem 0.5rem;
 		}
 		#files .folder {
 			display: none;

@@ -4,8 +4,9 @@
 // and verify's findings show in the editor and in lists below it; links
 // from the checker give go-to-definition. While the diagrams are open, each
 // clean check draws them again, and the possible moves are drawn only when
-// the reader asks, since they need z3. Edits are kept per example, in
-// memory and in localStorage.
+// the reader asks, since they need z3. Readers add, rename, and delete
+// files, so each example is its built-in files plus the reader's changes,
+// kept per example as one record, in memory and in localStorage.
 
 import { type ChangeSet, EditorState, Prec, StateEffect } from '@codemirror/state';
 import {
@@ -72,8 +73,23 @@ const diagramStatus = element('diagram-status');
 const diagramView = element('diagram-view');
 const unsaved = element('unsaved');
 const keptNote = element('kept');
+const newFileButton = element<HTMLButtonElement>('new-file');
+const filePath = element('file-path');
+const renameButton = element<HTMLButtonElement>('rename');
+const deleteButton = element<HTMLButtonElement>('delete');
+const fileDialog = element<HTMLDialogElement>('file-dialog');
+const fileForm = element<HTMLFormElement>('file-form');
+const fileTitle = element('file-title');
+const fileKind = element<HTMLSelectElement>('file-kind');
+const filePrefix = element('file-prefix');
+const fileName = element<HTMLInputElement>('file-name');
+const fileSuffix = element('file-suffix');
+const fileError = element('file-error');
+const fileOk = element<HTMLButtonElement>('file-ok');
 
 let example = examples[0];
+/** The project's files now, sorted, as the build sorts an example's. */
+let paths: string[] = [];
 /** Each file's editor state, kept while another file is open. */
 let states = new Map<string, EditorState>();
 let current = '';
@@ -266,13 +282,13 @@ const changes = EditorView.updateListener.of((update) => {
 		const before = since.get(path);
 		since.set(path, before ? before.compose(update.changes) : update.changes);
 	}
-	save(path, update.state.doc.toString());
+	persist();
 	renderVerify();
 	schedule();
 });
 
-function makeState(file: File, text: string): EditorState {
-	const settings = file.path === SETTINGS;
+function makeState(path: string, text: string): EditorState {
+	const settings = path === SETTINGS;
 	return EditorState.create({
 		doc: text,
 		extensions: [
@@ -297,31 +313,67 @@ function makeState(file: File, text: string): EditorState {
 
 const view = new EditorView({ parent: element('code') });
 
-const key = (path: string) => `entail-playground:${example.name}:${path}`;
+/** Where an example's files are stored while they differ from its own. */
+const key = (name: string) => `entail-playground:${name}`;
 
 /**
- * Every edited file's text, by storage key, for as long as the page is
- * open, so edits survive a switch of example even when localStorage is off
- * or full.
+ * Each changed example's files, by name, for as long as the page is open,
+ * so changes survive a switch of example even when localStorage is off or
+ * full.
  */
-const kept = new Map<string, string>();
+const kept = new Map<string, File[]>();
 
-function stored(path: string): string | undefined {
-	if (kept.has(key(path))) return kept.get(key(path));
+/** `value` as a file list, if it is one. */
+function asFiles(value: unknown): File[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const files = value.filter(
+		(f): f is File => typeof f?.path === 'string' && typeof f?.text === 'string',
+	);
+	return files.length === value.length ? files : undefined;
+}
+
+/**
+ * The files stored for `of`, if any. Before files could be added, each
+ * edited file had a key of its own, `entail-playground:<example>:<path>`;
+ * those become one record the first time the example is read.
+ */
+function stored(of: Example): File[] | undefined {
+	if (kept.has(of.name)) return kept.get(of.name);
 	try {
-		return localStorage.getItem(key(path)) ?? undefined;
+		const record = localStorage.getItem(key(of.name));
+		if (record !== null) return asFiles(JSON.parse(record)?.files);
+		const old = of.files.map(({ path }) => `${key(of.name)}:${path}`);
+		if (old.every((k) => localStorage.getItem(k) === null)) return undefined;
+		const files = of.files.map(({ path, text }, i) => ({ path, text: localStorage.getItem(old[i]) ?? text }));
+		localStorage.setItem(key(of.name), JSON.stringify({ files }));
+		for (const k of old) localStorage.removeItem(k);
+		return files;
 	} catch {
+		// Storage is off, full, or holds something else under the key.
 		return undefined;
 	}
 }
 
-function save(path: string, text: string) {
-	const original = example.files.find((f) => f.path === path)?.text;
-	if (text === original) kept.delete(key(path));
-	else kept.set(key(path), text);
+/** The project's files as they stand now. */
+const currentFiles = (): File[] => paths.map((path) => ({ path, text: textOf(path) }));
+
+/** Whether the files are the example's own, unchanged. */
+function pristine(files: File[]): boolean {
+	return (
+		files.length === example.files.length &&
+		files.every((f, i) => f.path === example.files[i].path && f.text === example.files[i].text)
+	);
+}
+
+/** Keeps the project's files, or forgets them once they are the example's own again. */
+function persist() {
+	const files = currentFiles();
+	const same = pristine(files);
+	if (same) kept.delete(example.name);
+	else kept.set(example.name, files);
 	try {
-		if (text === original) localStorage.removeItem(key(path));
-		else localStorage.setItem(key(path), text);
+		if (same) localStorage.removeItem(key(example.name));
+		else localStorage.setItem(key(example.name), JSON.stringify({ files }));
 		unsaved.hidden = true;
 	} catch {
 		// Storage is off, as in some private windows, or full.
@@ -330,6 +382,7 @@ function save(path: string, text: string) {
 	keptNote.hidden = !unsaved.hidden;
 }
 
+/** Whether `path` is new or differs from the example's own file. */
 function edited(path: string): boolean {
 	return textOf(path) !== example.files.find((f) => f.path === path)?.text;
 }
@@ -440,7 +493,7 @@ function open(path: string, from?: number, to?: number) {
 function renderFiles() {
 	let folder = '';
 	fileList.replaceChildren(
-		...example.files.flatMap(({ path }) => {
+		...paths.flatMap((path) => {
 			const slash = path.lastIndexOf('/');
 			const heading = [];
 			if (path.slice(0, slash + 1) !== folder) {
@@ -477,7 +530,19 @@ function renderFiles() {
 			return [...heading, button];
 		}),
 	);
-	reset.disabled = !example.files.some((f) => edited(f.path));
+	reset.disabled = pristine(currentFiles());
+	renderFileBar();
+}
+
+/** The open file's path, and the buttons that add, rename, and delete files. */
+function renderFileBar() {
+	filePath.textContent = current;
+	renameButton.hidden = deleteButton.hidden = current === SETTINGS;
+	const why = busy();
+	newFileButton.title = why ?? 'Add an ontology or spec file to this project';
+	renameButton.title = why ?? `Rename ${current}`;
+	deleteButton.title = why ?? `Delete ${current}`;
+	for (const button of [newFileButton, renameButton, deleteButton]) button.disabled = why !== undefined;
 }
 
 /** A list item that opens `path` at `shown` when clicked. */
@@ -505,7 +570,7 @@ function renderProblems() {
 	const all = [...results.values()].flatMap((file) =>
 		file.diagnostics.map((problem) => ({ path: file.path, problem })),
 	);
-	const files = example.files.length;
+	const files = paths.length;
 	checkStatus.textContent =
 		all.length === 0
 			? `Check: no problems in ${files} files`
@@ -529,6 +594,7 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 /** The verify button, and the panel's state, as things stand. */
 function renderVerify() {
 	renderDiagramBar();
+	renderFileBar();
 	cancelButton.hidden = !running;
 	verifyButton.hidden = !!running;
 	const why =
@@ -595,7 +661,7 @@ function renderFindings() {
 
 async function startVerify() {
 	if (running || moving || blocked || !checkedClean()) return;
-	const snapshot = example.files.map(({ path }) => ({ path, text: textOf(path) }));
+	const snapshot = currentFiles();
 	const seen = edits;
 	const name = example.name;
 	since = new Map();
@@ -689,7 +755,7 @@ async function drawDiagrams() {
 	}
 	const run = ++draws;
 	const seen = edits;
-	const files = example.files.map(({ path }) => ({ path, text: textOf(path) }));
+	const files = currentFiles();
 	let drawing: Drawing;
 	try {
 		drawing = await draw(files);
@@ -765,7 +831,7 @@ async function startMoves() {
 		return;
 	}
 	if (running || blocked || !checkedClean()) return;
-	const snapshot = example.files.map(({ path }) => ({ path, text: textOf(path) }));
+	const snapshot = currentFiles();
 	const seen = edits;
 	const slots = Number(slotsPicker.value);
 	const timeout = Number(timeoutPicker.value) * 1000;
@@ -852,7 +918,7 @@ function schedule() {
 async function runCheck() {
 	const run = ++checks;
 	const seen = edits;
-	const files = example.files.map(({ path }) => ({ path, text: textOf(path) }));
+	const files = currentFiles();
 	let checked: Checked[];
 	try {
 		checked = await check(files);
@@ -871,11 +937,168 @@ async function runCheck() {
 	drawDiagrams();
 }
 
+/** Sorts paths as the build sorts an example's files. */
+const byPath = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Why files cannot be added, renamed, or deleted now, if they cannot. */
+function busy(): string | undefined {
+	if (running) return 'Wait for verify to finish, or cancel it.';
+	if (moving) return 'Wait for the moves to be drawn, or cancel them.';
+	return undefined;
+}
+
+/**
+ * The folder and extension each kind of file takes, as `entail check`
+ * finds files by default, and what each part of a name may be. An import
+ * names an ontology file by its path, so its parts are names the lexer
+ * reads; a spec is never imported, so its parts may also hold `-`.
+ */
+const kinds = {
+	ontology: {
+		folder: 'ontology/',
+		suffix: '.onto.entail',
+		part: /^[A-Za-z][A-Za-z0-9_]*$/,
+		example: 'hvac/sensors',
+		rule: 'An import names this file by its path, so each part must start with a letter and hold only letters, digits, and `_`, as in `hvac/sensors`.',
+	},
+	specs: {
+		folder: 'specs/',
+		suffix: '.spec.entail',
+		part: /^[A-Za-z0-9_][A-Za-z0-9_-]*$/,
+		example: 'heating',
+		rule: 'Each part of the name may hold only letters, digits, `_`, and `-`, as in `heating` or `rooms/kitchen`.',
+	},
+};
+type Kind = keyof typeof kinds;
+
+/** The file the dialog renames, or none when it adds one. */
+let renaming: string | undefined;
+
+/** Shows the folder and extension of the kind picked. */
+function describeName() {
+	const kind = kinds[fileKind.value as Kind];
+	filePrefix.textContent = kind.folder;
+	fileSuffix.textContent = kind.suffix;
+	fileName.placeholder = kind.example;
+}
+
+/** Opens the dialog that names a new file, or renames `from`. */
+function ask(from?: string) {
+	if (busy()) return;
+	renaming = from;
+	const kind: Kind = from ? (from.startsWith(kinds.ontology.folder) ? 'ontology' : 'specs') : (fileKind.value as Kind);
+	const { folder, suffix } = kinds[kind];
+	fileKind.value = kind;
+	fileKind.disabled = from !== undefined;
+	fileTitle.textContent = from ? `Rename ${from}` : 'New file';
+	fileOk.textContent = from ? 'Rename' : 'Create';
+	fileName.value = from ? from.slice(folder.length, from.length - suffix.length) : '';
+	fileError.replaceChildren();
+	describeName();
+	fileDialog.showModal();
+	fileName.select();
+}
+
+/** The path the dialog names, and what is wrong with it, if anything. */
+function proposed(): [string, string?] {
+	const kind = kinds[fileKind.value as Kind];
+	let name = fileName.value.trim();
+	if (name.startsWith(kind.folder)) name = name.slice(kind.folder.length);
+	for (const end of [kind.suffix, '.entail']) {
+		if (name.endsWith(end)) {
+			name = name.slice(0, -end.length);
+			break;
+		}
+	}
+	const path = `${kind.folder}${name}${kind.suffix}`;
+	if (name === '') return [path, 'Give the file a name.'];
+	if (!name.split('/').every((part) => kind.part.test(part))) return [path, kind.rule];
+	if (path !== renaming && paths.includes(path)) return [path, `\`${path}\` already exists.`];
+	return [path];
+}
+
+/** After files are added, renamed, or deleted: keep them, and check again. */
+function reshaped() {
+	edits += 1;
+	persist();
+	mark();
+	renderFiles();
+	renderProblems();
+	if (report && !running) renderFindings();
+	schedule();
+}
+
+/** Adds an empty file at `path` and opens it. */
+function add(path: string) {
+	states.set(path, makeState(path, ''));
+	paths = [...paths, path].sort(byPath);
+	open(path);
+	reshaped();
+	view.focus();
+}
+
+/**
+ * Moves the file at `from` to `to`, with its edit history, and every
+ * problem, finding, and link that points into it.
+ */
+function rename(from: string, to: string) {
+	if (from === to) return;
+	const move = (path: string) => (path === from ? to : path);
+	const related = <T extends { related: Related[] }>(item: T): T => ({
+		...item,
+		related: item.related.map((r) => ({ ...r, path: move(r.path) })),
+	});
+	states.set(to, from === current ? view.state : states.get(from)!);
+	states.delete(from);
+	if (current === from) current = to;
+	paths = paths.map(move).sort(byPath);
+	results = new Map(
+		[...results.values()].map((file) => [
+			move(file.path),
+			{
+				path: move(file.path),
+				diagnostics: file.diagnostics.map(related),
+				links: file.links.map((link) => ({ ...link, path: move(link.path) })),
+			},
+		]),
+	);
+	findings = new Map([...findings].map(([path, found]) => [move(path), found.map(related)]));
+	reshaped();
+}
+
+/** Deletes the file at `path`, and everything that points into it. */
+function remove(path: string) {
+	const related = <T extends { related: Related[] }>(item: T): T => ({
+		...item,
+		related: item.related.filter((r) => r.path !== path),
+	});
+	states.delete(path);
+	paths = paths.filter((p) => p !== path);
+	results.delete(path);
+	results = new Map(
+		[...results].map(([file, checked]) => [
+			file,
+			{
+				...checked,
+				diagnostics: checked.diagnostics.map(related),
+				links: checked.links.filter((link) => link.path !== path),
+			},
+		]),
+	);
+	findings.delete(path);
+	findings = new Map([...findings].map(([file, found]) => [file, found.map(related)]));
+	if (current === path) {
+		current = '';
+		open(firstFile());
+	}
+	reshaped();
+}
+
 /** The spec named after the example, else its first spec. */
 function firstFile(): string {
-	const specs = example.files.filter((f) => f.path.startsWith('specs/'));
-	const named = specs.find((f) => f.path === `specs/${example.name}.spec.entail`);
-	return (named ?? specs[0] ?? example.files[0]).path;
+	const specs = paths.filter((path) => path.startsWith('specs/'));
+	const named = specs.find((path) => path === `specs/${example.name}.spec.entail`);
+	return named ?? specs[0] ?? paths[0] ?? '';
 }
 
 function choose(name: string) {
@@ -885,7 +1108,9 @@ function choose(name: string) {
 	window.history.replaceState(null, '', `#${example.name}`);
 	clearVerify();
 	clearDiagrams();
-	states = new Map(example.files.map((f) => [f.path, makeState(f, stored(f.path) ?? f.text)]));
+	const files = stored(example) ?? example.files;
+	paths = files.map((f) => f.path).sort(byPath);
+	states = new Map(files.map((f) => [f.path, makeState(f.path, f.text)]));
 	results = new Map();
 	// Not checked yet, so nothing runs on it until its first check returns.
 	checkedEdits = -1;
@@ -924,16 +1149,40 @@ diagramPicker.addEventListener('change', renderDiagram);
 movesButton.addEventListener('click', startMoves);
 
 reset.addEventListener('click', () => {
-	if (!confirm(`Discard your edits to the ${example.title} example?`)) return;
-	for (const file of example.files) {
-		kept.delete(key(file.path));
-		try {
-			localStorage.removeItem(key(file.path));
-		} catch {
-			// Nothing was stored.
-		}
+	if (!confirm(`Discard your changes to the ${example.title} example, and the files you added to it?`)) return;
+	kept.delete(example.name);
+	try {
+		localStorage.removeItem(key(example.name));
+	} catch {
+		// Nothing was stored.
 	}
 	choose(example.name);
+});
+
+newFileButton.addEventListener('click', () => ask());
+renameButton.addEventListener('click', () => ask(current));
+deleteButton.addEventListener('click', () => {
+	const own = example.files.some((f) => f.path === current);
+	const undo = own ? ' Reset brings it back.' : '';
+	if (busy() || !confirm(`Delete ${current}?${undo}`)) return;
+	remove(current);
+});
+fileKind.addEventListener('change', () => {
+	describeName();
+	fileError.replaceChildren();
+});
+fileName.addEventListener('input', () => fileError.replaceChildren());
+element('file-cancel').addEventListener('click', () => fileDialog.close());
+fileForm.addEventListener('submit', (event) => {
+	const [path, problem] = proposed();
+	if (problem) {
+		event.preventDefault();
+		fileError.replaceChildren(...inline(problem));
+		fileName.focus();
+		return;
+	}
+	if (renaming) rename(renaming, path);
+	else add(path);
 });
 
 choose(location.hash.slice(1));
