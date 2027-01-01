@@ -5,7 +5,7 @@ description: How entail verify lays out each kind's instances in slots, encodes 
 
 `entail verify` turns "any number of instances" into a fixed number of slots per kind, `--slots`, three by default, and asks each question over every tree those slots can form. Each slot is absent or sits in one list of one parent, fixed with the pre-state by the environment, and every formula reads a slot's facts only while it is present.
 
-This matters to anyone changing `libs/verify` because the bound is where a proof stops: a change to how slots are laid out or read changes which trees a pass covers. The rest of this page follows a slot from its layout in `slots.rs`, through its atoms and the tree constraints in `smt.rs`, to the conflict and contradiction queries and the per-product layouts in `apps/cli/src/verify.rs`. The user docs' "Trees and slots" page covers the same ground from the author's side.
+This matters to anyone changing `libs/verify` because the bound is where a proof stops: a change to how slots are laid out or read changes which trees a pass covers. The rest of this page follows a slot from its layout in `slots.rs`, through its atoms and the tree constraints in `smt.rs`, to the conflict and contradiction queries and the per-product layouts in `libs/verify/src/project.rs`. The user docs' "Trees and slots" page covers the same ground from the author's side.
 
 ## The layout says where each slot may sit
 
@@ -67,7 +67,7 @@ Scopes become formulas over the parent atoms in `within`. `child` is the `or` of
 
 The witness is checked before anything else: one value per group at the pre-state, the invariants, exactly its event, and `rooted`, which runs the tree checks of `evaluate`. Shrinking then pins the environment's side to the witness with `Check::pinned`. The `Pin` carries `Trace.slots`, so `Encoding::fixed` turns every slot atom into a constant, and every later query, dropping a requirement or freeing a group's frame per present instance, runs on the witness's own tree.
 
-The CLI turns the witness into notes in `tree()` in `apps/cli/src/verify.rs`: where each present slot sits, naming the list only when its owner has more than one; `with no` for each kind that has no present slot but that the product could hold; and the receiver.
+`project::verify` turns the witness into notes in `tree()` in `libs/verify/src/project.rs`: where each present slot sits, naming the list only when its owner has more than one; `with no` for each kind that has no present slot but that the product could hold; and the receiver.
 
 ```text
 Note 2: with `Folder 1` in `Drive`, `Folder 2` in `Folder 1` and `Folder 3` in `Folder 1`
@@ -91,7 +91,7 @@ Because the second round asks for every holdable kind together, invariants that 
 
 ## Each product lays out its own slots
 
-The CLI calls `slots()` once per product, with that product's components, so a list on an optional component the product lacks has no parents and its kinds are not holdable. Requirements that name those kinds need the component, so they are not in the product either. Products share one check only when their key, `(members, ruled_out, Slots)`, matches, so two products with the same requirements and pins but different layouts are checked apart.
+`project::verify` calls `slots()` once per product, with that product's components, so a list on an optional component the product lacks has no parents and its kinds are not holdable. Requirements that name those kinds need the component, so they are not in the product either. Products share one check only when their key, `(members, ruled_out, Slots)`, matches, so two products with the same requirements and pins but different layouts are checked apart.
 
 Each product's summary line names the kinds its layout can hold, from `Checked.slots`, which keeps the kinds `Slots::holdable` allows. A product without the Display covers no buttons, so its line names none:
 
