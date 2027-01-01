@@ -120,6 +120,19 @@ const docs = 'https://entail.fgdlabs.com';
 					</div>
 				</section>
 			</div>
+			<details id="diagrams">
+				<summary><h2>Diagrams</h2></summary>
+				<div class="diagram-bar">
+					<label>
+						<span>Diagram</span>
+						<select id="diagram" disabled></select>
+					</label>
+					<button id="moves" type="button" disabled>Draw possible moves</button>
+					<a id="download" hidden>Download .d2</a>
+				</div>
+				<p id="diagram-status" class="hint" aria-live="polite"></p>
+				<div id="diagram-view"></div>
+			</details>
 			<p id="unsaved" class="hint" hidden>
 				This browser is not keeping your edits, so they last only until you close or reload the page.
 			</p>
@@ -127,8 +140,18 @@ const docs = 'https://entail.fgdlabs.com';
 				Both run in your browser. Checks run as you type, with the same checker as <code>entail check</code>.
 				Verify runs only when you press it, or Ctrl-Enter or ⌘-Enter, with the same code as{' '}
 				<code>entail verify</code> and z3 5.5.0; the first verify downloads z3, about 9 MB. Ctrl-click or ⌘-click a
-				name, or press F12 on it, to go to its definition.
+				name, or press F12 on it, to go to its definition. Diagrams are what <code>entail diagram</code> writes,
+				drawn by D2 0.12.2; the first downloads D2, about 4 MB, and the possible moves ask z3, with the instances and
+				time per query that verify takes.
 				<span id="kept">{' '}Your edits stay in this browser until you reset the example.</span>
+			</p>
+			<p class="hint">
+				<!-- D2.js 0.5.2's source is D2's v0.12.2 tag; change both with its pin in package.json. -->
+				Verify runs z3 5.5.0, copyright Microsoft Corporation, under the{' '}
+				<a href="/licenses/z3/LICENSE.txt">MIT License</a>. The diagrams are rendered by D2.js 0.5.2, copyright 2022 Terrastruct Inc., under the{' '}
+				<a href="/licenses/d2/LICENSE.txt">Mozilla Public License 2.0</a>, with these{' '}
+				<a href="/licenses/d2/THIRD_PARTY_NOTICES.txt">third-party notices</a>. D2.js's source is in{' '}
+				<a href="https://github.com/d2lang/d2/tree/v0.12.2/d2js">D2's repository</a>.
 			</p>
 		</main>
 		<script type="application/json" id="playground-data" set:html={data} />
@@ -425,6 +448,64 @@ const docs = 'https://entail.fgdlabs.com';
 		color: var(--muted);
 	}
 	#verify-panel.stale > *:not(#verify-status) {
+		opacity: 0.5;
+	}
+	#diagrams {
+		display: flex;
+		flex-direction: column;
+		gap: 0.6rem;
+		border-top: 1px solid var(--border);
+		padding-top: 0.75rem;
+	}
+	#diagrams summary {
+		cursor: pointer;
+	}
+	#diagrams summary h2 {
+		display: inline;
+		margin: 0;
+		font-size: 1rem;
+	}
+	#diagrams[open] summary {
+		margin-bottom: 0.6rem;
+	}
+	.diagram-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem 1.25rem;
+		margin-bottom: 0.6rem;
+	}
+	.diagram-bar label {
+		font-size: 0.9rem;
+		color: var(--muted);
+	}
+	#diagram {
+		max-width: 100%;
+		font-family: var(--mono);
+		font-size: 0.85rem;
+	}
+	#download {
+		font-size: 0.9rem;
+	}
+	#diagram-view {
+		margin-top: 0.6rem;
+		max-height: 75vh;
+		overflow: auto;
+		border: 1px solid var(--border);
+		border-radius: 0.5rem;
+		/* D2's light theme, as the docs show it. */
+		background: #fff;
+	}
+	#diagram-view:empty {
+		display: none;
+	}
+	#diagram-view svg {
+		display: block;
+		margin: 0 auto;
+		max-width: 100%;
+		height: auto;
+	}
+	#diagram-view.stale {
 		opacity: 0.5;
 	}
 	.entail-problem {

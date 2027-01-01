@@ -1,7 +1,10 @@
 // Builds the checker (apps/web) and the verifier (apps/play) as
 // WebAssembly into src/wasm/, where the page imports them, and copies z3's
-// WebAssembly build from the z3-solver package into public/z3/. `npm run
-// dev` and `npm run build` run this first.
+// WebAssembly build from the z3-solver package into public/z3/, and the
+// licences of both, z3's MIT licence and D2.js's Mozilla Public License 2.0
+// with its third-party notices, into public/licenses/, since the page ships
+// them. `npm run dev` and `npm
+// run build` run this first.
 //
 // It needs cargo. Cloudflare Pages has none, so there (it sets CF_PAGES)
 // this installs rustup first, with only the toolchain rust-toolchain.toml
@@ -75,3 +78,13 @@ const parts = [wasm.subarray(0, half), wasm.subarray(half)].map((bytes, i) => {
 });
 // What the z3 worker loads, by name.
 writeFileSync(join(out, 'files.json'), JSON.stringify({ version, script: `z3-built-${version}.js`, parts }));
+
+// The notices the page links to, from the z3 and D2.js it ships.
+const licenses = join(here, 'public/licenses');
+rmSync(licenses, { recursive: true, force: true });
+const notices = { z3: ['LICENSE.txt'], d2: ['LICENSE.txt', 'THIRD_PARTY_NOTICES.txt'] };
+const packages = { z3, d2: join(here, 'node_modules/@d2lang/d2') };
+for (const [name, files] of Object.entries(notices)) {
+	mkdirSync(join(licenses, name), { recursive: true });
+	for (const file of files) copyFileSync(join(packages[name], file), join(licenses, name, file));
+}

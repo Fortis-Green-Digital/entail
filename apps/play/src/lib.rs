@@ -1,15 +1,16 @@
-//! `entail verify` as a WebAssembly module, for the playground. It reads no
-//! files and runs no z3 of its own: the page passes a whole project as
-//! JSON, and the module asks the page's z3 each question through one
-//! imported function, [`solve`], which blocks until z3 answers.
+//! `entail verify` and `entail diagram` as a WebAssembly module, for the
+//! playground. It reads no files and runs no z3 of its own: the page passes
+//! a whole project as JSON, and the module asks the page's z3 each question
+//! through one imported function, [`solve`], which blocks until z3 answers.
 //!
 //! The page calls [`entail_input`] for a buffer of the input's length,
-//! writes the UTF-8 JSON into it, calls [`entail_verify`], which returns
-//! the report's length, and reads that many bytes from [`entail_output`].
+//! writes the UTF-8 JSON into it, calls [`entail_verify`](fn@entail_verify) or
+//! [`entail_diagram`](fn@entail_diagram), which returns the output's length, and reads that
+//! many bytes from [`entail_output`].
 //! While it runs, each [`solve`] writes z3's output into the buffer
 //! [`entail_answer`] gives and returns its length. The page checks the
-//! project with `apps/web` first and verifies only one with no problems,
-//! as the CLI does, so this module checks nothing itself.
+//! project with `apps/web` first and verifies or draws only one with no
+//! problems, as the CLI does, so this module checks nothing itself.
 //!
 //! Its only `unsafe` is the `#[unsafe(no_mangle)]` that exports each
 //! function by name and the `unsafe extern` block that imports [`solve`].
@@ -33,10 +34,11 @@ unsafe extern "C" {
     safe fn solve(input: *const u8, len: usize) -> usize;
 }
 
-/// The input the page wrote, read by the next [`entail_verify`].
+/// The input the page wrote, read by the next [`entail_verify`](fn@entail_verify) or
+/// [`entail_diagram`](fn@entail_diagram).
 static INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// The report of the last [`entail_verify`].
+/// The output of the last [`entail_verify`](fn@entail_verify) or [`entail_diagram`](fn@entail_diagram).
 static OUTPUT: Mutex<String> = Mutex::new(String::new());
 
 /// z3's output for the last [`solve`].
@@ -66,7 +68,18 @@ pub extern "C" fn entail_verify() -> usize {
     output.len()
 }
 
-/// The report of the last [`entail_verify`].
+/// Draws the diagrams of the project in the input buffer and returns
+/// their JSON's length in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn entail_diagram() -> usize {
+    let input = INPUT.lock().unwrap();
+    let drawn = drawing(&String::from_utf8_lossy(&input), &mut Page);
+    let mut output = OUTPUT.lock().unwrap();
+    *output = drawn;
+    output.len()
+}
+
+/// The output of the last [`entail_verify`](fn@entail_verify) or [`entail_diagram`](fn@entail_diagram).
 #[unsafe(no_mangle)]
 pub extern "C" fn entail_output() -> *const u8 {
     OUTPUT.lock().unwrap().as_ptr()
@@ -109,6 +122,10 @@ struct Request {
     files: Vec<FileIn>,
     /// The most instances of each kind a check covers, as `--slots`.
     slots: usize,
+    /// For [`entail_diagram`](fn@entail_diagram), whether to ask z3 for the moves, as
+    /// `entail diagram --solve`.
+    #[serde(default)]
+    solve: bool,
 }
 
 /// One file of the project.
@@ -196,25 +213,78 @@ fn verify<S: Solver>(mut request: Request, solver: &mut S) -> Report
 where
     S::Error: Display,
 {
-    // The checker saw the files sorted by path, as the CLI passes them.
-    request.files.sort_by(|a, b| a.path.cmp(&b.path));
-    let files: Vec<&FileIn> = request
-        .files
-        .iter()
-        .filter(|f| f.path.ends_with(".onto.entail") || f.path.ends_with(".spec.entail"))
-        .collect();
-    let toml = request.files.iter().find(|f| f.path == "entail.toml");
-    let settings: Settings = toml
-        .and_then(|f| toml::from_str(&f.text).ok())
-        .unwrap_or_default();
+    let (files, listed) = project(&mut request.files);
     let texts: Vec<&str> = files.iter().map(|f| f.text.as_str()).collect();
-    match entail_verify::project::verify(&texts, &products(&settings), request.slots, solver) {
+    match entail_verify::project::verify(&texts, &listed, request.slots, solver) {
         Ok(verified) => shaped(&verified, &files),
         Err(error) => Report {
             error: Some(error),
             ..Report::default()
         },
     }
+}
+
+/// The entail files of `files`, sorted by path, as the checker saw them
+/// and the CLI passes them, and the products its `entail.toml` lists.
+fn project(files: &mut [FileIn]) -> (Vec<&FileIn>, Vec<Product>) {
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let toml = files.iter().find(|f| f.path == "entail.toml");
+    let settings: Settings = toml
+        .and_then(|f| toml::from_str(&f.text).ok())
+        .unwrap_or_default();
+    let entail = files
+        .iter()
+        .filter(|f| f.path.ends_with(".onto.entail") || f.path.ends_with(".spec.entail"));
+    (entail.collect(), products(&settings))
+}
+
+/// What [`drawing`] returns: each diagram `entail diagram` writes, by its
+/// file name, or, when drawing fails, why.
+#[derive(Serialize, Debug, PartialEq, Default)]
+struct Drawing {
+    diagrams: Vec<DiagramOut>,
+    error: Option<String>,
+}
+
+/// One diagram, as D2 text.
+#[derive(Serialize, Debug, PartialEq)]
+struct DiagramOut {
+    /// Its file name, as `Thermostat.states.d2`.
+    name: String,
+    text: String,
+}
+
+/// The diagrams of `json`, a [`Request`], asking `solver` for the moves
+/// when it says to.
+fn drawing<S: Solver>(json: &str, solver: &mut S) -> String
+where
+    S::Error: Display,
+{
+    let drawing = match serde_json::from_str::<Request>(json) {
+        Ok(mut request) => {
+            let (files, listed) = project(&mut request.files);
+            let texts: Vec<&str> = files.iter().map(|f| f.text.as_str()).collect();
+            let solve = request.solve.then_some((solver, request.slots));
+            match entail_diagram::project::diagrams(&texts, &listed, solve) {
+                Ok(drawn) => Drawing {
+                    diagrams: drawn
+                        .into_iter()
+                        .map(|(name, text)| DiagramOut { name, text })
+                        .collect(),
+                    error: None,
+                },
+                Err(error) => Drawing {
+                    error: Some(error),
+                    ..Drawing::default()
+                },
+            }
+        }
+        Err(error) => Drawing {
+            error: Some(format!("not a project: {error}")),
+            ..Drawing::default()
+        },
+    };
+    serde_json::to_string(&drawing).unwrap()
 }
 
 /// Every product `settings` lists, sorted by name, entries or none.
@@ -350,11 +420,22 @@ mod tests {
     /// The report for `json`, through the module's exports, as the page
     /// gets it.
     fn exported(json: &str) -> Value {
+        exported_by(json, entail_verify, false)
+    }
+
+    /// The output of `export` for `json`, through the module's buffers,
+    /// with [`solve`] answering as a broken z3 would when `broken`.
+    fn exported_by(json: &str, export: extern "C" fn() -> usize, broken: bool) -> Value {
+        // Tests run in parallel, and the buffers and [`BROKEN`] are shared.
+        static EXPORTING: Mutex<()> = Mutex::new(());
+        let _one = EXPORTING.lock().unwrap_or_else(|e| e.into_inner());
+        BROKEN.store(broken, Ordering::SeqCst);
         let buffer = entail_input(json.len());
         // SAFETY: `entail_input` returned a buffer of exactly this length.
         unsafe { std::ptr::copy_nonoverlapping(json.as_ptr(), buffer, json.len()) };
-        let len = entail_verify();
-        // SAFETY: the report stays in the module until the next call.
+        let len = export();
+        BROKEN.store(false, Ordering::SeqCst);
+        // SAFETY: the output stays in the module until the next call.
         let out = unsafe { std::slice::from_raw_parts(entail_output(), len) };
         serde_json::from_slice(out).unwrap()
     }
@@ -433,9 +514,7 @@ mod tests {
         });
         assert_eq!(report, expected);
         // Output that is no answer stops verification, and says why.
-        BROKEN.store(true, Ordering::SeqCst);
-        let report = exported(&request);
-        BROKEN.store(false, Ordering::SeqCst);
+        let report = exported_by(&request, entail_verify, true);
         let why = "cannot verify: z3 gave no answer: (error \"line 1\"); entail wrote the script, \
                    so this is a bug in entail or the playground's z3";
         assert_eq!(report["error"], why);
@@ -515,6 +594,73 @@ mod tests {
                 .unwrap()
                 .starts_with("not a project: "),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn draws_each_diagram_and_with_solve_each_products_moves() {
+        let files = [
+            ("specs/a.spec.entail", A),
+            ("README.md", "not drawn"),
+            ("entail.toml", TOML),
+            ("ontology/lamp.onto.entail", LAMP),
+        ];
+        let files: Vec<Value> = files
+            .iter()
+            .map(|(path, text)| json!({"path": path, "text": text}))
+            .collect();
+        let names = |drawing: &Value| -> Vec<String> {
+            let each = drawing["diagrams"].as_array().unwrap().iter();
+            each.map(|d| d["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let request = json!({ "files": files, "slots": 1 }).to_string();
+        let drawing = exported_by(&request, entail_diagram, false);
+        assert_eq!(drawing["error"], Value::Null);
+        assert_eq!(names(&drawing), ["ontology.d2", "Lamp.states.d2"]);
+        let states = drawing["diagrams"][1]["text"].as_str().unwrap();
+        assert!(states.contains("\"Off\" -> \"On\""), "{states}");
+        let request = json!({ "files": files, "slots": 1, "solve": true }).to_string();
+        let drawing = exported_by(&request, entail_diagram, false);
+        assert_eq!(
+            names(&drawing),
+            [
+                "ontology.d2",
+                "Lamp.states.d2",
+                "Lamp.basic.steps.d2",
+                "Lamp.eu.steps.d2",
+                "Lamp.full.steps.d2",
+            ]
+        );
+        // z3 finds `press` can turn the lamp on.
+        let steps = drawing["diagrams"][2]["text"].as_str().unwrap();
+        assert!(
+            steps.contains("\"Off\" -> \"On\": \"press (L-1)\""),
+            "{steps}"
+        );
+    }
+
+    #[test]
+    fn says_why_it_cannot_draw() {
+        let files = [
+            json!({"path": "ontology/lamp.onto.entail", "text": LAMP}),
+            json!({"path": "specs/a.spec.entail", "text": A}),
+        ];
+        let request = json!({ "files": files, "slots": 1, "solve": true }).to_string();
+        let drawing: Value =
+            serde_json::from_str(&drawing(&request, &mut Fixed(Err("z3 stopped")))).unwrap();
+        assert_eq!(
+            drawing,
+            json!({"diagrams": [], "error": "cannot draw: z3 stopped"})
+        );
+        let drawing: Value =
+            serde_json::from_str(&super::drawing("[]", &mut Z3::on_path())).unwrap();
+        assert!(
+            drawing["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("not a project: "),
+            "{drawing}"
         );
     }
 }

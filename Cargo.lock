@@ -259,6 +259,7 @@ name = "entail-play"
 version = "0.1.0"
 dependencies = [
  "entail-check",
+ "entail-diagram",
  "entail-verify",
  "entail-z3",
  "serde",

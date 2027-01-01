@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 entail-check.workspace = true
+entail-diagram.workspace = true
 entail-verify.workspace = true
 entail-z3.workspace = true
 serde.workspace = true

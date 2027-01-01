@@ -10,11 +10,11 @@ entail is a Rust workspace organised by product area. It follows hexagonal layer
 | `libs/dsl` | The lexer (logos), parser (chumsky), spanned syntax tree, and diagnostics. |
 | `libs/check` | `check_project()`: parsing and every check across files, with a link from each name to its definition. |
 | `libs/verify` | Formalising a requirement over one step, with each value as its leaves; the slots that hold each kind's instances; the evaluator; the SMT encoding; the contradiction, conflict, vacuity, and move searches; and `project::verify`, which asks them for every product of a whole project and words what they find, for the CLI and the playground. |
-| `libs/diagram` | D2 text of the ontology, and of how each subject's state groups change: from the requirements as `formalize` reads them, or from what `can_move` in `libs/verify` asks the solver. |
+| `libs/diagram` | D2 text of the ontology, and of how each subject's state groups change: from the requirements as `formalize` reads them, or from what `can_move` in `libs/verify` asks the solver; and `project::diagrams`, which draws every diagram of a whole project, for the CLI and the playground. |
 | `adapters/z3` | The Solver port, implemented by running `z3 -in`. |
 | `apps/cli` | The `entail` binary: reads files, wires the adapters to the core, and prints with ariadne. Also `entail lsp`, and `entail diagram`, which writes `libs/diagram`'s text to files. |
 | `apps/web` | `entail check` as WebAssembly for the site's online editor: a project in as JSON, each file's diagnostics and links out, with no file access. |
-| `apps/play` | `entail verify` as WebAssembly for the playground: a project in as JSON, findings and each product's summary out. It imports one function, `solve`, through which the page's z3 answers each query, and reuses `entail-z3`'s input and answer parsing. |
+| `apps/play` | `entail verify` and `entail diagram` as WebAssembly for the playground: a project in as JSON, findings and each product's summary, or each diagram's D2 text, out. It imports one function, `solve`, through which the page's z3 answers each query, and reuses `entail-z3`'s input and answer parsing. |
 | `xtask` | `cargo xtask`: the mutation ratchet, its guard, the architecture check, and coverage. |
 | `fuzz` | The `check_file` fuzz target. |
 | `editors/entail` | The TextMate grammar and the VS Code and JetBrains clients. |

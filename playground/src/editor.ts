@@ -2,7 +2,9 @@
 // project. The whole project is checked after each edit, as in the docs'
 // online editor, and verified only when the reader asks. Check's problems
 // and verify's findings show in the editor and in lists below it; links
-// from the checker give go-to-definition. Edits are kept per example, in
+// from the checker give go-to-definition. While the diagrams are open, each
+// clean check draws them again, and the possible moves are drawn only when
+// the reader asks, since they need z3. Edits are kept per example, in
 // memory and in localStorage.
 
 import { type ChangeSet, EditorState, Prec, StateEffect } from '@codemirror/state';
@@ -21,7 +23,8 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { type Diagnostic, lintGutter, setDiagnostics } from '@codemirror/lint';
 import type { HighlighterCore } from 'shiki/core';
 import { check, type Checked, type File } from './checker';
-import { Cancelled, type Finding, type Related, type Report, type Run, unavailable, verify } from './verifier';
+import { type Diagram, type Drawing, draw, render } from './diagrams';
+import { Cancelled, drawMoves, type Finding, type Related, type Report, type Run, unavailable, verify } from './verifier';
 
 interface Example {
 	name: string;
@@ -61,6 +64,12 @@ const verifyStatus = element('verify-status');
 const verifyDetail = element('verify-detail');
 const productList = element('products');
 const findingList = element('findings');
+const diagramBox = element<HTMLDetailsElement>('diagrams');
+const diagramPicker = element<HTMLSelectElement>('diagram');
+const movesButton = element<HTMLButtonElement>('moves');
+const download = element<HTMLAnchorElement>('download');
+const diagramStatus = element('diagram-status');
+const diagramView = element('diagram-view');
 const unsaved = element('unsaved');
 const keptNote = element('kept');
 
@@ -85,6 +94,18 @@ let verifiedEdits = -1;
 let running: Run | undefined;
 let since: Map<string, ChangeSet> | undefined;
 const blocked = unavailable();
+
+/** The diagrams drawn last, and how many edits they saw. */
+let diagrams: Diagram[] = [];
+let drawnEdits = -1;
+/** The last moves drawn, and how many edits they saw. */
+let moves: Diagram[] = [];
+let movesEdits = -1;
+/** The drawing of the moves running now, which uses z3 as verify does. */
+let moving: Run<Drawing> | undefined;
+/** Counts drawings and renders, so only the latest one shows. */
+let draws = 0;
+let renders = 0;
 
 // Colours from the editors' TextMate grammar, through Shiki, as the docs'
 // code blocks have them.
@@ -507,9 +528,16 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 
 /** The verify button, and the panel's state, as things stand. */
 function renderVerify() {
+	renderDiagramBar();
 	cancelButton.hidden = !running;
 	verifyButton.hidden = !!running;
-	const why = blocked ?? (checkedClean() ? undefined : 'Fix what check reports first: verify runs on a project that passes it.');
+	const why =
+		blocked ??
+		(checkedClean()
+			? moving
+				? 'Drawing the moves is using z3; wait for it to finish.'
+				: undefined
+			: 'Fix what check reports first: verify runs on a project that passes it.');
 	verifyButton.disabled = !!running || why !== undefined;
 	verifyButton.title = why ?? 'Verify this project (Ctrl-Enter or ⌘-Enter)';
 	if (running) return;
@@ -566,7 +594,7 @@ function renderFindings() {
 }
 
 async function startVerify() {
-	if (running || blocked || !checkedClean()) return;
+	if (running || moving || blocked || !checkedClean()) return;
 	const snapshot = example.files.map(({ path }) => ({ path, text: textOf(path) }));
 	const seen = edits;
 	const name = example.name;
@@ -636,6 +664,170 @@ function cancelVerify() {
 	run?.cancel();
 }
 
+/** The diagrams' controls, as things stand. */
+function renderDiagramBar() {
+	const why =
+		blocked ??
+		(checkedClean() ? (running ? 'Verify is using z3; wait for it to finish.' : undefined) : 'Fix what check reports first.');
+	movesButton.disabled = !moving && why !== undefined;
+	movesButton.title = moving ? 'Stop drawing the moves' : (why ?? 'Ask z3 which moves each product can make');
+	movesButton.textContent = moving ? 'Cancel' : 'Draw possible moves';
+	diagramPicker.disabled = diagrams.length === 0;
+	diagramView.classList.toggle('stale', drawnEdits !== edits);
+}
+
+/** Draws the diagrams again, with the moves last drawn if nothing changed since. */
+async function drawDiagrams() {
+	if (!diagramBox.open) return;
+	renderDiagramBar();
+	if (!checkedClean()) {
+		diagramStatus.textContent =
+			diagrams.length > 0
+				? 'You edited the project, and check reports a problem. Fix it to draw the diagrams again.'
+				: 'Fix what check reports first: diagrams are drawn from a project that passes it.';
+		return;
+	}
+	const run = ++draws;
+	const seen = edits;
+	const files = example.files.map(({ path }) => ({ path, text: textOf(path) }));
+	let drawing: Drawing;
+	try {
+		drawing = await draw(files);
+	} catch (error) {
+		diagramStatus.textContent = `Drawing stopped: ${String((error as Error)?.message ?? error)}`;
+		console.error(error);
+		return;
+	}
+	if (run !== draws || seen !== edits) return;
+	if (drawing.error) {
+		diagramStatus.textContent = drawing.error;
+		return;
+	}
+	if (movesEdits !== seen) moves = [];
+	showDiagrams([...drawing.diagrams, ...moves], seen);
+}
+
+/** Lists `drawn`, which saw `seen` edits, keeping the diagram picked if it is still there. */
+function showDiagrams(drawn: Diagram[], seen: number, pick = diagramPicker.value) {
+	diagrams = drawn;
+	drawnEdits = seen;
+	diagramPicker.replaceChildren(
+		...drawn.map(({ name }) => {
+			const option = document.createElement('option');
+			option.value = name;
+			option.textContent = name;
+			return option;
+		}),
+	);
+	diagramPicker.value = drawn.some((d) => d.name === pick) ? pick : (drawn[0]?.name ?? '');
+	renderDiagramBar();
+	renderDiagram();
+}
+
+/** Renders the diagram picked. */
+async function renderDiagram() {
+	const diagram = diagrams.find((d) => d.name === diagramPicker.value);
+	URL.revokeObjectURL(download.href);
+	download.hidden = !diagram;
+	if (!diagram) {
+		diagramView.replaceChildren();
+		diagramStatus.textContent = 'This project has nothing to draw.';
+		return;
+	}
+	download.href = URL.createObjectURL(new Blob([diagram.text], { type: 'text/plain' }));
+	download.download = diagram.name;
+	const run = ++renders;
+	const slow = window.setTimeout(() => {
+		if (run === renders) diagramStatus.textContent = 'Loading D2, about 4 MB…';
+	}, 300);
+	try {
+		const svg = await render(diagram.text);
+		if (run !== renders) return;
+		diagramView.innerHTML = svg;
+		// D2's SVG fills its box; show it at its own size, narrowed to fit.
+		const drawn = diagramView.querySelector('svg');
+		if (drawn) drawn.style.width = `${drawn.viewBox.baseVal.width}px`;
+		diagramStatus.textContent = diagram.name.endsWith('.steps.d2')
+			? 'The moves z3 found a step can make, with every requirement holding. Faded values are ones no state that meets the invariants holds.'
+			: '';
+	} catch (error) {
+		if (run !== renders) return;
+		diagramView.replaceChildren();
+		diagramStatus.textContent = `D2 could not render ${diagram.name}: ${String((error as Error)?.message ?? error)}`;
+	} finally {
+		window.clearTimeout(slow);
+	}
+}
+
+async function startMoves() {
+	if (moving) {
+		moving.cancel();
+		return;
+	}
+	if (running || blocked || !checkedClean()) return;
+	const snapshot = example.files.map(({ path }) => ({ path, text: textOf(path) }));
+	const seen = edits;
+	const slots = Number(slotsPicker.value);
+	const timeout = Number(timeoutPicker.value) * 1000;
+	let queries = 0;
+	const progress = () => {
+		diagramStatus.textContent =
+			queries === 0
+				? 'Drawing the moves… z3 is starting; the first time, it downloads about 9 MB.'
+				: `Drawing the moves… ${count(queries, 'query', 'queries')} answered`;
+	};
+	const run = drawMoves(snapshot, slots, timeout, (n) => {
+		queries = n;
+		progress();
+	});
+	moving = run;
+	progress();
+	renderVerify();
+	try {
+		const drawing = await run.result;
+		if (moving !== run) return;
+		if (drawing.error) {
+			diagramStatus.textContent = drawing.error;
+			return;
+		}
+		if (seen !== edits) {
+			diagramStatus.textContent = 'You edited the project while the moves were drawn. Draw them again.';
+			return;
+		}
+		moves = drawing.diagrams.filter((d) => d.name.endsWith('.steps.d2'));
+		movesEdits = seen;
+		showDiagrams(drawing.diagrams, seen, moves[0]?.name);
+	} catch (error) {
+		if (moving !== run) return;
+		diagramStatus.textContent =
+			error instanceof Cancelled
+				? 'Drawing the moves cancelled. Fewer instances of each kind, or less time per query, make it finish sooner.'
+				: `Drawing the moves stopped: ${String((error as Error)?.message ?? error)}`;
+	} finally {
+		if (moving === run) {
+			moving = undefined;
+			renderVerify();
+		}
+	}
+}
+
+/** Forgets the diagrams, and stops drawing the moves. */
+function clearDiagrams() {
+	const run = moving;
+	moving = undefined;
+	run?.cancel();
+	diagrams = [];
+	moves = [];
+	drawnEdits = -1;
+	movesEdits = -1;
+	draws += 1;
+	renders += 1;
+	diagramPicker.replaceChildren();
+	diagramView.replaceChildren();
+	download.hidden = true;
+	diagramStatus.textContent = '';
+}
+
 /** Forgets the last verify, and stops one that is running. */
 function clearVerify() {
 	const run = running;
@@ -676,6 +868,7 @@ async function runCheck() {
 	mark();
 	renderFiles();
 	renderProblems();
+	drawDiagrams();
 }
 
 /** The spec named after the example, else its first spec. */
@@ -691,8 +884,11 @@ function choose(name: string) {
 	about.textContent = example.about;
 	window.history.replaceState(null, '', `#${example.name}`);
 	clearVerify();
+	clearDiagrams();
 	states = new Map(example.files.map((f) => [f.path, makeState(f, stored(f.path) ?? f.text)]));
 	results = new Map();
+	// Not checked yet, so nothing runs on it until its first check returns.
+	checkedEdits = -1;
 	current = '';
 	checks += 1;
 	open(firstFile());
@@ -723,6 +919,9 @@ document.addEventListener('keydown', (event) => {
 	startVerify();
 });
 cancelButton.addEventListener('click', cancelVerify);
+diagramBox.addEventListener('toggle', drawDiagrams);
+diagramPicker.addEventListener('change', renderDiagram);
+movesButton.addEventListener('click', startMoves);
 
 reset.addEventListener('click', () => {
 	if (!confirm(`Discard your edits to the ${example.title} example?`)) return;

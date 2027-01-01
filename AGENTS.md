@@ -51,15 +51,19 @@ libs/verify/    formalize() a checked requirement into what it reads in
 libs/diagram/   ontology() and states(): D2 text of the ontology and of
                 each subject's state groups, with a transition for each
                 value a formalized requirement moves a group from and to;
-                steps(): the same with only the moves a solver allows
+                steps(): the same with only the moves a solver allows;
+                project::diagrams() draws every diagram of a project,
+                each product scoped as verify scopes it, for the CLI
+                and apps/play
 apps/web/       `entail check` as a WebAssembly cdylib for the site's
                 online editor: a project in as JSON through exported
                 buffers, each file's diagnostics and links out, with
                 UTF-16 offsets; no wasm-bindgen, and no `unsafe` but
                 `#[unsafe(no_mangle)]` on the exports
-apps/play/      `entail verify` as a WebAssembly cdylib for the
-                playground: a project in as JSON, findings and product
-                summaries out; it imports one function, `solve`, that
+apps/play/      `entail verify` and `entail diagram` as a WebAssembly
+                cdylib for the playground: a project in as JSON,
+                findings and product summaries, or each diagram's D2
+                text, out; it imports one function, `solve`, that
                 blocks while the page's z3 answers, and its only
                 `unsafe` is the exports' `#[unsafe(no_mangle)]` and that
                 `unsafe extern` block; its tests define `solve` natively
@@ -98,9 +102,11 @@ portal/         the developer portal, built like site/: how entail is
 playground/     the playground at play.entail.fgdlabs.com, plain Astro:
                 checks the examples as you type with apps/web and
                 verifies on request with apps/play and z3-solver's
-                WebAssembly z3, in workers; it must be cross-origin
-                isolated, so it is a site of its own, and its npm
-                scripts build both crates with cargo first
+                WebAssembly z3, in workers; draws apps/play's diagrams
+                with D2.js (`@d2lang/d2`), whose bundled D2 must match
+                the d2 render-diagrams.sh pins; it must be
+                cross-origin isolated, so it is a site of its own, and
+                its npm scripts build both crates with cargo first
 release/        `release.sh` builds the release archives on Linux with
                 cargo-zigbuild, each with z3 5.5.0, and with `--publish`
                 uploads them to GitHub; `install.sh` installs one on

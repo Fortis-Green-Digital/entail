@@ -3,14 +3,16 @@
 # for each file listed below, the D2 text `entail diagram --solve` writes for
 # that example, and the SVG that D2 renders from it, in its light theme.
 # Commit both. Run it after changing an example, libs/diagram, how
-# libs/verify formalizes requirements or answers can_move, or how the CLI
-# scopes a product; nothing in npm, Cargo, or the hook runs it.
+# libs/verify formalizes requirements or answers can_move, or how a product
+# is scoped; nothing in npm, Cargo, or the hook runs it.
 #
 # It needs z3 5.5.0 and D2 0.12.2 on PATH, as SETUP.md installs them, and
 # refuses any other: another Z3 can find other steps, which changes the
 # requirements on each label, and another D2 lays the diagrams out
 # differently. It ignores ENTAIL_Z3 and D2's environment variables for the
-# same reason. It replaces the committed files only once every one renders.
+# same reason. The playground's @d2lang/d2 bundles the same D2, so the
+# playground draws these diagrams alike; change its pin together with this.
+# It replaces the committed files only once every one renders.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 

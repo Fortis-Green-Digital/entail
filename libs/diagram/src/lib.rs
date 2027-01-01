@@ -5,10 +5,10 @@
 //! subject, how its state groups change: one transition for each value a
 //! triggered requirement moves a group from and to, as [`formalize`] reads
 //! it, so a value stands for its leaves. Each returns the text of a D2
-//! file; the CLI writes it, and `d2` renders it. [`steps`] draws the
-//! same groups with only the moves a solver finds some step can make,
-//! with every requirement holding, and greys out the values no state that
-//! meets the invariants holds.
+//! file; the CLI writes it, and `d2` renders it, or the playground renders
+//! it with D2.js. [`steps`] draws the same groups with only the moves a
+//! solver finds some step can make, with every requirement holding, and
+//! greys out the values no state that meets the invariants holds.
 //! [`project::diagrams`] draws every diagram of a whole project, scoping
 //! each product as `entail verify` does.
 //!

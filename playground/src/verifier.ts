@@ -8,6 +8,8 @@
 // starts from a fresh one.
 
 import type { File } from './checker';
+import type { Drawing } from './diagrams';
+import wasmUrl from './wasm/entail_play.wasm?url';
 import type { Message, Start } from './verify-worker';
 
 export interface Related {
@@ -133,9 +135,9 @@ function stopZ3() {
 	stopped = performance.now();
 }
 
-export interface Run {
-	/** The report, or why verify could not run. */
-	result: Promise<Report>;
+export interface Run<T = Report> {
+	/** The task's output, or why it could not run. */
+	result: Promise<T>;
 	/** Stops the run; its result then rejects with `Cancelled`. */
 	cancel(): void;
 }
@@ -148,10 +150,34 @@ export class Cancelled extends Error {}
  * `progress` with the number of queries answered so far.
  */
 export function verify(files: File[], slots: number, timeoutMs: number, progress: (queries: number) => void): Run {
+	return start('verify', files, slots, timeoutMs, progress);
+}
+
+/**
+ * Draws the diagrams of `files` with the moves z3 finds possible, as
+ * `entail diagram --solve` does, with the same limits as `verify`.
+ */
+export function drawMoves(
+	files: File[],
+	slots: number,
+	timeoutMs: number,
+	progress: (queries: number) => void,
+): Run<Drawing> {
+	return start('diagram', files, slots, timeoutMs, progress);
+}
+
+/** Runs `task` in a verify worker beside z3, as `verify` describes. */
+function start<T extends { error: string | null }>(
+	task: Start['task'],
+	files: File[],
+	slots: number,
+	timeoutMs: number,
+	progress: (queries: number) => void,
+): Run<T> {
 	const solver = (z3 ??= startZ3());
 	let verifier: Worker | undefined;
 	let stop: (error: Error) => void = () => {};
-	const result = new Promise<Report>((resolve, reject) => {
+	const result = new Promise<T>((resolve, reject) => {
 		stop = reject;
 		solver.ready.then(() => {
 			if (z3 !== solver) return;
@@ -170,8 +196,8 @@ export function verify(files: File[], slots: number, timeoutMs: number, progress
 				}
 				verifier?.terminate();
 				solver.fail = undefined;
-				if ('report' in message) {
-					const report: Report = JSON.parse(message.report);
+				if ('output' in message) {
+					const report: T = JSON.parse(message.output);
 					// z3 may be left broken, or still busy with a question
 					// the verifier stopped waiting on.
 					if (report.error && z3 === solver) stopZ3();
@@ -190,8 +216,8 @@ export function verify(files: File[], slots: number, timeoutMs: number, progress
 				if (z3 === solver) stopZ3();
 				reject(new Error(`The verifier stopped: ${event.message || 'its script could not load'}`));
 			};
-			const start: Start = { ctl: solver.ctl, data: solver.data, port: channel.port2, files, slots, timeoutMs };
-			verifier.postMessage(start, [channel.port2]);
+			const begin: Start = { task, wasmUrl, ctl: solver.ctl, data: solver.data, port: channel.port2, files, slots, timeoutMs };
+			verifier.postMessage(begin, [channel.port2]);
 		}, (error) => {
 			stopZ3();
 			reject(error);
