@@ -68,6 +68,13 @@ apps/play/      `entail verify` and `entail diagram` as a WebAssembly
                 `unsafe` is the exports' `#[unsafe(no_mangle)]` and that
                 `unsafe extern` block; its tests define `solve` natively
                 and run the real z3
+adapters/settings/
+                parse(): an `entail.toml` read from its text, with toml's
+                errors and the `[project]` and `[products]` checks in
+                authors' words; check_products() and listed() for the
+                CLI, apps/web, and apps/play; an adapter only because the
+                toml crate needs std, so it reads no files, and the CLI
+                checks on disk the folders `[paths]` lists
 adapters/z3/    Z3, the Solver that runs `z3 -in` and reads its first line,
                 with z3's cap on quantifier rounds lifted;
                 its tests run the real z3 and stand-in scripts in fixtures/

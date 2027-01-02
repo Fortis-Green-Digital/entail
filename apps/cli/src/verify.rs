@@ -6,7 +6,6 @@
 use std::fmt::Display;
 
 use entail_verify::Solver;
-use entail_verify::project::Product;
 pub use entail_verify::project::{Outcome, Severity, Verified};
 
 use crate::config::Project;
@@ -36,21 +35,12 @@ where
             }
         })
         .collect();
-    entail_verify::project::verify(&texts, &listed(project), bound, solver)
-}
-
-/// The products `project`'s `[products]` lists.
-pub fn listed(project: &Project) -> Vec<Product> {
-    let each = project.products.iter().map(|p| Product {
-        name: p.name.clone(),
-        components: p.components.iter().map(|(c, _)| c.clone()).collect(),
-        pins: p
-            .pins
-            .iter()
-            .map(|pin| (pin.owner.clone(), pin.group.clone(), pin.value.clone()))
-            .collect(),
-    });
-    each.collect()
+    entail_verify::project::verify(
+        &texts,
+        &entail_settings::listed(&project.products),
+        bound,
+        solver,
+    )
 }
 
 #[cfg(test)]
@@ -58,8 +48,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::config::{Pin, Product};
     use entail_check::Role;
+    use entail_settings::{Pin, Product};
     use entail_verify::Answer;
     use entail_z3::Z3;
 

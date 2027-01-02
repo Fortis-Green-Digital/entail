@@ -15,16 +15,14 @@
 //! Its only `unsafe` is the `#[unsafe(no_mangle)]` that exports each
 //! function by name and the `unsafe extern` block that imports [`solve`].
 //! A project here keeps the default folders, as in `apps/web`, and its
-//! `entail.toml` is read only for `[products]`.
+//! `entail.toml` is read with `entail-settings` for `[products]`.
 
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::sync::Mutex;
 
 use entail_verify::project::{Outcome, Product, Severity, Verified};
 use entail_verify::{Answer, Solver};
 use serde::{Deserialize, Serialize};
-use toml::Spanned;
 
 #[link(wasm_import_module = "entail")]
 unsafe extern "C" {
@@ -135,13 +133,6 @@ struct FileIn {
     text: String,
 }
 
-/// The `[products]` table, all the playground reads of `entail.toml`.
-#[derive(Deserialize, Default)]
-struct Settings {
-    #[serde(default)]
-    products: BTreeMap<String, Vec<Spanned<String>>>,
-}
-
 /// What [`report`] returns: what `entail verify --format json` prints, with
 /// UTF-16 offsets as `apps/web` gives them, and each product's summary
 /// line; or, when verification fails, why.
@@ -229,13 +220,15 @@ where
 fn project(files: &mut [FileIn]) -> (Vec<&FileIn>, Vec<Product>) {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let toml = files.iter().find(|f| f.path == "entail.toml");
-    let settings: Settings = toml
-        .and_then(|f| toml::from_str(&f.text).ok())
+    // The page checks the project first, so `entail.toml` has no problems.
+    let listed = toml
+        .and_then(|f| entail_settings::parse(&f.text).ok())
+        .map(|parsed| entail_settings::listed(&parsed.settings.products))
         .unwrap_or_default();
     let entail = files
         .iter()
         .filter(|f| f.path.ends_with(".onto.entail") || f.path.ends_with(".spec.entail"));
-    (entail.collect(), products(&settings))
+    (entail.collect(), listed)
 }
 
 /// What [`drawing`] returns: each diagram `entail diagram` writes, by its
@@ -285,43 +278,6 @@ where
         },
     };
     serde_json::to_string(&drawing).unwrap()
-}
-
-/// Every product `settings` lists, sorted by name, entries or none.
-fn products(settings: &Settings) -> Vec<Product> {
-    let entries: Vec<entail_check::Entry> = settings
-        .products
-        .iter()
-        .flat_map(|(product, entries)| {
-            entries.iter().map(|entry| entail_check::Entry {
-                product,
-                text: entry.get_ref(),
-                span: entry.span(),
-            })
-        })
-        .collect();
-    // A project with problems in `entail.toml` never gets here.
-    let (listed, pinned, _) = entail_check::product_entries(&entries);
-    let each = settings.products.keys().map(|name| Product {
-        name: name.clone(),
-        components: listed
-            .iter()
-            .filter(|l| l.product == name)
-            .map(|l| l.component.to_string())
-            .collect(),
-        pins: pinned
-            .iter()
-            .filter(|p| p.product == name)
-            .map(|p| {
-                (
-                    p.owner.to_string(),
-                    p.group.to_string(),
-                    p.value.to_string(),
-                )
-            })
-            .collect(),
-    });
-    each.collect()
 }
 
 /// `verified`, found in `files`, as the page reads it.

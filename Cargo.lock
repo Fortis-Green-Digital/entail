@@ -211,6 +211,7 @@ dependencies = [
  "entail-check",
  "entail-diagram",
  "entail-dsl",
+ "entail-settings",
  "entail-verify",
  "entail-z3",
  "lsp-server",
@@ -260,10 +261,21 @@ version = "0.1.0"
 dependencies = [
  "entail-check",
  "entail-diagram",
+ "entail-settings",
  "entail-verify",
  "entail-z3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "entail-settings"
+version = "0.1.0"
+dependencies = [
+ "entail-check",
+ "entail-dsl",
+ "entail-verify",
+ "serde",
  "toml",
 ]
 
@@ -280,9 +292,9 @@ version = "0.1.0"
 dependencies = [
  "entail-check",
  "entail-dsl",
+ "entail-settings",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]

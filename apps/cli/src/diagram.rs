@@ -8,7 +8,6 @@ use entail_verify::Solver;
 
 use crate::config::Project;
 use crate::load::File;
-use crate::verify::listed;
 
 /// The diagrams of `files`, a project that `entail check` passes with
 /// settings `project`, as `(file name, D2 text)`, asking `solve`, a solver
@@ -34,5 +33,5 @@ where
             }
         })
         .collect();
-    entail_diagram::project::diagrams(&texts, &listed(project), solve)
+    entail_diagram::project::diagrams(&texts, &entail_settings::listed(&project.products), solve)
 }

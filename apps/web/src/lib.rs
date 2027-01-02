@@ -9,23 +9,22 @@
 //! needs no allocator exports and no JavaScript glue, and its only `unsafe`
 //! is the `#[unsafe(no_mangle)]` that exports each function by name.
 //!
-//! A project here keeps the default folders, `ontology/` and `specs/`, as
-//! every example does, so `entail.toml` is read for `[products]`, whose
-//! entries it checks as the CLI does, and for `[paths]`, which may only
-//! list those folders. A file that is not TOML, or that holds the wrong
-//! type where those tables are, is reported too, since the playground lets
-//! readers edit it. Everything else about the project's settings, and every
-//! other check on them, stays with the CLI. Each `.entail` file's name is
+//! `entail.toml` is read with `entail-settings`, as the CLI reads it, so
+//! every problem the CLI finds in its text is reported here in the same
+//! words. A project here keeps the default folders, `ontology/` and
+//! `specs/`, as every example does, so `[paths]` may only list those; the
+//! CLI's checks that those folders exist need a disk, and this module has
+//! none. Each `.entail` file's name is
 //! checked as the CLI checks it: its extension must give its role, and an
 //! ontology file must sit under `ontology/` with a name an import can write.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use entail_check::{Entry, Role, Source};
+use entail_check::{Role, Source};
 use entail_dsl::Diagnostic;
+use entail_settings::{Folders, Settings};
 use serde::{Deserialize, Serialize};
-use toml::Spanned;
 
 /// The input the page wrote, read by the next [`entail_check`].
 static INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -119,56 +118,33 @@ struct LinkOut {
     target: usize,
 }
 
-/// The `[products]` and `[paths]` tables, all the editor reads of
-/// `entail.toml`.
-#[derive(Deserialize, Default)]
-struct Settings {
-    #[serde(default)]
-    products: BTreeMap<String, Vec<Spanned<String>>>,
-    #[serde(default)]
-    paths: Paths,
-}
-
-/// The `[paths]` table, which may only list the default folders.
-#[derive(Deserialize, Default)]
-struct Paths {
-    specs: Option<Spanned<Vec<String>>>,
-    ontology: Option<Spanned<Vec<String>>>,
-}
-
-/// The settings `text` holds, or why they cannot be read.
+/// The settings `text` holds, or every problem with them: the CLI's, and a
+/// folder other than the default, which this editor keeps.
 fn settings(text: &str) -> Result<Settings, Vec<Diagnostic>> {
-    let settings: Settings = toml::from_str(text).map_err(|error| {
-        // toml's message ends with a newline, and may run to several lines.
-        let reason = error.message().trim_end().replace('\n', " ");
-        let span = error.span().unwrap_or(0..0);
-        Vec::from([Diagnostic {
-            message: format!("`entail.toml` cannot be read: {reason}"),
-            label: "fix this first: the products are read from this file".to_string(),
-            span,
-            related: Vec::new(),
-        }])
-    })?;
-    let problems: Vec<Diagnostic> = [
-        ("specs", &settings.paths.specs),
-        ("ontology", &settings.paths.ontology),
-    ]
-    .into_iter()
-    .filter_map(|(key, listed)| {
-        let listed = listed.as_ref()?;
-        (listed.get_ref() != &[key]).then(|| Diagnostic {
-            message: format!(
-                "this editor keeps the default folders, so `{key}` must list only `{key}`"
-            ),
-            label: format!("write `{key} = [\"{key}\"]`, or remove it"),
-            span: listed.span(),
-            related: Vec::new(),
-        })
-    })
-    .collect();
+    let parsed = entail_settings::parse(text)?;
+    let mut problems = parsed.problems;
+    let lists: [(&str, &Option<Folders>); 2] = [
+        ("specs", &parsed.settings.specs),
+        ("ontology", &parsed.settings.ontology),
+    ];
+    for (key, listed) in lists {
+        let Some(listed) = listed else { continue };
+        let names: Vec<&str> = listed.folders.iter().map(|(f, _)| f.as_str()).collect();
+        if names != [key] {
+            problems.push(Diagnostic {
+                message: format!(
+                    "this editor keeps the default folders, so `{key}` must list only `{key}`"
+                ),
+                label: format!("write `{key} = [\"{key}\"]`, or remove it"),
+                span: listed.span.clone(),
+                related: Vec::new(),
+            });
+        }
+    }
     if problems.is_empty() {
-        Ok(settings)
+        Ok(parsed.settings)
     } else {
+        problems.sort_by_key(|d| d.span.start);
         Err(problems)
     }
 }
@@ -197,34 +173,16 @@ fn check(mut files: Vec<FileIn>) -> Vec<FileOut> {
         })
         .collect();
     let toml = files.iter().position(|f| f.path == "entail.toml");
-    let settings = match toml.map(|i| (i, settings(&files[i].text))) {
-        None => Settings::default(),
-        Some((_, Ok(settings))) => settings,
-        // As in the CLI, a project whose `entail.toml` cannot be read
-        // reports that alone.
+    let products = match toml.map(|i| (i, settings(&files[i].text))) {
+        None => Vec::new(),
+        Some((_, Ok(settings))) => settings.products,
+        // As in the CLI, a project whose `entail.toml` has problems of its
+        // own reports those alone.
         Some((i, Err(problems))) => {
             out[i].diagnostics = problems.iter().map(|d| shape(d, &files, i, &[])).collect();
             return out;
         }
     };
-    let entries: Vec<Entry> = settings
-        .products
-        .iter()
-        .flat_map(|(product, entries)| {
-            entries.iter().map(|entry| Entry {
-                product,
-                text: entry.get_ref(),
-                span: entry.span(),
-            })
-        })
-        .collect();
-    let (listed, pinned, problems) = entail_check::product_entries(&entries);
-    // As in the CLI, a project whose `entail.toml` has problems of its own
-    // reports those alone.
-    if let (Some(i), false) = (toml, problems.is_empty()) {
-        out[i].diagnostics = problems.iter().map(|d| shape(d, &files, i, &[])).collect();
-        return out;
-    }
     let mut members = Vec::new();
     let mut sources = Vec::new();
     // Why no import can name each ontology file that none can, by index.
@@ -284,7 +242,7 @@ fn check(mut files: Vec<FileIn>) -> Vec<FileOut> {
             .collect();
     }
     if let Some(i) = toml {
-        out[i].diagnostics = entail_check::check_products(&sources, &listed, &pinned)
+        out[i].diagnostics = entail_settings::check_products(&sources, &products)
             .iter()
             .map(|d| shape(d, &files, i, &[]))
             .collect();
@@ -432,10 +390,10 @@ mod tests {
 
     #[test]
     fn an_entail_toml_with_problems_of_its_own_is_all_reported() {
-        let toml = "[products]\nbad = [\"Lamp.market =\"]\n";
+        let toml = "[project]\nbase_iri = \"x:#\"\n[products]\nbad = [\"Lamp.market =\"]\n";
         let report = run(&[("entail.toml", toml), ("specs/a.spec.entail", "subject")]);
         let found = &file(&report, "entail.toml")["diagnostics"];
-        let entry = toml.find('"').unwrap();
+        let entry = toml.find("\"Lamp").unwrap();
         let expected = json!([{
             "from": entry,
             "to": entry + "\"Lamp.market =\"".len(),
@@ -501,32 +459,48 @@ mod tests {
     }
 
     #[test]
-    fn an_entail_toml_that_cannot_be_read_or_moves_a_folder_is_reported_alone() {
+    fn an_entail_toml_is_read_as_the_cli_reads_it_and_keeps_the_default_folders() {
         let spec = ("specs/a.spec.entail", "subject");
-        for (toml, at) in [
-            ("[products\n", ""),
-            ("[products]\nfull = \"Display\"\n", "\"Display\""),
-            ("[paths]\nspecs = 3\n", "3"),
+        let base = "[project]\nbase_iri = \"x:#\"\n";
+        // The CLI's words, from `entail-settings`, reported alone.
+        for (toml, expected, at) in [
+            ("[products\n".to_string(), "unclosed table", ""),
+            (
+                format!("{base}[products]\nfull = \"Display\"\n"),
+                "expected a list here, not a string",
+                "\"Display\"",
+            ),
+            (
+                format!("{base}[paths]\nspec = [\"specs\"]\n"),
+                "entail has no setting `spec`",
+                "spec",
+            ),
+            (
+                "[paths]\nspecs = [\"specs\"]\n".to_string(),
+                "`entail.toml` has no `[project]` table",
+                "",
+            ),
+            (
+                "[project]\nbase_iri = \"example.com/t#\"\n".to_string(),
+                "`base_iri` must be absolute, starting with a scheme such as `https:`",
+                "\"example.com/t#\"",
+            ),
         ] {
-            let report = run(&[("entail.toml", toml), spec]);
-            let found = messages(&report, "entail.toml", toml);
+            let report = run(&[("entail.toml", &toml), spec]);
+            let found = messages(&report, "entail.toml", &toml);
             let [(message, text)] = found[..] else {
                 panic!("{toml:?}: {report}");
             };
-            assert!(
-                message.starts_with("`entail.toml` cannot be read: "),
-                "{message}"
-            );
-            assert!(!message.contains('\n'), "{message:?}");
-            assert_eq!(text, at, "{toml:?}");
+            assert_eq!((message, text), (expected, at), "{toml:?}");
             assert_eq!(
                 file(&report, "specs/a.spec.entail")["diagnostics"],
                 json!([])
             );
         }
-        let toml = "[paths]\nspecs = [\"specs\"]\nontology = [\"ontology\", \"shared\"]\n";
-        let report = run(&[("entail.toml", toml), spec]);
-        let found = messages(&report, "entail.toml", toml);
+        let toml =
+            format!("{base}[paths]\nspecs = [\"specs\"]\nontology = [\"ontology\", \"shared\"]\n");
+        let report = run(&[("entail.toml", &toml), spec]);
+        let found = messages(&report, "entail.toml", &toml);
         assert_eq!(
             found,
             [(
@@ -538,13 +512,15 @@ mod tests {
             file(&report, "specs/a.spec.entail")["diagnostics"],
             json!([])
         );
-        let both = "[paths]\nspecs = [\"requirements\"]\nontology = []\n";
+        // Sorted by where they start, with the CLI's problems.
+        let both =
+            "[paths]\nspecs = [\"requirements\"]\nontology = []\n[project]\nbase_iri = \"x\"\n";
         let report = run(&[("entail.toml", both), spec]);
         let texts: Vec<&str> = messages(&report, "entail.toml", both)
             .iter()
             .map(|m| m.1)
             .collect();
-        assert_eq!(texts, ["[\"requirements\"]", "[]"]);
+        assert_eq!(texts, ["[\"requirements\"]", "[]", "\"x\""]);
     }
 
     #[test]

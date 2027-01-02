@@ -861,7 +861,7 @@ fn check_group(group: &Group, cwd: &Path, open: &Open, found: &mut Found) {
     }
     let mut checked = entail_check::check_project(&sources);
     let listed = group.products.as_ref();
-    let products = listed.map(|listed| product_problems(&sources, &listed.products));
+    let products = listed.map(|listed| entail_settings::check_products(&sources, &listed.products));
     for member in loaded.reported {
         let mut diagnostics = std::mem::take(&mut checked.diagnostics[member]);
         let mut links = std::mem::take(&mut checked.links[member]);
@@ -900,36 +900,6 @@ fn check_group(group: &Group, cwd: &Path, open: &Open, found: &mut Found) {
         };
         found.entries.push(Entry { path, outcome });
     }
-}
-
-/// A diagnostic for each component a product lists that the project does not
-/// define as a component, and each pin of what is not a `const` group's value.
-fn product_problems(sources: &[Source], products: &[config::Product]) -> Vec<Diagnostic> {
-    let listed: Vec<entail_check::Listed> = products
-        .iter()
-        .flat_map(|p| {
-            p.components
-                .iter()
-                .map(|(component, span)| entail_check::Listed {
-                    product: &p.name,
-                    component,
-                    span: span.clone(),
-                })
-        })
-        .collect();
-    let pinned: Vec<entail_check::Pinned> = products
-        .iter()
-        .flat_map(|p| {
-            p.pins.iter().map(|pin| entail_check::Pinned {
-                product: &p.name,
-                owner: &pin.owner,
-                group: &pin.group,
-                value: &pin.value,
-                span: pin.span.clone(),
-            })
-        })
-        .collect();
-    entail_check::check_products(sources, &listed, &pinned)
 }
 
 /// Writes every entry to `err`, with each problem's source, in colour if

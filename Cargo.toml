@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "adapters/settings",
     "adapters/z3",
     "apps/cli",
     "apps/play",
@@ -39,6 +40,7 @@ url = "2.5.9"
 entail-check = { path = "libs/check" }
 entail-diagram = { path = "libs/diagram" }
 entail-dsl = { path = "libs/dsl" }
+entail-settings = { path = "adapters/settings" }
 entail-verify = { path = "libs/verify" }
 entail-z3 = { path = "adapters/z3" }
 

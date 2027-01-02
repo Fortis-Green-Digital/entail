@@ -12,6 +12,7 @@ clap.workspace = true
 entail-check.workspace = true
 entail-diagram.workspace = true
 entail-dsl.workspace = true
+entail-settings.workspace = true
 entail-verify.workspace = true
 entail-z3.workspace = true
 lsp-server.workspace = true

@@ -14,6 +14,6 @@ crate-type = ["cdylib"]
 [dependencies]
 entail-check.workspace = true
 entail-dsl.workspace = true
+entail-settings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
