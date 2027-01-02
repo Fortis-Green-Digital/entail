@@ -3,4 +3,4 @@
 # checks every bank of up to three cars and three floors, or as many as
 # `--slots`.
 [project]
-base_iri = "https://example.com/lifts#"
+base_iri = "https://entail.fgdlabs.com/examples/lifts#"  # use an address under your own domain

@@ -2,4 +2,4 @@
 # check` in this folder checks every file, and `entail verify` checks every
 # tree of up to three folders and three files, or as many as `--slots`.
 [project]
-base_iri = "https://example.com/drive#"
+base_iri = "https://entail.fgdlabs.com/examples/drive#"  # use an address under your own domain

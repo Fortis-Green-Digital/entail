@@ -23,6 +23,12 @@ ontology = ["ontology"]
 
 `base_iri` is required. The `specs` and `ontology` paths default to the values above. Ontology roots may not overlap, so each file has one module name. [The configuration reference](/reference/config/) lists every key.
 
+### Why a project has a base IRI
+
+The base IRI keeps open the option of referring to a project's rules and terms from anywhere, not only from inside the project. An IRI is a web-style address, which may hold non-ASCII characters. Adding a name to `base_iri` gives that name an address no other project shares: with the base above, the `Thermostat` object would be `https://example.com/thermostat#Thermostat`. That is why the base must end in `#` or `/`.
+
+Any tool outside entail could use such addresses to point at a rule or term, such as an issue tracker, a test report, or an RDF/OWL ontology. entail has none of these integrations yet, and `entail check` and `entail verify` never use the value. The key is required now so a project picks its addresses before anything refers to them, because changing the base later would change every address. The address need not load in a browser. Pick one under a domain you control, so no other project's names can share it.
+
 ## Imports
 
 `import hvac.sensors` makes the module's terms available in the file that imports it.

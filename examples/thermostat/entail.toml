@@ -1,6 +1,6 @@
 # A small entail project. `entail check` in this folder checks every file.
 [project]
-base_iri = "https://example.com/thermostat#"
+base_iri = "https://entail.fgdlabs.com/examples/thermostat#"  # use an address under your own domain
 
 # These are the defaults, listed to show them.
 [paths]

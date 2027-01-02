@@ -3,4 +3,4 @@
 # policy must rule out. `entail verify` checks every site of up to three
 # users, or as many as `--slots`.
 [project]
-base_iri = "https://example.com/access#"
+base_iri = "https://entail.fgdlabs.com/examples/access#"  # use an address under your own domain
