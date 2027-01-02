@@ -70,9 +70,10 @@ const docs = 'https://entail.fgdlabs.com';
 		<main>
 			<div class="toolbar">
 				<label>
-					<span>Example</span>
+					<span>Project</span>
 					<select id="example"></select>
 				</label>
+				<button id="new-project" type="button" title="Start a project of your own">New project</button>
 				<p id="about"></p>
 				<button id="reset" type="button" title="Discard your changes, and the files you added">Reset example</button>
 			</div>
@@ -163,7 +164,7 @@ const docs = 'https://entail.fgdlabs.com';
 				time per query that verify takes.
 				Upload <code>.entail</code> files, a folder, or a zip, or drop them on the file list; Download .zip saves the
 				project as a folder <code>entail check</code> reads.
-				<span id="kept">{' '}Your edits, and the files you add, stay in this browser until you reset the example.</span>
+				<span id="kept">{' '}Your edits, and the files you add, stay in this browser until you reset the example or delete the project.</span>
 			</p>
 			<p class="hint">
 				<!-- D2.js 0.5.2's source is D2's v0.12.2 tag; change both with its pin in package.json. -->

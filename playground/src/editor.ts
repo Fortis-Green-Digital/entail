@@ -6,7 +6,8 @@
 // clean check draws them again, and the possible moves are drawn only when
 // the reader asks, since they need z3. Readers add, rename, and delete
 // files, so each example is its built-in files plus the reader's changes,
-// kept per example as one record, in memory and in localStorage.
+// kept per example as one record, in memory and in localStorage. Readers
+// also make projects of their own, kept the same way, with their names.
 
 import { type ChangeSet, EditorState, Prec, StateEffect } from '@codemirror/state';
 import {
@@ -33,6 +34,8 @@ interface Example {
 	title: string;
 	about: string;
 	files: File[];
+	/** Whether the reader made it, rather than the site's build. */
+	own?: boolean;
 }
 
 /** What a diagnostic or a finding shows in a tooltip. */
@@ -51,6 +54,7 @@ const examples: Example[] = data.examples;
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const picker = element<HTMLSelectElement>('example');
+const newProjectButton = element<HTMLButtonElement>('new-project');
 const about = element('about');
 const reset = element<HTMLButtonElement>('reset');
 const fileList = element('files');
@@ -323,11 +327,19 @@ const view = new EditorView({ parent: element('code') });
 
 /** Where an example's files are stored while they differ from its own. */
 const key = (name: string) => `entail-playground:${name}`;
+/** Where a project of the reader's own is stored, and the list of their names. */
+const projectKey = (name: string) => `entail-playground-project:${name}`;
+const PROJECTS = 'entail-playground-projects';
+
+/** Where `of`'s files are stored. */
+const storageKey = (of: Example) => (of.own ? projectKey(of.name) : key(of.name));
+/** What the URL's hash and the picker call `of`. */
+const idOf = (of: Example) => (of.own ? `mine/${of.name}` : of.name);
 
 /**
- * Each changed example's files, by name, for as long as the page is open,
- * so changes survive a switch of example even when localStorage is off or
- * full.
+ * Each changed example's and own project's files, by storage key, for as
+ * long as the page is open, so changes survive a switch of project even
+ * when localStorage is off or full.
  */
 const kept = new Map<string, File[]>();
 
@@ -346,9 +358,9 @@ function asFiles(value: unknown): File[] | undefined {
  * those become one record the first time the example is read.
  */
 function stored(of: Example): File[] | undefined {
-	if (kept.has(of.name)) return kept.get(of.name);
+	if (kept.has(storageKey(of))) return kept.get(storageKey(of));
 	try {
-		const record = localStorage.getItem(key(of.name));
+		const record = localStorage.getItem(storageKey(of));
 		if (record !== null) return asFiles(JSON.parse(record)?.files);
 		const old = of.files.map(({ path }) => `${key(of.name)}:${path}`);
 		if (old.every((k) => localStorage.getItem(k) === null)) return undefined;
@@ -373,15 +385,19 @@ function pristine(files: File[]): boolean {
 	);
 }
 
-/** Keeps the project's files, or forgets them once they are the example's own again. */
+/**
+ * Keeps the project's files, or forgets an example's once they are its
+ * own again. A project of the reader's own is always kept.
+ */
 function persist() {
 	const files = currentFiles();
-	const same = pristine(files);
-	if (same) kept.delete(example.name);
-	else kept.set(example.name, files);
+	const same = !example.own && pristine(files);
+	const at = storageKey(example);
+	if (same) kept.delete(at);
+	else kept.set(at, files);
 	try {
-		if (same) localStorage.removeItem(key(example.name));
-		else localStorage.setItem(key(example.name), JSON.stringify({ files }));
+		if (same) localStorage.removeItem(at);
+		else localStorage.setItem(at, JSON.stringify({ files }));
 		unsaved.hidden = true;
 	} catch {
 		// Storage is off, as in some private windows, or full.
@@ -390,8 +406,9 @@ function persist() {
 	keptNote.hidden = !unsaved.hidden;
 }
 
-/** Whether `path` is new or differs from the example's own file. */
+/** Whether `path` is new or differs from the example's own file; never, in an own project. */
 function edited(path: string): boolean {
+	if (example.own) return false;
 	return textOf(path) !== example.files.find((f) => f.path === path)?.text;
 }
 
@@ -538,7 +555,7 @@ function renderFiles() {
 			return [...heading, button];
 		}),
 	);
-	reset.disabled = pristine(currentFiles());
+	reset.disabled = !example.own && pristine(currentFiles());
 	renderFileBar();
 }
 
@@ -675,7 +692,7 @@ async function startVerify() {
 	if (running || moving || blocked || !checkedClean()) return;
 	const snapshot = currentFiles();
 	const seen = edits;
-	const name = example.name;
+	const project = example;
 	since = new Map();
 	const slots = Number(slotsPicker.value);
 	const timeout = Number(timeoutPicker.value) * 1000;
@@ -704,7 +721,7 @@ async function startVerify() {
 	renderVerify();
 	try {
 		const done = await run.result;
-		if (running !== run || example.name !== name) return;
+		if (running !== run || example !== project) return;
 		const moves = since;
 		findings = new Map(
 			done.files.map((file) => [file.path, file.findings.map((f) => follow(f, file.path, (p) => moves?.get(p)))]),
@@ -1197,11 +1214,19 @@ function firstFile(): string {
 	return named ?? specs[0] ?? paths[0] ?? '';
 }
 
-function choose(name: string) {
-	example = examples.find((e) => e.name === name) ?? examples[0];
-	picker.value = example.name;
+/** Every example, then the reader's own projects. */
+const everything = () => [...examples, ...projects];
+
+/** Opens the example or own project `id` names, else the first example. */
+function choose(id: string) {
+	example = everything().find((e) => idOf(e) === id) ?? examples[0];
+	picker.value = idOf(example);
 	about.textContent = example.about;
-	window.history.replaceState(null, '', `#${example.name}`);
+	reset.textContent = example.own ? 'Delete project' : 'Reset example';
+	reset.title = example.own
+		? 'Delete this project and its files from this browser'
+		: 'Discard your changes, and the files you added';
+	window.history.replaceState(null, '', `#${idOf(example)}`);
 	clearVerify();
 	clearDiagrams();
 	transferStatus.replaceChildren();
@@ -1219,18 +1244,116 @@ function choose(name: string) {
 	runCheck();
 }
 
-picker.append(
-	...examples.map(({ name, title }) => {
-		const option = document.createElement('option');
-		option.value = name;
-		option.textContent = title;
-		return option;
-	}),
-);
+/** What an own project's picker entry and its about line say. */
+const mine = (name: string): Example => ({
+	name,
+	title: name,
+	about: 'Your project, kept in this browser only. Download .zip to keep a copy or move it.',
+	files: [],
+	own: true,
+});
+
+/** The reader's own projects, from the list kept in this browser. */
+let projects: Example[] = [];
+try {
+	const names: unknown = JSON.parse(localStorage.getItem(PROJECTS) ?? '[]');
+	if (Array.isArray(names)) projects = names.filter((n) => typeof n === 'string').map(mine);
+} catch {
+	// Storage is off, or holds something else under the key.
+}
+
+/** Keeps the list of own projects' names. */
+function saveProjects() {
+	try {
+		localStorage.setItem(PROJECTS, JSON.stringify(projects.map((p) => p.name)));
+	} catch {
+		unsaved.hidden = false;
+		keptNote.hidden = true;
+	}
+}
+
+/** Lists the examples, then the reader's own projects. */
+function renderPicker() {
+	const group = (label: string, of: Example[]) => {
+		const options = document.createElement('optgroup');
+		options.label = label;
+		options.append(
+			...of.map((e) => {
+				const option = document.createElement('option');
+				option.value = idOf(e);
+				option.textContent = e.title;
+				return option;
+			}),
+		);
+		return options;
+	};
+	picker.replaceChildren(group('Examples', examples));
+	if (projects.length > 0) picker.append(group('Your projects', projects));
+	picker.value = idOf(example);
+}
+
+/** A new project's files: settings, and a lamp to start from. */
+const starter = (name: string): File[] => [
+	{ path: SETTINGS, text: `[project]\nbase_iri = "https://example.com/${name}#"\n` },
+	{
+		path: 'ontology/lamp.onto.entail',
+		text: '// An object: its state groups, the actions it takes, and the events it receives.\nobject Lamp {\n  power = Off | On\n  on press()\n}\n',
+	},
+	{
+		path: 'specs/lamp.spec.entail',
+		text: 'import lamp\n\nsubject Lamp\n\nrequirement LAMP-001 { while the Lamp is Off, when press, the Lamp shall be On }\nrequirement LAMP-002 { while the Lamp is On, when press, the Lamp shall be Off }\n',
+	},
+];
+
+/** Asks for a name, and makes a project of it from the starter files. */
+function newProject() {
+	let asked = 'Name your project. It stays in this browser; Download .zip keeps a copy.';
+	for (;;) {
+		const name = prompt(asked)?.trim();
+		if (!name) return;
+		if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) {
+			asked = `"${name}" will not do: use up to 40 letters, digits, _ and -, starting with a letter or digit.`;
+		} else if (projects.some((p) => p.name === name)) {
+			asked = `You already have a project named "${name}". Choose another name.`;
+		} else {
+			const project = mine(name);
+			const files = starter(name);
+			kept.set(storageKey(project), files);
+			try {
+				localStorage.setItem(storageKey(project), JSON.stringify({ files }));
+			} catch {
+				// Kept in memory; `persist` shows the note on the first edit.
+			}
+			projects = [...projects, project].sort((a, b) => byPath(a.name, b.name));
+			saveProjects();
+			choose(idOf(project));
+			renderPicker();
+			return;
+		}
+	}
+}
+
+/** Deletes the own project open now, and opens the first example. */
+function deleteProject() {
+	if (!confirm(`Delete your project ${example.name} and its files? Download .zip first to keep a copy.`)) return;
+	const gone = example;
+	kept.delete(storageKey(gone));
+	try {
+		localStorage.removeItem(storageKey(gone));
+	} catch {
+		// Nothing was stored.
+	}
+	projects = projects.filter((p) => p !== gone);
+	saveProjects();
+	choose(examples[0].name);
+	renderPicker();
+}
+
 picker.addEventListener('change', () => choose(picker.value));
+newProjectButton.addEventListener('click', newProject);
 window.addEventListener('hashchange', () => {
-	const name = location.hash.slice(1);
-	if (name !== example.name && examples.some((e) => e.name === name)) choose(name);
+	const id = location.hash.slice(1);
+	if (id !== idOf(example) && everything().some((e) => idOf(e) === id)) choose(id);
 });
 verifyButton.addEventListener('click', startVerify);
 // The editor's own keymap takes the shortcut while it has focus; this
@@ -1246,10 +1369,14 @@ diagramPicker.addEventListener('change', renderDiagram);
 movesButton.addEventListener('click', startMoves);
 
 reset.addEventListener('click', () => {
+	if (example.own) {
+		deleteProject();
+		return;
+	}
 	if (!confirm(`Discard your changes to the ${example.title} example, and the files you added to it?`)) return;
-	kept.delete(example.name);
+	kept.delete(storageKey(example));
 	try {
-		localStorage.removeItem(key(example.name));
+		localStorage.removeItem(storageKey(example));
 	} catch {
 		// Nothing was stored.
 	}
@@ -1291,7 +1418,7 @@ downloadProject.addEventListener('click', () => {
 });
 renameButton.addEventListener('click', () => ask(current));
 deleteButton.addEventListener('click', () => {
-	const own = example.files.some((f) => f.path === current);
+	const own = !example.own && example.files.some((f) => f.path === current);
 	const undo = own ? ' Reset brings it back.' : '';
 	if (busy() || !confirm(`Delete ${current}?${undo}`)) return;
 	remove(current);
@@ -1314,7 +1441,8 @@ fileForm.addEventListener('submit', (event) => {
 	else add(path);
 });
 
-choose(location.hash.slice(1));
+choose(decodeURIComponent(location.hash.slice(1)));
+renderPicker();
 
 // Shiki is most of the page's script, so it loads after the editor works,
 // and colours follow.
