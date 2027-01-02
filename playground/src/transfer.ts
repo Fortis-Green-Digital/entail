@@ -79,8 +79,10 @@ export function place(entries: Entry[], skipped: string[]): Upload {
 	const kept: Entry[] = [];
 	for (const entry of entries) {
 		const path = clean(entry.path);
-		if (entry.path.toLowerCase().endsWith('.zip')) skipped.push(`${entry.path}: a zip inside a zip is not opened`);
-		else if (!wanted(entry.path)) continue;
+		// Some Windows zip tools write `\` between folders.
+		const raw = entry.path.replaceAll('\\', '/');
+		if (raw.toLowerCase().endsWith('.zip')) skipped.push(`${entry.path}: a zip inside a zip is not opened`);
+		else if (!wanted(raw)) continue;
 		else if (!path) skipped.push(`${entry.path} is in a hidden folder, or outside the upload`);
 		else kept.push({ ...entry, path });
 	}
@@ -121,7 +123,8 @@ export function place(entries: Entry[], skipped: string[]): Upload {
 			continue;
 		}
 		try {
-			files.set(placed, decoder.decode(bytes));
+			// The editor keeps `\n` alone, as Windows files may not.
+			files.set(placed, decoder.decode(bytes).replace(/\r\n?/g, '\n'));
 		} catch {
 			skipped.push(`${placed} is not UTF-8 text`);
 		}
