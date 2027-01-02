@@ -1,8 +1,9 @@
 // Files in and out of the playground. An upload, whether files, a dropped
 // folder, or a zip, becomes a list of project files: where an
 // `entail.toml` is, the files under its folder keep their paths from it,
-// as on disk; otherwise each `.entail` file goes to `ontology/` or
-// `specs/` by its extension, unless it is there already. A download of a
+// as on disk, and only those `entail check` would find are kept; otherwise
+// each `.entail` file goes to `ontology/` or `specs/` by its extension,
+// unless it is there already. Every file left out or renamed is reported. A download of a
 // whole project is a zip of one folder, laid out as `entail check` reads
 // a project, so it checks unchanged once unzipped.
 
@@ -19,16 +20,27 @@ export interface Entry {
 	bytes: Uint8Array;
 }
 
-/** What an upload holds: the project files, and why any other file was left out. */
+/** What an upload holds: the project files, why any other file was left out, and which were renamed. */
 export interface Upload {
 	files: File[];
 	skipped: string[];
+	renamed: string[];
+}
+
+/** `path` under a name `taken` lacks, as `specs/door_2.spec.entail` for `specs/door.spec.entail`. */
+export function fresh(path: string, taken: Set<string>): string {
+	const end = ['.onto.entail', '.spec.entail', '.entail', '.toml'].find((e) => path.endsWith(e)) ?? '';
+	const stem = path.slice(0, path.length - end.length);
+	for (let n = 2; ; n += 1) {
+		const name = `${stem}_${n}${end}`;
+		if (!taken.has(name)) return name;
+	}
 }
 
 /** `n` bytes in KB, or in MB from 1 MB up. */
 const kb = (n: number) => (n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${Math.round(n / 1024 / 1024)} MB`);
 
-/** `path` with `/` between its parts, or none if it climbs out or is hidden. */
+/** `path` with `/` between its parts, or none if it climbs out, is hidden, or is empty. */
 function clean(path: string): string | undefined {
 	const parts = path.replaceAll('\\', '/').split('/').filter((part) => part !== '' && part !== '.');
 	if (parts.some((part) => part === '..' || part.startsWith('.') || part === '__MACOSX')) return undefined;
@@ -58,12 +70,19 @@ export function unzip(name: string, zip: Uint8Array, skipped: string[]): Entry[]
 /** Whether `path` is a file a project holds: an `.entail` file or `entail.toml`. */
 const wanted = (path: string) => path.endsWith('.entail') || path === 'entail.toml' || path.endsWith('/entail.toml');
 
+/** Whether `entail check` finds the file at `placed`, a path from the project's folder. */
+const found = (placed: string) =>
+	placed === 'entail.toml' || placed.startsWith('specs/') || placed.startsWith('ontology/');
+
 /** The project files in `entries`, placed as the top of this module says. */
 export function place(entries: Entry[], skipped: string[]): Upload {
 	const kept: Entry[] = [];
 	for (const entry of entries) {
 		const path = clean(entry.path);
-		if (path && wanted(path)) kept.push({ ...entry, path });
+		if (entry.path.toLowerCase().endsWith('.zip')) skipped.push(`${entry.path}: a zip inside a zip is not opened`);
+		else if (!wanted(entry.path)) continue;
+		else if (!path) skipped.push(`${entry.path} is in a hidden folder, or outside the upload`);
+		else kept.push({ ...entry, path });
 	}
 	// The shallowest `entail.toml` marks the project's folder.
 	const settings = kept
@@ -73,15 +92,29 @@ export function place(entries: Entry[], skipped: string[]): Upload {
 	const root = settings?.slice(0, -'entail.toml'.length);
 	const decoder = new TextDecoder('utf-8', { fatal: true });
 	const files = new Map<string, string>();
+	const renamed: string[] = [];
 	for (const { path, bytes } of kept) {
 		let placed: string;
 		if (root !== undefined) {
-			if (!path.startsWith(root)) continue;
+			if (!path.startsWith(root)) {
+				skipped.push(`${path} is outside the project folder, the one that holds ${root}entail.toml`);
+				continue;
+			}
 			placed = path.slice(root.length);
+			if (!found(placed)) {
+				skipped.push(`${path} is outside specs/ and ontology/, where entail check finds files`);
+				continue;
+			}
 		} else {
 			const name = path.slice(path.lastIndexOf('/') + 1);
 			const inside = path.match(/(?:^|\/)((?:ontology|specs)\/.+)$/)?.[1];
 			placed = inside ?? (name.endsWith('.onto.entail') ? `ontology/${name}` : `specs/${name}`);
+			// Loose files from two folders can land on one path.
+			if (files.has(placed)) {
+				const taken = fresh(placed, new Set(files.keys()));
+				renamed.push(`Added ${path} as ${taken}: another uploaded file took ${placed}.`);
+				placed = taken;
+			}
 		}
 		if (bytes.length > FILE_LIMIT) {
 			skipped.push(`${placed} is over ${kb(FILE_LIMIT)}`);
@@ -93,7 +126,7 @@ export function place(entries: Entry[], skipped: string[]): Upload {
 			skipped.push(`${placed} is not UTF-8 text`);
 		}
 	}
-	return { files: [...files].map(([path, text]) => ({ path, text })), skipped };
+	return { files: [...files].map(([path, text]) => ({ path, text })), skipped, renamed };
 }
 
 /** A file the reader chose or dropped, by its path within what they chose. */
@@ -156,7 +189,10 @@ export async function read(files: Chosen[]): Promise<Upload> {
 }
 
 /** Whether `files` fit the project limit. */
-export const fits = (files: File[]) => files.reduce((n, f) => n + f.text.length, 0) <= PROJECT_LIMIT;
+export function fits(files: File[]): boolean {
+	const encoder = new TextEncoder();
+	return files.reduce((n, f) => n + encoder.encode(f.text).length, 0) <= PROJECT_LIMIT;
+}
 export const projectLimit = kb(PROJECT_LIMIT);
 
 /** `files` as a zip of the folder `name`. */

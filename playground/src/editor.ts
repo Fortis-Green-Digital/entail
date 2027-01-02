@@ -26,7 +26,7 @@ import { type Diagnostic, lintGutter, setDiagnostics } from '@codemirror/lint';
 import type { HighlighterCore } from 'shiki/core';
 import { check, type Checked, type File } from './checker';
 import { type Diagram, type Drawing, draw, render } from './diagrams';
-import { type Chosen, chosen, dropped, fits, projectLimit, read, save, zip } from './transfer';
+import { type Chosen, chosen, dropped, fits, fresh, projectLimit, read, save, zip } from './transfer';
 import { Cancelled, drawMoves, type Finding, type Related, type Report, type Run, unavailable, verify } from './verifier';
 
 interface Example {
@@ -562,7 +562,12 @@ function renderFiles() {
 /** The open file's path, and the buttons that add, rename, and delete files. */
 function renderFileBar() {
 	filePath.textContent = current;
-	renameButton.hidden = deleteButton.hidden = current === SETTINGS;
+	// The dialog names only files in a kind's folder with its extension.
+	const renamable = Object.values(kinds).some(
+		(k) => current.startsWith(k.folder) && current.endsWith(k.suffix) && current.length > k.folder.length + k.suffix.length,
+	);
+	renameButton.hidden = !renamable;
+	deleteButton.hidden = current === SETTINGS;
 	const why = busy();
 	newFileButton.title = why ?? 'Add an ontology or spec file to this project';
 	renameButton.title = why ?? `Rename ${current}`;
@@ -1094,26 +1099,26 @@ function tell(lines: string[]) {
 	);
 }
 
-/** `path` under a name no file has, as `specs/door_2.spec.entail` for `specs/door.spec.entail`. */
-function fresh(path: string, taken: Set<string>): string {
-	const end = ['.onto.entail', '.spec.entail', '.entail', '.toml'].find((e) => path.endsWith(e)) ?? '';
-	const stem = path.slice(0, path.length - end.length);
-	for (let n = 2; ; n += 1) {
-		const name = `${stem}_${n}${end}`;
-		if (!taken.has(name)) return name;
-	}
-}
-
 /** Adds the project files in `chosen`, asking what to do with any that clash. */
-async function upload(files: Chosen[]) {
+async function upload(choosing: Chosen[] | Promise<Chosen[]>) {
 	const why = busy();
 	if (why) {
 		tell([why]);
 		return;
 	}
+	// Taken before any wait, so the files go where the reader dropped them.
+	const project = example;
+	const files = await choosing;
 	if (files.length === 0) return;
-	const { files: incoming, skipped } = await read(files);
-	const lines = skipped.map((reason) => `Left out: ${reason}.`);
+	const { files: incoming, skipped, renamed } = await read(files);
+	// Reading takes a while for a big folder or zip, and the reader may
+	// have switched project or started verify meanwhile.
+	const late = example !== project ? 'Nothing added: you switched project while the upload was read. Upload again.' : busy();
+	if (late) {
+		tell([late]);
+		return;
+	}
+	const lines = [...renamed, ...skipped.map((reason) => `Left out: ${reason}.`)];
 	// A file already here with the same text needs nothing.
 	const changed = incoming.filter((f) => !(paths.includes(f.path) && textOf(f.path) === f.text));
 	const clashes = changed.filter((f) => paths.includes(f.path));
@@ -1136,8 +1141,8 @@ async function upload(files: Chosen[]) {
 			adding.push({ ...file, path });
 		}
 	}
-	const kept = currentFiles().filter((f) => !adding.some((a) => a.path === f.path));
-	if (!fits([...kept, ...adding])) {
+	const others = currentFiles().filter((f) => !adding.some((a) => a.path === f.path));
+	if (!fits([...others, ...adding])) {
 		tell([`Nothing added: the project would hold over ${projectLimit}, more than this browser keeps.`, ...lines]);
 		return;
 	}
@@ -1147,6 +1152,7 @@ async function upload(files: Chosen[]) {
 	const unchanged = same > 0 ? `; ${same === 1 ? '1 was' : `${same} were`} here already, unchanged` : '';
 	if (adding.length > 0) lines.unshift(`Added ${count}${unchanged}.`);
 	else if (same > 0) lines.unshift('Nothing added: the project already has these files, unchanged.');
+	else if (lines.length === 0) lines.push('Nothing added: the upload held no .entail files or entail.toml.');
 	tell(lines);
 }
 
@@ -1230,7 +1236,9 @@ function choose(id: string) {
 	clearVerify();
 	clearDiagrams();
 	transferStatus.replaceChildren();
-	const files = stored(example) ?? example.files;
+	// An own project whose files could not be stored starts again from the starter.
+	const saved = stored(example);
+	const files = saved?.length ? saved : example.own ? starter(example.name) : example.files;
 	paths = files.map((f) => f.path).sort(byPath);
 	states = new Map(files.map((f) => [f.path, makeState(f.path, f.text)]));
 	results = new Map();
@@ -1360,6 +1368,8 @@ verifyButton.addEventListener('click', startVerify);
 // takes it anywhere else on the page.
 document.addEventListener('keydown', (event) => {
 	if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.defaultPrevented) return;
+	// Not from the file dialog, whose rename would run under the verify.
+	if (fileDialog.open) return;
 	event.preventDefault();
 	startVerify();
 });
@@ -1377,6 +1387,8 @@ reset.addEventListener('click', () => {
 	kept.delete(storageKey(example));
 	try {
 		localStorage.removeItem(storageKey(example));
+		// Keys from before files could be added, if moving them failed.
+		for (const { path } of example.files) localStorage.removeItem(`${key(example.name)}:${path}`);
 	} catch {
 		// Nothing was stored.
 	}
@@ -1407,7 +1419,7 @@ sidebar.addEventListener('drop', async (event) => {
 	if (!event.dataTransfer?.types.includes('Files')) return;
 	event.preventDefault();
 	sidebar.classList.remove('dropping');
-	await upload(await dropped(event.dataTransfer));
+	await upload(dropped(event.dataTransfer));
 });
 downloadFile.addEventListener('click', () => {
 	save(current.slice(current.lastIndexOf('/') + 1), textOf(current), 'text/plain');
@@ -1430,6 +1442,13 @@ fileKind.addEventListener('change', () => {
 fileName.addEventListener('input', () => fileError.replaceChildren());
 element('file-cancel').addEventListener('click', () => fileDialog.close());
 fileForm.addEventListener('submit', (event) => {
+	// Verify or the moves may have started while the dialog was open.
+	const why = busy();
+	if (why) {
+		event.preventDefault();
+		fileError.replaceChildren(...inline(why));
+		return;
+	}
 	const [path, problem] = proposed();
 	if (problem) {
 		event.preventDefault();
@@ -1441,7 +1460,7 @@ fileForm.addEventListener('submit', (event) => {
 	else add(path);
 });
 
-choose(decodeURIComponent(location.hash.slice(1)));
+choose(location.hash.slice(1));
 renderPicker();
 
 // Shiki is most of the page's script, so it loads after the editor works,
